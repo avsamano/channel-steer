@@ -134,6 +134,10 @@ static LANGUAGE_RX: LazyLock<Vec<(&str, Regex)>> =
 
 fn language(item: &Listing) -> &'static str {
     let name = norm(&item.channel);
+    rx!(ENGLISH, r"\b(eng|english)\b");
+    if ENGLISH.is_match(&name) {
+        return "en";
+    }
     if let Some((code, _)) = LANGUAGE_RX.iter().find(|(_, rx)| rx.is_match(&name)) {
         return code;
     }
@@ -219,6 +223,16 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
             continue;
         }
         return Some((a, b));
+    }
+    // Event channels: "LIVE | NHL MINNESOTA - VEGAS (ENG) | Mon 28 Dec".
+    for part in item.channel.split('|') {
+        let sides: Vec<&str> = DASH.split(part).collect();
+        if let [a, b] = sides.as_slice() {
+            let (a, b) = (clean_side(a, true), clean_side(b, false));
+            if a != b && known(&a) && known(&b) {
+                return Some((a, b));
+            }
+        }
     }
     // "Bruins - Leafs" only counts when the text is nothing but two known teams.
     for text in [&item.sub_title, &item.title] {
@@ -519,11 +533,20 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
             return no("different episode names");
         }
         same("same episode name")
+    } else if new_on_network(a, b, &ta) {
+        same("same new episode on one network")
     } else if let (Some(x), Some(y)) = (a.first_aired, b.first_aired) {
         if x != y {
             return no("first aired on different days");
         }
-        same("same title and first air date")
+        if is_movie(a) && is_movie(b) {
+            same("same movie and release date")
+        } else if new_everywhere(a, b, &ta) {
+            same("same new episode")
+        } else {
+            // Some guides give every episode the date the series began.
+            likely("same title and first air date, but that could be the whole series' date")
+        }
     } else if !a.movie_id.is_empty() && a.movie_id == b.movie_id && is_movie(a) && is_movie(b) {
         same("same movie")
     } else if let (Some(x), Some(y), true) = (a.year, b.year, is_movie(a) && is_movie(b)) {
@@ -534,8 +557,6 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
     } else if a.is_live && b.is_live && norm(&a.description).len() >= 40 && norm(&a.description) == norm(&b.description)
     {
         same("same live event")
-    } else if new_on_network(a, b, &ta) {
-        same("same new episode on one network")
     } else {
         likely("same title and time, but the guide doesn't say which episode")
     };
@@ -553,14 +574,17 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
 /// have to match too, since stations also buy shows on their own.
 fn new_on_network(a: &Listing, b: &Listing, title: &str) -> bool {
     let network = |i: &Listing| AFFILIATE.captures(&i.channel).map(|c| c[1].to_lowercase());
+    network(a).is_some() && network(a) == network(b) && same_new_description(a, b, title)
+}
+
+/// The same, on any channel, when both listings are also dated today.
+fn new_everywhere(a: &Listing, b: &Listing, title: &str) -> bool {
+    a.freshness() == Freshness::Live && b.freshness() == Freshness::Live && same_new_description(a, b, title)
+}
+
+fn same_new_description(a: &Listing, b: &Listing, title: &str) -> bool {
     let about = norm(&a.description);
-    a.is_new
-        && b.is_new
-        && network(a).is_some()
-        && network(a) == network(b)
-        && about.len() >= 40
-        && about == norm(&b.description)
-        && !SEVERAL_A_DAY.is_match(title)
+    a.is_new && b.is_new && about.len() >= 40 && about == norm(&b.description) && !SEVERAL_A_DAY.is_match(title)
 }
 
 /// "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are one channel.

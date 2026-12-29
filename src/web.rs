@@ -2,7 +2,8 @@
 
 use crate::config::{Config, Mode};
 use crate::dispatcharr::{Dispatcharr, stream_channel};
-use crate::listing::Listing;
+use crate::listing::{Listing, norm};
+use crate::matcher::{Verdict, compare};
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
@@ -49,6 +50,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         match path.as_str() {
             "/" => Html(home(&app)).into_response(),
             "/on-now" => on_now(&app).await,
+            "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         }
@@ -141,6 +143,65 @@ fn home(app: &App) -> String {
     )
 }
 
+fn entry(i: &Listing) -> String {
+    let sub = if i.sub_title.is_empty() { String::new() } else { format!(" - {}", i.sub_title) };
+    let others = if i.others > 0 { format!(" and {} more like it", i.others) } else { String::new() };
+    format!(
+        "<li><b>{}</b>{others}: {}<br><small>{}</small>",
+        escape(&i.channel),
+        escape(&format!("{}{sub}", i.title)),
+        escape(&evidence(i))
+    )
+}
+
+/// Compares any two channels, to find out why they weren't matched.
+async fn why(app: &App, query: &str) -> Response {
+    let mut names = [String::new(), String::new()];
+    if let Ok(url) = reqwest::Url::parse(&format!("http://x/{query}")) {
+        for (key, value) in url.query_pairs() {
+            match &*key {
+                "a" => names[0] = value.trim().to_string(),
+                "b" => names[1] = value.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    let mut body = format!(
+        "<p>Compare what two channels are showing now. <a href=\"/on-now\">On Now</a></p><form>\
+         <input name=a placeholder=\"First channel\" value=\"{}\"> \
+         <input name=b placeholder=\"Second channel\" value=\"{}\"> <button>Compare</button></form>",
+        escape(&names[0]),
+        escape(&names[1])
+    );
+    if names.iter().all(|n| !n.is_empty()) {
+        body += &compare_named(app, &names).await.unwrap_or_else(|e| format!("<p>{}</p>", escape(&e)));
+    }
+    Html(page("Compare Two Channels", &body)).into_response()
+}
+
+async fn compare_named(app: &App, names: &[String; 2]) -> Result<String, String> {
+    let lineup = app.api.lineup(None).await?;
+    let mut items: Vec<Listing> = vec![];
+    for name in names {
+        let want = norm(name);
+        let found = lineup
+            .iter()
+            .find(|(_, n)| norm(n) == want)
+            .or_else(|| lineup.iter().find(|(_, n)| norm(n).contains(&want)))
+            .ok_or_else(|| format!("No channel in the lineup is named {name}."))?;
+        items.extend(app.api.listings(std::slice::from_ref(found)).await?.into_iter().map(|(_, l)| l));
+    }
+    app.api.add_details(items.iter_mut().collect()).await?;
+    let m = compare(&items[0], &items[1], app.cfg.rules());
+    let answer = match m.verdict {
+        Verdict::Same => "The Same",
+        Verdict::Likely => "Probably the Same",
+        Verdict::No => "Different",
+    };
+    let list: String = items.iter().map(entry).collect();
+    Ok(format!("<h2>{answer}</h2><p>{}</p><ul>{list}</ul>", escape(&m.why)))
+}
+
 async fn on_now(app: &App) -> Response {
     let _one_at_a_time = app.scanning.lock().await;
     let found = match scan(&app.cfg, &app.api).await {
@@ -153,23 +214,14 @@ async fn on_now(app: &App) -> Response {
     let list = |groups: &[Group]| {
         let mut out = String::new();
         for g in groups {
-            let _ = write!(out, "<h3>{}</h3><ul>", escape(&g.why));
-            for i in &g.items {
-                let sub = if i.sub_title.is_empty() { String::new() } else { format!(" - {}", i.sub_title) };
-                let _ = write!(
-                    out,
-                    "<li><b>{}</b>: {}<br><small>{}</small>",
-                    escape(&i.channel),
-                    escape(&format!("{}{sub}", i.title)),
-                    escape(&evidence(i))
-                );
-            }
-            out.push_str("</ul>");
+            let entries: String = g.items.iter().map(entry).collect();
+            let _ = write!(out, "<h3>{}</h3><ul>{entries}</ul>", escape(&g.why));
         }
         if out.is_empty() { "<p>None right now.</p>".to_string() } else { out }
     };
     let body = format!(
-        "<p>{} channels, {} with guide data for this moment. <a href=\"/\">Decision log</a></p>\
+        "<p>{} channels, {} with guide data for this moment. Is a match missing? \
+         <a href=\"/why\">Compare two channels</a>. <a href=\"/\">Decision log</a></p>\
          <h2>The Same</h2><p>Each group would share one stream.</p>{}\
          <h2>Probably the Same</h2><p>The guide can't prove these, so they're left alone unless the video check confirms them \
          or CONFIDENCE is set to likely.</p>{}",

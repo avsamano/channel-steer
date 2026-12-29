@@ -188,6 +188,9 @@ fn episodes() {
         &friends("CW", json!({"original_air_date": "19990218"})),
         Verdict::No,
     );
+    // Some guides give every episode the date the series began.
+    let first = json!({"description": "Six friends living in New York City. (Sitcom) - 1994-09-22"});
+    check(&friends("TBS", first.clone()), &friends("CW", first), Verdict::Likely);
     check(
         &item("TBS", "Friends", "The One Where Everybody Finds Out", json!({})),
         &item("CW", "Friends", "The One With the Cop", json!({})),
@@ -381,4 +384,51 @@ fn reasons_are_accurate() {
     let (news, show) = (item("CBS 2", "Local News", "", json!({})), item("TBS", "Friends", "", json!({})));
     assert_eq!(why(&news, &show), "different titles");
     assert_eq!(why(&news, &item("CBS 4", "Local News", "", json!({}))), "the title is too general to compare");
+}
+
+#[test]
+fn category_and_date_at_the_end_of_the_description() {
+    let soap = |ch: &str, about: &str| item(ch, "The Young and the Restless ᴺᵉʷ", "", json!({"description": about}));
+    let plot = "Danger awaits Phyllis; Victoria fights temptation; Nick points Daniel in the right direction.";
+    check(&soap("CBS (Miami)", &format!("{plot} (Soap) - 2026-12-27")), &soap("CBS (Nashville)", plot), Verdict::Same);
+    let talk = |ch: &str| {
+        item(
+            ch,
+            "Morning Talk ᴺᵉʷ",
+            "",
+            json!({"description": "Actor Jane Doe; a cooking demo with chef John Roe. (Talk) - 2026-12-27"}),
+        )
+    };
+    check(&talk("FOX (Dallas)"), &talk("CBS (Las Vegas)"), Verdict::Same);
+
+    let title = "MLB Baseball - Los Angeles Dodgers at Colorado Rockies";
+    let game = |ch: &str, about: &str| item(ch, title, "", json!({"description": about}));
+    let live = plain("ESPN", &format!("{title} ᴸᶦᵛᵉ"));
+    check(
+        &live,
+        &game("MLB Network", "Hideo Nomo hurls a no-hitter. (Classic sport event, Baseball) - 2020-06-08"),
+        Verdict::No,
+    );
+    check(
+        &live,
+        &game("MLB Network", "From Coors Field in Denver. (Sports event, Baseball) - 2026-12-26"),
+        Verdict::No,
+    );
+    check(&live, &game("KTLA", "From Coors Field in Denver. (Sports event, Baseball) - 2026-12-27"), Verdict::Same);
+}
+
+#[test]
+fn event_channels_with_the_day_in_the_name() {
+    let now = Utc::now().to_rfc3339();
+    // The guide only repeats the channel's name.
+    let event = |days: i64| {
+        let day = (Utc::now() + Duration::days(days)).format("%a %-d %b");
+        let name = format!("LIVE | NHL MINNESOTA - VEGAS (ENG) | {day} 14:05 EST (US) | 8K EXCLUSIVE");
+        Listing::new(&name, &json!({"id": 1, "title": name, "start_time": now}))
+    };
+    let title = "NHL Hockey - Minnesota Wild at Vegas Golden Knights ᴸᶦᵛᵉ";
+    let live = Listing::new("NHL Network", &json!({"id": 2, "title": title, "start_time": now}));
+    check(&event(0), &live, Verdict::Same);
+    check(&event(-3), &live, Verdict::No);
+    check(&event(3), &live, Verdict::No);
 }

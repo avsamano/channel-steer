@@ -33,6 +33,10 @@ pub enum Freshness {
 
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
+    /// The channel's ID, set only for the status pages.
+    pub id: String,
+    /// How many more channels match this one, set only for the status pages.
+    pub others: usize,
     pub channel: String,
     pub program_id: i64,
     pub title: String,
@@ -65,6 +69,8 @@ fn when(v: &Value, key: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(v[key].as_str()?).ok().map(|d| d.with_timezone(&Utc))
 }
 
+const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
+
 fn digits_date(s: &str) -> Option<NaiveDate> {
     let digits: String = s.chars().filter(|c| *c != '-').take(8).collect();
     NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()
@@ -90,6 +96,24 @@ fn take_labels(title: &str) -> (String, Vec<String>) {
     (kept.join(" "), labels)
 }
 
+/// Some guides end the description with a category and first air date:
+/// "Hideo Nomo hurls a no-hitter. (Classic sport event, Baseball) - 2020-06-08".
+fn split_description(text: &str) -> (String, Vec<String>, Option<NaiveDate>) {
+    static TAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s*\(([^()]{2,80})\)\s*(?:-\s*(\d{4}-\d\d-\d\d))?\s*$").unwrap());
+    static KIND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(classic )?(sports?( event| talk)?|soaps?|news\w*|game show|talk|movies?|film|drama|comedy|sitcom|reality|series|documentary|children|music|animated|animation|crime|western|horror|thriller|romance|action|adventure|science|nature|cooking|shopping|religious|entertainment|baseball|basketball|football|hockey|soccer|golf|tennis|racing|boxing|wrestling|interview|special|travel|history|variety|public affairs|consumer|health|law|politics)$").unwrap()
+    });
+    match TAIL.captures(text) {
+        Some(c) if c.get(2).is_some() || c[1].split(',').any(|k| KIND.is_match(k.trim())) => (
+            text[..c.get(0).unwrap().start()].to_string(),
+            c[1].split(',').map(norm).collect(),
+            c.get(2).and_then(|d| digits_date(d.as_str())),
+        ),
+        _ => (text.to_string(), vec![], None),
+    }
+}
+
 /// Some guides put everything in the title: "Hot Bench - Trash and Dash".
 fn split_title(title: &str) -> Option<(String, String)> {
     static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-:\u{2013}\u{2014}]\s+").unwrap());
@@ -103,22 +127,28 @@ fn split_title(title: &str) -> Option<(String, String)> {
 impl Listing {
     /// From Dispatcharr's list of current programs. `program` may be null.
     pub fn new(channel: &str, program: &Value) -> Self {
+        // An event channel's guide may only repeat the channel's name, in made-up time slots.
+        let echo = !channel.is_empty() && norm(&text(program, "title")) == norm(channel);
+        let program = if echo { &Value::Null } else { program };
         let flag = |k: &str| program[k].as_bool().unwrap_or(false);
+        let (description, categories, dated) = split_description(&text(program, "description"));
         let (mut title, mut labels) = take_labels(&text(program, "title"));
         let (mut sub_title, more) = take_labels(&text(program, "sub_title"));
         labels.extend(more);
         if sub_title.is_empty()
+            && !title.contains('|')
             && let Some((name, rest)) = split_title(&title)
         {
             (title, sub_title) = (name, rest);
         }
         let labeled = |names: &[&str]| labels.iter().any(|l| names.contains(&l.as_str()));
-        Self {
+        let mut item = Self {
             channel: channel.to_string(),
             program_id: program["id"].as_i64().unwrap_or(0),
             title,
             sub_title,
-            description: text(program, "description"),
+            description,
+            categories,
             start: when(program, "start_time"),
             end: when(program, "end_time"),
             season: program["season"].as_i64(),
@@ -127,16 +157,28 @@ impl Listing {
             is_new: flag("is_new") || flag("is_premiere") || labeled(&["new", "premiere"]),
             previously_shown: labeled(&["repeat", "rerun", "replay"]),
             ..Default::default()
+        };
+        item.set_first_aired(dated);
+        item.previously_shown |= item.categories.iter().any(|c| c.starts_with("classic"));
+        item
+    }
+
+    /// On something new, an old date is when the series began, so it says nothing.
+    fn set_first_aired(&mut self, day: Option<NaiveDate>) {
+        if let Some(day) = day
+            && !((self.is_live || self.is_new) && self.is_past(day))
+        {
+            self.first_aired = Some(day);
         }
     }
 
     /// Adds what only the program detail endpoint knows.
     pub fn add_detail(&mut self, d: &Value) {
         self.previously_shown |= d["is_previously_shown"].as_bool().unwrap_or(false);
-        self.first_aired = digits_date(&text(d, "original_air_date"));
+        self.set_first_aired(digits_date(&text(d, "original_air_date")));
         self.year = text(d, "production_date").get(..4).and_then(|y| y.parse().ok());
-        self.categories =
-            d["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(norm).collect();
+        let more = d["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(norm);
+        self.categories.extend(more);
         self.movie_id = ["imdb_id", "tmdb_id"].iter().map(|k| text(d, k)).find(|s| !s.is_empty()).unwrap_or_default();
         self.language = norm(&text(d, "language"));
     }
@@ -162,15 +204,34 @@ impl Listing {
 
     /// True when `day` is too long before the start to be this broadcast's own date.
     fn is_past(&self, day: NaiveDate) -> bool {
-        let Some(start) = self.start else {
-            return false;
-        };
+        let start = self.start.unwrap_or_else(Utc::now);
         match (start.date_naive() - day).num_days() {
             ..=0 => false,
             // An evening broadcast in the Americas is already "tomorrow" in UTC.
             1 => start.hour() > 10,
             _ => true,
         }
+    }
+
+    /// True when an event channel's name says it's for another day, like "Mon 28 Dec".
+    fn named_for_another_day(&self) -> bool {
+        static DAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(?:(\d{1,2})(?:st|nd|rd|th)? (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? (\d{1,2}))\b").unwrap()
+        });
+        let today = self.start.unwrap_or_else(Utc::now).date_naive();
+        let Some(c) = DAY.captures(&self.channel) else {
+            return false;
+        };
+        let (day, month) = match (c.get(1), c.get(2)) {
+            (Some(d), Some(m)) => (d.as_str(), m.as_str()),
+            _ => (&c[4], &c[3]),
+        };
+        let month = MONTHS.find(&month.to_lowercase()).map_or(0, |i| i as u32 / 3 + 1);
+        // No year is given, so use whichever is closest.
+        (today.year() - 1..=today.year() + 1)
+            .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day.parse().ok()?))
+            .min_by_key(|d| (*d - today).num_days().abs())
+            .is_some_and(|d| d > today || self.is_past(d))
     }
 
     /// Dates written out in the listing, like "12/27/2026" or "Dec 27, 2026".
@@ -194,8 +255,7 @@ impl Listing {
             out.extend(digits_date(&c[0]));
         }
         for c in WORD.captures_iter(&all) {
-            let month =
-                "janfebmaraprmayjunjulaugsepoctnovdec".find(&c[1].to_lowercase()).map_or(0, |i| i as u32 / 3 + 1);
+            let month = MONTHS.find(&c[1].to_lowercase()).map_or(0, |i| i as u32 / 3 + 1);
             out.extend(NaiveDate::from_ymd_opt(c[3].parse().unwrap_or(0), month, c[2].parse().unwrap_or(0)));
         }
         out
@@ -211,12 +271,13 @@ impl Listing {
         if self.previously_shown
             || REPLAY.is_match(&head)
             || REPLAY.is_match(&norm(&self.channel))
+            || self.named_for_another_day()
             || self.first_aired.is_some_and(|d| self.is_past(d))
             || self.written_dates().iter().any(|d| self.is_past(*d))
         {
             return Freshness::Replay;
         }
-        if self.is_live || self.is_new || LIVE.is_match(&head) || self.first_aired.is_some_and(|d| d.year() > 1990) {
+        if self.is_live || self.is_new || LIVE.is_match(&head) || self.first_aired.is_some() {
             return Freshness::Live;
         }
         Freshness::Unknown

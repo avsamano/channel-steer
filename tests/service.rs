@@ -271,3 +271,11 @@ async fn guide_scan_sorts_sure_from_likely() {
         "{page}"
     );
 }
+
+#[tokio::test]
+async fn why_page_explains_a_miss() {
+    let r = Rig::new(&[]).await;
+    let page = r.text("/why?a=espn&b=NFLN").await;
+    assert!(page.contains("<h2>Different</h2><p>same teams, but one is a replay</p>"), "{page}");
+    assert!(r.text("/why?a=espn&b=%3Cb%3Enope").await.contains("No channel in the lineup is named &lt;b&gt;nope"));
+}

@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::dispatcharr::{Dispatcharr, Error};
 use crate::listing::Listing;
 use crate::matcher::{Rules, Verdict, compare, core_title, is_sport, matchup};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct Group {
@@ -51,7 +51,7 @@ fn group(items: Vec<Listing>, rules: Rules, least: Verdict) -> Vec<Group> {
 pub async fn scan(cfg: &Config, api: &Arc<Dispatcharr>) -> Result<Scan, Error> {
     let rules = cfg.rules();
     let lineup: Vec<_> = api.lineup(None).await?.iter().filter(|(_, n)| !cfg.never_steer(n)).cloned().collect();
-    let items: Vec<Listing> = api.listings(&lineup).await?.into_iter().map(|(_, l)| l).collect();
+    let items: Vec<Listing> = api.listings(&lineup).await?.into_iter().map(|(id, l)| Listing { id, ..l }).collect();
     let (channels, with_guide) = (items.len(), items.iter().filter(|l| l.program_id > 0).count());
 
     // Details take a request each, so only get them for channels that might match.
@@ -61,10 +61,13 @@ pub async fn scan(cfg: &Config, api: &Arc<Dispatcharr>) -> Result<Scan, Error> {
 
     let (same, likely) = run(move || {
         let same = group(items.clone(), rules, Verdict::Same);
-        let likely = group(items, rules, Verdict::Likely)
-            .into_iter()
-            .filter(|g| g.items.iter().any(|i| compare(&g.items[0], i, rules).verdict == Verdict::Likely))
-            .collect();
+        // One channel stands in for each sure group, so this only shows what's uncertain.
+        let covered: HashSet<&String> = same.iter().flat_map(|g| g.items[1..].iter().map(|i| &i.id)).collect();
+        let mut rest: Vec<Listing> = items.into_iter().filter(|i| !covered.contains(&i.id)).collect();
+        for item in &mut rest {
+            item.others = same.iter().find(|g| g.items[0].id == item.id).map_or(0, |g| g.items.len() - 1);
+        }
+        let likely = group(rest, rules, Verdict::Likely);
         (same, likely)
     })
     .await?;

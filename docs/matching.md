@@ -25,7 +25,7 @@ The same two teams may also be in a replay, so matching teams isn't enough:
 - Start times must be within 75 minutes, which allows for channels that include the pregame show in the listing.
 - "Game 3" and "Game 5" are different.
 
-Some channels are named after a game, like "Lakers @ Celtics", and have no guide. They match a channel whose guide shows that game live.
+Some channels are named after a game, like "Lakers @ Celtics", and have no guide. They match a channel whose guide shows that game live. If the name has a date, it has to be today.
 
 Races, fight cards, and tournaments that channels word differently are at most probably the same.
 
@@ -35,13 +35,13 @@ The title must match, and the start times must be within three minutes. Then it 
 
 1. Season and episode number
 2. Episode name
-3. First air date
+3. First air date, for something new that also has the same description
 
 If these differ, the shows are different. If neither listing says which episode it is, the answer is probably the same. A matching description doesn't count on its own, since many guides repeat one description for every episode.
 
 Stations of one network, like CBS in two cities, also match when both listings are marked new and have the same start time and description. This leaves out shows that air several new episodes a day, like Family Feud.
 
-If the guide puts the episode name in the title, like "Hot Bench - Trash and Dash", it's read from there.
+If the guide puts the episode name in the title, like "Hot Bench - Trash and Dash", it's read from there. A category and date at the end of the description, like "(Classic sport event) - 2020-06-08", are read too.
 
 ## Movies and Specials
 
@@ -68,4 +68,6 @@ Movies need the same title, start time, and release year or movie ID. Live speci
 
 ## Fixing a Wrong or Missed Match
 
-The decision log at `http://my-server:9292/` says why each choice was made. On the `/on-now` page, the small text under each channel shows what the guide says about it. To keep a channel out of matching, add part of its name to `NEVER_STEER`. For a listing it should have understood, open an issue with both channels' names, titles, and that small text.
+The decision log at `http://my-server:9292/` says why each choice was made. On the `/on-now` page, the small text under each channel shows what the guide says about it.
+
+To see why two channels didn't match, open `http://my-server:9292/why` and enter their names. To keep a channel out of matching, add part of its name to `NEVER_STEER`. For a listing it should have understood, open an issue with both channels' names, titles, and that small text.
