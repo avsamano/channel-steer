@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Mode};
 use crate::dispatcharr::{Dispatcharr, stream_channel};
+use crate::listing::Listing;
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
@@ -17,7 +18,7 @@ const SOURCE: &str = "https://github.com/avsamano/channel-steer";
 
 const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:1000px;padding:0 1rem}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
-.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}";
+.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
 
 pub struct App {
     pub cfg: Arc<Config>,
@@ -77,6 +78,32 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// What the guide says about a listing, for working out why it did or didn't match.
+fn evidence(i: &Listing) -> String {
+    let mut parts = vec![];
+    match i.start {
+        Some(t) => parts.push(format!("started {}", t.with_timezone(&chrono::Local).format("%H:%M"))),
+        None => parts.push("no guide data".into()),
+    }
+    for (on, word) in [(i.is_live, "live"), (i.is_new, "new"), (i.previously_shown, "rerun")] {
+        if on {
+            parts.push(word.into());
+        }
+    }
+    if let (Some(s), Some(e)) = (i.season, i.episode) {
+        parts.push(format!("S{s}E{e}"));
+    }
+    if let Some(d) = i.first_aired {
+        parts.push(format!("first aired {d}"));
+    }
+    parts.extend(i.year.map(|y| format!("from {y}")));
+    let about: String = i.description.chars().take(120).collect();
+    if !about.is_empty() {
+        parts.push(format!("\"{}{}\"", about.trim(), if i.description.chars().count() > 120 { "..." } else { "" }));
+    }
+    parts.join(", ")
+}
+
 fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{title}</title>\
@@ -129,7 +156,13 @@ async fn on_now(app: &App) -> Response {
             let _ = write!(out, "<h3>{}</h3><ul>", escape(&g.why));
             for i in &g.items {
                 let sub = if i.sub_title.is_empty() { String::new() } else { format!(" - {}", i.sub_title) };
-                let _ = write!(out, "<li><b>{}</b>: {}", escape(&i.channel), escape(&format!("{}{sub}", i.title)));
+                let _ = write!(
+                    out,
+                    "<li><b>{}</b>: {}<br><small>{}</small>",
+                    escape(&i.channel),
+                    escape(&format!("{}{sub}", i.title)),
+                    escape(&evidence(i))
+                );
             }
             out.push_str("</ul>");
         }

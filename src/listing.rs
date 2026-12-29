@@ -13,6 +13,8 @@ pub fn norm(text: &str) -> String {
         match c {
             '&' => out.push_str(" and "),
             '\'' | '\u{2019}' => {}
+            // What the raised "i" in "ᴸᶦᵛᵉ" turns into.
+            'ɪ' => out.push('i'),
             c if c.is_alphanumeric() => out.extend(c.to_lowercase()),
             _ => out.push(' '),
         }
@@ -68,29 +70,69 @@ fn digits_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()
 }
 
+/// Takes labels like "ᴸᶦᵛᵉ", "ᴺᵉʷ", and "(New)" off a title, and returns them.
+fn take_labels(title: &str) -> (String, Vec<String>) {
+    static BRACKETED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)[(\[](live|new|premiere|repeat|rerun|replay)[)\]]").unwrap());
+    let mut labels: Vec<String> = BRACKETED.captures_iter(title).map(|c| norm(&c[1])).collect();
+    let title = BRACKETED.replace_all(title, " ");
+    let raised = |w: &str| {
+        w.chars().all(|c| matches!(c, '\u{02B0}'..='\u{02FF}' | '\u{1D2C}'..='\u{1D6A}' | '\u{1D78}' | '\u{1D9B}'..='\u{1DBF}' | 'ⁿ' | 'ⁱ'))
+    };
+    let mut kept = vec![];
+    for word in title.split_whitespace() {
+        if raised(word) {
+            labels.push(norm(word));
+        } else {
+            kept.push(word);
+        }
+    }
+    (kept.join(" "), labels)
+}
+
+/// Some guides put everything in the title: "Hot Bench - Trash and Dash".
+fn split_title(title: &str) -> Option<(String, String)> {
+    static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-:\u{2013}\u{2014}]\s+").unwrap());
+    let found = GAP.find(title)?;
+    let (name, rest) = (title[..found.start()].trim(), title[found.end()..].trim());
+    // In "Movie - Jaws", the first part isn't the title.
+    let label = matches!(norm(name).as_str(), "" | "movie" | "film" | "cinema" | "live" | "new" | "special");
+    (!label && !norm(rest).is_empty()).then(|| (name.to_string(), rest.to_string()))
+}
+
 impl Listing {
     /// From Dispatcharr's list of current programs. `program` may be null.
     pub fn new(channel: &str, program: &Value) -> Self {
         let flag = |k: &str| program[k].as_bool().unwrap_or(false);
+        let (mut title, mut labels) = take_labels(&text(program, "title"));
+        let (mut sub_title, more) = take_labels(&text(program, "sub_title"));
+        labels.extend(more);
+        if sub_title.is_empty()
+            && let Some((name, rest)) = split_title(&title)
+        {
+            (title, sub_title) = (name, rest);
+        }
+        let labeled = |names: &[&str]| labels.iter().any(|l| names.contains(&l.as_str()));
         Self {
             channel: channel.to_string(),
             program_id: program["id"].as_i64().unwrap_or(0),
-            title: text(program, "title"),
-            sub_title: text(program, "sub_title"),
+            title,
+            sub_title,
             description: text(program, "description"),
             start: when(program, "start_time"),
             end: when(program, "end_time"),
             season: program["season"].as_i64(),
             episode: program["episode"].as_i64(),
-            is_live: flag("is_live"),
-            is_new: flag("is_new") || flag("is_premiere"),
+            is_live: flag("is_live") || labeled(&["live"]),
+            is_new: flag("is_new") || flag("is_premiere") || labeled(&["new", "premiere"]),
+            previously_shown: labeled(&["repeat", "rerun", "replay"]),
             ..Default::default()
         }
     }
 
     /// Adds what only the program detail endpoint knows.
     pub fn add_detail(&mut self, d: &Value) {
-        self.previously_shown = d["is_previously_shown"].as_bool().unwrap_or(false);
+        self.previously_shown |= d["is_previously_shown"].as_bool().unwrap_or(false);
         self.first_aired = digits_date(&text(d, "original_air_date"));
         self.year = text(d, "production_date").get(..4).and_then(|y| y.parse().ok());
         self.categories =
@@ -161,7 +203,7 @@ impl Listing {
 
     pub fn freshness(&self) -> Freshness {
         static REPLAY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|full match|full game|as live)\b").unwrap()
+            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
         });
         static LIVE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\b(live|en vivo|en directo|en direct)\b").unwrap());

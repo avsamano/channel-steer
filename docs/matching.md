@@ -8,6 +8,12 @@ A missed match costs one extra stream. A wrong match puts someone on something t
 | Probably the same | It looks right, but the guide can't prove it. Nobody is moved unless the [video check](video-check.md) confirms it, or `CONFIDENCE` is `likely` |
 | Different | Nobody is moved |
 
+## Copies of One Channel
+
+"NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are treated as one channel, as long as their listings don't disagree.
+
+If you pick a backup because the main channel is broken, you could be sent back to the main one while it's still open. Pick the backup again after 10 seconds to get it. To leave backups alone entirely, add `backup` to `NEVER_STEER`.
+
 ## Live Games
 
 It looks for two teams in the title, subtitle, channel name, and description. For the NFL, NBA, NHL, and MLB, it knows each team's city, nickname, and common abbreviations. Other sports are matched by comparing names, so "Michigan" matches "Michigan Wolverines" but not "Michigan State".
@@ -19,6 +25,8 @@ The same two teams may also be in a replay, so matching teams isn't enough:
 - Start times must be within 75 minutes, which allows for channels that include the pregame show in the listing.
 - "Game 3" and "Game 5" are different.
 
+Some channels are named after a game, like "Lakers @ Celtics", and have no guide. They match a channel whose guide shows that game live.
+
 Races, fight cards, and tournaments that channels word differently are at most probably the same.
 
 ## Shows
@@ -29,7 +37,11 @@ The title must match, and the start times must be within three minutes. Then it 
 2. Episode name
 3. First air date
 
-If these differ, the shows are different. If neither listing says which episode it is, the answer is probably the same. A matching description doesn't count, since many guides repeat one description for every episode.
+If these differ, the shows are different. If neither listing says which episode it is, the answer is probably the same. A matching description doesn't count on its own, since many guides repeat one description for every episode.
+
+Stations of one network, like CBS in two cities, also match when both listings are marked new and have the same start time and description. This leaves out shows that air several new episodes a day, like Family Feud.
+
+If the guide puts the episode name in the title, like "Hot Bench - Trash and Dash", it's read from there.
 
 ## Movies and Specials
 
@@ -38,6 +50,7 @@ Movies need the same title, start time, and release year or movie ID. Live speci
 ## Never Matched
 
 - General titles, like "Local News", "Paid Programming", "Movie", or "College Basketball" with no teams
+- Channels with nothing on, like "No Game Today" or "Next Game: Bulls @ Hawks at 7:00 PM"
 - Local newscasts and weather, even with identical listings
 - Channels in different languages
 - 4K and non-4K channels, unless you set `SEPARATE_4K` to `false`
@@ -55,4 +68,4 @@ Movies need the same title, start time, and release year or movie ID. Live speci
 
 ## Fixing a Wrong or Missed Match
 
-The decision log at `http://my-server:9292/` says why each choice was made. To keep a channel out of matching, add part of its name to `NEVER_STEER`. For a listing it should have understood, open an issue with both channels' titles, subtitles, and start times.
+The decision log at `http://my-server:9292/` says why each choice was made. On the `/on-now` page, the small text under each channel shows what the guide says about it. To keep a channel out of matching, add part of its name to `NEVER_STEER`. For a listing it should have understood, open an issue with both channels' names, titles, and that small text.

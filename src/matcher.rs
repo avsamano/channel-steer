@@ -62,7 +62,7 @@ rx!(
 rx!(NEWS, r"\b(news|newscast|newsroom|noticias|noticiero|weather|forecast|traffic|headlines)\b");
 rx!(
     GENERIC,
-    r"^(paid program(ming)?|infomercials?|teleshopping|shopping|to be announced|tba|tbd|no (information|info|data|program|programme|listing|guide|epg).*|not available|unavailable|programming|programme|program|off ?air|sign off|local (program(ming)?|origination|content)|movies?|feature film|film|cinema|sports?|series|show|live|live (tv|event|stream|sports?)|event|special|various|music|music videos?|close|channel \w+|(college |nfl |nba |nhl |mlb |ncaa |mens |womens |live |high school |minor league )*(football|basketball|hockey|baseball|softball|soccer|golf|tennis|racing|boxing|wrestling|mma|cricket|rugby|volleyball|lacrosse)|nfl|nba|nhl|mlb|ncaa|ufc|wwe|premier league|la liga|bundesliga|serie a|sportscenter)$"
+    r"^(paid program(ming)?|infomercials?|teleshopping|shopping|to be announced|tba|tbd|no (information|info|data|program|programme|listing|guide|epg).*|public affairs( events?| programming)?|not available|unavailable|programming|programme|program|off ?air|sign off|local (program(ming)?|origination|content)|movies?|feature film|film|cinema|sports?|series|show|live|live (tv|event|stream|sports?)|event|special|various|music|music videos?|close|channel \w+|(college |nfl |nba |nhl |mlb |ncaa |mens |womens |live |high school |minor league )*(football|basketball|hockey|baseball|softball|soccer|golf|tennis|racing|boxing|wrestling|mma|cricket|rugby|volleyball|lacrosse)|nfl|nba|nhl|mlb|ncaa|ufc|wwe|premier league|la liga|bundesliga|serie a|sportscenter)$"
 );
 rx!(
     SPORT,
@@ -93,6 +93,19 @@ rx!(
     r"\b(practice|qualifying|qualifiers?|sprint|race|prelims|early prelims|preliminary|main card|undercard|weigh in|semi ?finals?|quarter ?finals?|finals?|opening ceremony|closing ceremony|draft|shootout|heats?)\b"
 );
 
+// Filler that guides use when a channel has nothing on.
+rx!(
+    NOTHING_ON,
+    r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
+);
+// Shows that air more than one new episode a day, which stations schedule differently.
+rx!(
+    SEVERAL_A_DAY,
+    r"\b(family feud|hot bench|judge|court|justice|paternity|divorce|cops|dateline|forensic files|maury|jerry springer|steve wilkos|25 words or less|pictionary|game show)\b"
+);
+rx!(COPY_WORDS, r"\b(backup|bkup|alt|hd|fhd|uhd|sd|4k|hevc|h ?26[45]|raw|(2160|1080|720|576|480)[pi]?\d*)\b");
+rx!(AFFILIATE, r"(?i)^\s*(?:us\s*[:|-]\s*)?(cbs|nbc|abc|fox|cw|the cw|pbs|ion|mynetworktv|mytv)\s*[(\[]");
+
 /// Known team names next to each other in a sentence: "the Buffalo Bills visit the Patriots".
 static PROSE: LazyLock<Regex> = LazyLock::new(|| {
     let mut names: Vec<&str> = teams::INDEX.keys().map(String::as_str).filter(|n| n.len() > 3).collect();
@@ -114,6 +127,7 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("de", r"\b(de|german|deutsch)\b"),
     ("it", r"\b(it|italian|italia|italiano)\b"),
     ("ar", r"\b(ar|arabic)\b"),
+    ("nordic", r"\b(viaplay|swedish|norwegian|danish|finnish|svenska|norsk|dansk)\b"),
 ];
 static LANGUAGE_RX: LazyLock<Vec<(&str, Regex)>> =
     LazyLock::new(|| LANGUAGES.iter().map(|(code, p)| (*code, Regex::new(p).unwrap())).collect());
@@ -172,7 +186,7 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
     let context = item.context();
     let blurb = item.blurb();
     let known = |n: &str| teams::INDEX.contains_key(n);
-    if NEWS.is_match(&norm(&item.title)) {
+    if nothing_on(item) || NEWS.is_match(&norm(&item.title)) {
         return None;
     }
     if !NOT_PRO.is_match(&context) {
@@ -376,7 +390,18 @@ fn compare_games(
 
     // From here the teams match. The danger is an earlier game between them.
     let Some(gap) = gap else {
-        return likely(format!("same teams ({what}), but a start time is missing"));
+        // One is an event channel named after the game, with no guide of its own.
+        return match (a.freshness(), b.freshness()) {
+            (Freshness::Replay, _) | (_, Freshness::Replay) => no("same teams, but one is a replay"),
+            (Freshness::Live, _) | (_, Freshness::Live) if sure => same(format!("same live event ({what})")),
+            (Freshness::Live, _) | (_, Freshness::Live) => {
+                likely(format!("same teams, but the listings are vague ({what})"))
+            }
+            _ if a.title.is_empty() && b.title.is_empty() => {
+                likely(format!("channels named for the same game ({what})"))
+            }
+            _ => no("same teams, but nothing says the game is on now"),
+        };
     };
     if gap > rules.tolerance_min {
         return no(format!("same teams, but the start times are {gap} minutes apart"));
@@ -509,6 +534,8 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
     } else if a.is_live && b.is_live && norm(&a.description).len() >= 40 && norm(&a.description) == norm(&b.description)
     {
         same("same live event")
+    } else if new_on_network(a, b, &ta) {
+        same("same new episode on one network")
     } else {
         likely("same title and time, but the guide doesn't say which episode")
     };
@@ -522,6 +549,42 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
     result
 }
 
+/// Stations of one network airing a new episode at the same moment. The descriptions
+/// have to match too, since stations also buy shows on their own.
+fn new_on_network(a: &Listing, b: &Listing, title: &str) -> bool {
+    let network = |i: &Listing| AFFILIATE.captures(&i.channel).map(|c| c[1].to_lowercase());
+    let about = norm(&a.description);
+    a.is_new
+        && b.is_new
+        && network(a).is_some()
+        && network(a) == network(b)
+        && about.len() >= 40
+        && about == norm(&b.description)
+        && !SEVERAL_A_DAY.is_match(title)
+}
+
+/// "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are one channel.
+fn one_channel(a: &Listing, b: &Listing, gap: Option<i64>) -> bool {
+    let full = |i: &Listing| norm(&i.channel);
+    let base = |i: &Listing| COPY_WORDS.replace_all(&full(i), " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if base(a).is_empty() || base(a) != base(b) {
+        return false;
+    }
+    let (ta, tb) = (core_title(a), core_title(b));
+    if ta.is_empty() || tb.is_empty() {
+        // Numbered channels like "NBA 05" can repeat across lists with different games.
+        return full(a) != full(b) || (matchup(a).is_some() && ta == tb);
+    }
+    let (sa, sb) = (norm(&a.sub_title), norm(&b.sub_title));
+    ta == tb && gap.is_some_and(|g| g <= 3) && (sa == sb || sa.is_empty() || sb.is_empty())
+}
+
+/// The channel's filler text, like "No Game Today", if that's all it has.
+pub fn nothing_on(item: &Listing) -> bool {
+    let text = if item.title.is_empty() { item.channel.split_once(':').map_or("", |(_, t)| t) } else { &item.title };
+    NOTHING_ON.is_match(&norm(text))
+}
+
 fn is_movie(item: &Listing) -> bool {
     item.categories.iter().any(|c| c.split(' ').any(|w| matches!(w, "movie" | "movies" | "film" | "films" | "cinema")))
 }
@@ -533,6 +596,13 @@ pub fn compare(a: &Listing, b: &Listing, rules: Rules) -> Match {
     }
     if rules.separate_4k && UHD.is_match(&norm(&a.channel)) != UHD.is_match(&norm(&b.channel)) {
         return no("one is 4K and the other isn't");
+    }
+    if nothing_on(a) || nothing_on(b) {
+        return no("one has nothing on right now");
+    }
+    let gap = a.start.zip(b.start).map(|(x, y)| (x - y).num_minutes().abs());
+    if one_channel(a, b, gap) {
+        return same("copies of one channel");
     }
     let head = |i: &Listing| norm(&format!("{} {} {}", i.channel, i.title, i.sub_title));
     let special = |i: &Listing| ALTERNATE.find(&head(i)).map(|m| m.as_str().to_string());
@@ -549,7 +619,6 @@ pub fn compare(a: &Listing, b: &Listing, rules: Rules) -> Match {
     if dates_conflict(a, b) {
         return no("different dates in the listings");
     }
-    let gap = a.start.zip(b.start).map(|(x, y)| (x - y).num_minutes().abs());
     match (matchup(a), matchup(b)) {
         (Some(ma), Some(mb)) if !shoulder(a) => compare_games(a, b, &ma, &mb, rules, gap),
         _ => compare_shows(a, b, rules, gap),

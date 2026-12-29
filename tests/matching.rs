@@ -64,6 +64,7 @@ fn one_live_game_in_every_wording() {
 fn a_replay_is_not_the_live_game() {
     let now = live("ESPN", "MLB Baseball", "New York Yankees at Boston Red Sox");
     let game = |extra| item("MLB Network", "MLB Baseball", "New York Yankees at Boston Red Sox", extra);
+    let other = |extra| item("YES Network", "MLB Baseball", "New York Yankees at Boston Red Sox", extra);
     check(&now, &game(json!({"is_previously_shown": true})), Verdict::No);
     check(&now, &game(json!({"original_air_date": "20261226"})), Verdict::No);
     check(&now, &game(json!({"description": "From 12/26/2026 at Fenway Park."})), Verdict::No);
@@ -71,11 +72,11 @@ fn a_replay_is_not_the_live_game() {
     check(&now, &item("MLB Network", "MLB Classics", "New York Yankees at Boston Red Sox", json!({})), Verdict::No);
     // Nothing marks it as a replay, but nothing says it's live either.
     check(&now, &game(json!({})), Verdict::Likely);
-    check(&game(json!({})), &game(json!({})), Verdict::Likely);
+    check(&other(json!({})), &game(json!({})), Verdict::Likely);
     // Two replays could be of two different games.
-    check(&game(json!({"is_previously_shown": true})), &game(json!({"is_previously_shown": true})), Verdict::No);
+    check(&other(json!({"is_previously_shown": true})), &game(json!({"is_previously_shown": true})), Verdict::No);
     let same_day = json!({"is_previously_shown": true, "original_air_date": "20261020"});
-    check(&game(same_day.clone()), &game(same_day), Verdict::Same);
+    check(&other(same_day.clone()), &game(same_day), Verdict::Same);
 }
 
 #[test]
@@ -262,7 +263,116 @@ fn missing_guide_data() {
     check(&empty, &empty, Verdict::No);
     // Event channels often carry the game in the channel name and no guide at all.
     let named = Listing::new("NFL 03: Bills vs Patriots @ 1:00 PM ET", &Value::Null);
-    check(&named, &live("ESPN", "NFL Football", "Bills at Patriots"), Verdict::Likely);
+    check(&named, &live("ESPN", "NFL Football", "Bills at Patriots"), Verdict::Same);
+    // A network showing the same teams, with no sign that it's live, may be a replay.
+    check(&named, &item("NFL Network", "NFL Football", "Bills at Patriots", json!({})), Verdict::No);
+}
+
+fn plain(channel: &str, title: &str) -> Listing {
+    item(channel, title, "", json!({}))
+}
+
+#[test]
+fn channels_with_nothing_on() {
+    let blurb = json!({"description": "Next game: Minnesota Timberwolves at Denver Nuggets"});
+    let idle = |ch: &str, t: &str| item(ch, t, "", blurb.clone());
+    for t in [
+        "No Game Today",
+        "Next Game: Chicago Bulls @ Atlanta Hawks on 2026-12-29 at 07:00PM EST",
+        "Next Game: NHL Hockey on 2026-12-29 at 07:00PM EST",
+        "No Event Scheduled",
+        "Every Sunday Afternoon",
+    ] {
+        check(&idle("Atlanta Hawks", t), &idle("Chicago Bulls", t), Verdict::No);
+    }
+    check(&idle("Denver Nuggets", "No Game Today"), &Listing::new("Timberwolves @ Nuggets", &Value::Null), Verdict::No);
+    let bare = |ch: &str| Listing::new(ch, &Value::Null);
+    check(&bare("NBA 05: No Game Today"), &bare("NBA 05: No Game Today"), Verdict::No);
+    let anime = |ch: &str| item(ch, "No Game No Life", "", json!({"season": 1, "episode": 3}));
+    check(&anime("A"), &anime("B"), Verdict::Same);
+    check(&plain("C-SPAN 2", "Public Affairs Events"), &plain("C-SPAN 3", "Public Affairs Events"), Verdict::No);
+}
+
+#[test]
+fn copies_of_one_channel() {
+    let bare = |ch: &str| Listing::new(ch, &Value::Null);
+    check(&bare("Sharks @ Jets"), &bare("Sharks @ Jets (Backup)"), Verdict::Same);
+    check(
+        &plain("MLB Network", "250 for 250 - Batting Stance"),
+        &plain("MLB Network 1080p30", "250 for 250 - Batting Stance"),
+        Verdict::Same,
+    );
+    check(
+        &plain("NHL Network", "NHL Hockey - Predators at Panthers"),
+        &plain("NHL Network (Backup)", "NHL Hockey - Predators at Panthers"),
+        Verdict::Same,
+    );
+    check(&plain("CBS (Miami)", "Local News"), &plain("CBS (Miami) (Backup)", "Local News"), Verdict::Same);
+    check(&plain("CBS (Miami)", "Local News"), &plain("CBS (Boston)", "Local News"), Verdict::No);
+    check(&plain("ESPN", "Friends"), &plain("ESPN 2 (Backup)", "Local News"), Verdict::No);
+    check(&bare("NBA 05"), &bare("NBA 05"), Verdict::No);
+}
+
+#[test]
+fn everything_in_the_title() {
+    check(
+        &plain("ESPN 2", "College Basketball - Virginia at Clemson ᴸᶦᵛᵉ"),
+        &plain("ACC Network", "College Basketball: Virginia at Clemson ᴸᶦᵛᵉ"),
+        Verdict::Same,
+    );
+    check(
+        &plain("ESPN 2", "College Basketball - Virginia at Clemson ᴸᶦᵛᵉ"),
+        &plain("ACC Network", "College Basketball - Virginia at Clemson"),
+        Verdict::Likely,
+    );
+    check(
+        &plain("CW [Kansas City] 1080p", "Hot Bench - Trash and Dash"),
+        &plain("CBS (Phoenix)", "Hot Bench - Trash and Dash"),
+        Verdict::Same,
+    );
+    check(
+        &plain("CW [Kansas City] 1080p", "Hot Bench - Trash and Dash"),
+        &plain("CBS (Phoenix)", "Hot Bench - The Fence"),
+        Verdict::No,
+    );
+    check(
+        &plain("MSG", "Chronicles '26 : 1986 Linebackers"),
+        &plain("MSG Sportszone", "Chronicles '26 - 1986 Linebackers"),
+        Verdict::Same,
+    );
+    let game = "New Orleans at Toronto";
+    check(
+        &plain("Sportsnet One", &format!("2026: {game} - Raptors in 30")),
+        &Listing::new("Pelicans @ Raptors", &Value::Null),
+        Verdict::No,
+    );
+    check(
+        &plain("Sky Sports NFL", "NFL Giants @ Lions Highlights"),
+        &Listing::new("Giants @ Lions", &Value::Null),
+        Verdict::No,
+    );
+    check(
+        &plain("NBC Sports", "NBA Basketball - New Orleans Pelicans at Toronto Raptors ᴸᶦᵛᵉ"),
+        &Listing::new("Pelicans @ Raptors", &Value::Null),
+        Verdict::Same,
+    );
+}
+
+#[test]
+fn stations_of_one_network() {
+    let new = |ch: &str, t: &str, about: &str| item(ch, &format!("{t} ᴺᵉʷ"), "", json!({"description": about}));
+    let (soap, about) =
+        ("The Young and the Restless", "Victor makes a deal that could change everything for his family.");
+    check(&new("CBS (Atlanta)", soap, about), &new("CBS [Lincoln] 1080p", soap, about), Verdict::Same);
+    check(
+        &new("CBS (Atlanta)", soap, about),
+        &item("CBS (Buffalo)", soap, "", json!({"description": about})),
+        Verdict::Likely,
+    );
+    check(&new("CBS (Atlanta)", soap, ""), &new("CBS (Boston)", soap, ""), Verdict::Likely);
+    check(&new("CBS (Atlanta)", soap, about), &new("FOX (Dallas)", soap, about), Verdict::Likely);
+    // Stations buy these separately, and air two different new ones a day.
+    check(&new("CBS (Atlanta)", "Family Feud", about), &new("CBS (Boston)", "Family Feud", about), Verdict::Likely);
 }
 
 #[test]
