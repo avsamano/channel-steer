@@ -16,6 +16,7 @@ const PENDING: Duration = Duration::from_secs(15);
 /// Requests this close together are one person tuning, since players retry.
 const SAME_TUNE: Duration = Duration::from_secs(10);
 const KEEP: usize = 200;
+const FAILED: &str = "lookup failed";
 /// Bytes in the decision log before it starts a new file.
 const LOG_LIMIT: u64 = 5_000_000;
 
@@ -73,6 +74,9 @@ impl Steerer {
             Err(_) => self.failed(wanted, "Dispatcharr took too long"),
         };
         let now = Instant::now();
+        // Only recent picks matter, so forget the rest.
+        let recent = SAME_TUNE.max(Duration::from_secs(self.cfg.override_secs));
+        state.last.retain(|_, (at, _)| now - *at < recent);
         let opened = if self.cfg.mode == Mode::Steer { target.clone() } else { wanted.to_string() };
         let repeat = state.last.get(wanted).is_some_and(|(at, t)| now - *at < SAME_TUNE && *t == target);
         if !repeat {
@@ -84,8 +88,7 @@ impl Steerer {
     }
 
     fn failed(&self, wanted: &str, why: &str) -> (String, String) {
-        log::warn!("lookup failed, opening the channel as picked: {why}");
-        (wanted.to_string(), format!("lookup failed, so opened as picked ({why})"))
+        (wanted.to_string(), format!("{FAILED}, so opened as picked ({why})"))
     }
 
     async fn decide(&self, wanted: &str, state: &mut State) -> Result<(String, String), Error> {
@@ -192,6 +195,7 @@ impl Steerer {
                 row.picked,
                 row.reason
             ),
+            None if row.reason.starts_with(FAILED) => log::warn!("normal | {} | {}", row.picked, row.reason),
             None => log::info!("normal | {} | {}", row.picked, row.reason),
         }
         if let Err(e) = self.save(&row) {

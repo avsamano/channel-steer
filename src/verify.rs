@@ -9,6 +9,7 @@ use crate::dispatcharr::{Dispatcharr, Error, USER_AGENT};
 use crate::fingerprint::{self, AUDIO_RATE, HEIGHT, Recording, Score, VIDEO_FPS, WIDTH};
 use crate::listing::Listing;
 use crate::matcher::{Verdict, compare};
+use crate::quiet::Quiet;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -65,6 +66,11 @@ impl Ledger {
     pub fn due(&self, pair: &Pair, gap: Duration, now: Instant) -> bool {
         self.standing(pair) == Standing::Unknown
             && self.0.get(pair).and_then(|h| h.last).is_none_or(|t| now.duration_since(t) >= gap)
+    }
+
+    /// A check that couldn't finish isn't a miss, but it waits its turn before the next try.
+    pub fn postpone(&mut self, pair: Pair, now: Instant) {
+        self.0.entry(pair).or_default().last = Some(now);
     }
 
     pub fn record(&mut self, pair: Pair, matched: bool, now: Instant) {
@@ -124,15 +130,20 @@ impl Checker {
     /// Someone is opening a channel, so free up the stream a check is using.
     pub fn make_way(&self, channel: &str) {
         self.stop.notify_waiters();
-        *self.picked.lock().unwrap().entry(channel.to_string()).or_default() += 1;
+        if self.api.name(channel).is_some() {
+            *self.picked.lock().unwrap().entry(channel.to_string()).or_default() += 1;
+        }
     }
 
     pub async fn run(self: Arc<Self>) {
         let mut partners: HashMap<(String, i64), Vec<Partner>> = HashMap::new();
+        let mut quiet = Quiet::default();
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
-            if let Err(e) = self.round(&mut partners).await {
-                log::warn!("couldn't check for matching channels: {e}");
+            match self.round(&mut partners).await {
+                Err(e) if quiet.failed(&e, Instant::now()) => log::warn!("couldn't check for matching channels: {e}"),
+                Ok(()) if quiet.worked() => log::info!("checking for matching channels works again"),
+                _ => {}
             }
         }
     }
@@ -173,7 +184,13 @@ impl Checker {
                 return Ok(());
             }
             let score = tokio::select! {
-                s = self.compare_live(&id, &partner.id) => s?,
+                s = self.compare_live(&id, &partner.id) => match s {
+                    Ok(score) => score,
+                    Err(e) => {
+                        self.ledger.lock().unwrap().postpone(partner.pair.clone(), Instant::now());
+                        return Err(format!("{} and {}: {e}", item.channel, partner.name));
+                    }
+                },
                 _ = self.stop.notified() => {
                     log::info!("check: stopped because someone opened a channel");
                     return Ok(());
@@ -320,6 +337,19 @@ mod tests {
         };
         assert!(tokio::time::timeout(Duration::from_millis(20), check).await.is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_check_waits_before_trying_again() {
+        let (gap, t) = (Duration::from_secs(240), Instant::now());
+        let pair = Pair::new(("a", &Listing::default()), ("b", &Listing::default()));
+        let mut l = Ledger::default();
+        for i in 0..10 {
+            l.postpone(pair.clone(), t + gap * i);
+            assert!(!l.due(&pair, gap, t + gap * i + Duration::from_secs(20)));
+            assert!(l.due(&pair, gap, t + gap * (i + 1)));
+        }
+        assert_eq!(l.standing(&pair), Standing::Unknown);
     }
 
     #[test]

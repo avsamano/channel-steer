@@ -7,6 +7,7 @@ pub mod dispatcharr;
 pub mod fingerprint;
 pub mod listing;
 pub mod matcher;
+pub mod quiet;
 pub mod scan;
 pub mod steer;
 pub mod teams;
