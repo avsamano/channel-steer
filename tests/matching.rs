@@ -264,3 +264,11 @@ fn missing_guide_data() {
     let named = Listing::new("NFL 03: Bills vs Patriots @ 1:00 PM ET", &Value::Null);
     check(&named, &live("ESPN", "NFL Football", "Bills at Patriots"), Verdict::Likely);
 }
+
+#[test]
+fn reasons_are_accurate() {
+    let why = |a: &Listing, b: &Listing| compare(a, b, RULES).why;
+    let (news, show) = (item("CBS 2", "Local News", "", json!({})), item("TBS", "Friends", "", json!({})));
+    assert_eq!(why(&news, &show), "different titles");
+    assert_eq!(why(&news, &item("CBS 4", "Local News", "", json!({}))), "the title is too general to compare");
+}

@@ -149,8 +149,13 @@ impl Steerer {
             if let Some(proof) = proof {
                 return Ok((id.clone(), proof));
             }
-            let maybe = if m.verdict == Verdict::Likely { "probably the same, not confirmed. " } else { "" };
-            why.insert(0, format!("{}: {maybe}{}", item.channel, m.why));
+            why.insert(
+                0,
+                match m.verdict {
+                    Verdict::Likely => format!("{}: probably the same, but not confirmed ({})", item.channel, m.why),
+                    _ => format!("{}: {}", item.channel, m.why),
+                },
+            );
         }
         why.truncate(6);
         stay(&why.join("; "))

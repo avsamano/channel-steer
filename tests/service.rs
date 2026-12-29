@@ -242,7 +242,10 @@ async fn log_mode_moves_nobody() {
     assert_eq!(r.tune("SKY").await, "SKY");
     assert!(r.steerer.history()[0].matched);
     let page = r.text("/").await;
-    assert!(page.contains("same live event (NFL game") && page.contains("Source code"));
+    assert!(
+        page.contains("same live event (NFL game, Buffalo Bills and New England Patriots)")
+            && page.contains("Source code")
+    );
 }
 
 #[tokio::test]

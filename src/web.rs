@@ -17,7 +17,7 @@ const SOURCE: &str = "https://github.com/avsamano/channel-steer";
 
 const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:1000px;padding:0 1rem}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
-.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}ul{margin-top:.25rem}";
+.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}";
 
 pub struct App {
     pub cfg: Arc<Config>,
@@ -145,5 +145,5 @@ async fn on_now(app: &App) -> Response {
         list(&found.same),
         list(&found.likely)
     );
-    Html(page("On now", &body)).into_response()
+    Html(page("On Now", &body)).into_response()
 }

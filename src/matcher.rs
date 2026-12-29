@@ -331,6 +331,14 @@ fn dates_conflict(a: &Listing, b: &Listing) -> bool {
     !x.is_empty() && !y.is_empty() && !x.iter().any(|d| y.iter().any(|e| (*d - *e).num_days().abs() <= 1))
 }
 
+fn capitalize(name: &str) -> String {
+    let word = |w: &str| w[..1].to_uppercase() + &w[1..];
+    name.split(' ')
+        .map(|w| if w.is_ascii() && !w.is_empty() { word(w) } else { w.to_string() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn compare_games(
     a: &Listing,
     b: &Listing,
@@ -350,7 +358,7 @@ fn compare_games(
             return no("different games");
         };
         sure = ga.len() == 1 && gb.len() == 1;
-        let names: Vec<&str> = sides.iter().map(|t| t.split(':').nth(1).unwrap()).collect();
+        let names: Vec<String> = sides.iter().map(|t| capitalize(t.split(':').nth(1).unwrap())).collect();
         if sure {
             format!("{} game, {}", league.to_uppercase(), names.join(" and "))
         } else {
@@ -361,7 +369,7 @@ fn compare_games(
     {
         // One listing fits a pro game and the other doesn't, so the sport may differ.
         sure = ga.is_empty() == gb.is_empty();
-        format!("{} and {}", ma.0, ma.1)
+        format!("{} and {}", capitalize(&ma.0), capitalize(&ma.1))
     } else {
         return no("different matchups");
     };
@@ -432,7 +440,8 @@ fn same_event_title(a: &str, b: &str) -> bool {
 
 fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Match {
     if too_generic(a) || too_generic(b) {
-        return no("a title is too general to compare");
+        let differ = core_title(a) != core_title(b);
+        return no(if differ { "different titles" } else { "the title is too general to compare" });
     }
     let Some(gap) = gap else {
         return no("no guide times to compare");

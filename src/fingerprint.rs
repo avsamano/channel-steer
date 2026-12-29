@@ -10,6 +10,9 @@
 //!
 //! Each is compared at every possible delay. A match needs several seconds that
 //! agree at one delay, so an ad break in part of the recording doesn't matter.
+//!
+//! The sound comparison follows Haitsma and Kalker, "A Highly Robust Audio Fingerprinting
+//! System" (ISMIR 2002), sections 4.2 and 4.3.
 
 use rustfft::{FftPlanner, num_complex::Complex};
 
@@ -23,7 +26,7 @@ const HOP: usize = 64;
 const BANDS: usize = 33;
 /// Audio frames compared together, about 3 seconds.
 const AUDIO_BLOCK: usize = 256;
-/// Unrelated sound disagrees on about half of the bits.
+/// Unrelated sound disagrees on about half of the bits. The paper allows 0.35.
 const MAX_BIT_ERROR: f64 = 0.30;
 /// Video frames compared together, 4 seconds.
 const VIDEO_BLOCK: usize = 40;
