@@ -19,7 +19,7 @@ RUN xx-cargo build --release --locked --target-dir /out \
 FROM alpine:3
 RUN apk add --no-cache ffmpeg su-exec tzdata && mkdir -p /data
 COPY --from=build /channel-steer /usr/local/bin/channel-steer
-COPY LICENSE /usr/share/licenses/channel-steer/LICENSE
+COPY LICENSE THIRD-PARTY-LICENSES.txt /usr/share/licenses/channel-steer/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

@@ -4,6 +4,7 @@
 data
 docs
 tests
+tools
 private
 target
 *.md
