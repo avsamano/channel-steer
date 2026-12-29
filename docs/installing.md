@@ -114,4 +114,4 @@ Each update also leaves the old image behind. `docker image prune` removes image
 
 Pull the newest image and recreate the container, keeping the same `/data` folder. With Compose, that's `docker compose pull` and then `docker compose up -d`.
 
-`latest` is always the newest release. To stay on one version, use its number as the tag, like `0.1.0`.
+`latest` is always the newest full release. To stay on one version, use its number as the tag, like `0.1.0`.
