@@ -2,7 +2,7 @@
 # check=skip=SecretsUsedInArgOrEnv
 
 # Build stage: compile on the build machine for whichever processor the image is for.
-FROM --platform=$BUILDPLATFORM tonistiigi/xx:1 AS xx
+FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.6.1 AS xx
 FROM --platform=$BUILDPLATFORM rust:1-alpine AS build
 COPY --from=xx / /
 RUN apk add --no-cache clang lld musl-dev
