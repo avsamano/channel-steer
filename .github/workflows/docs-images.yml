@@ -11,6 +11,7 @@ on:
       - "src/scan.rs"
       - "src/matcher.rs"
       - "src/listing.rs"
+      - "src/guide.rs"
       - "Cargo.toml"
       - "tools/docs_images.py"
       - ".github/workflows/docs-images.yml"

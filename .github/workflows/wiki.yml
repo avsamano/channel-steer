@@ -18,6 +18,8 @@ concurrency:
 
 jobs:
   wiki:
+    # The wiki describes main, so other branches never write to it.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check out the code
