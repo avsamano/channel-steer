@@ -1,0 +1,128 @@
+name: Publish image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Check the version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" pyproject.toml || { echo "::error::pyproject.toml doesn't say ${GITHUB_REF_NAME#v}."; exit 1; }
+
+      - name: Run the tests
+        run: python3 -m unittest discover -s tests -t .
+
+      - name: Pick image names
+        id: names
+        run: |
+          names="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [ -n "$DOCKERHUB_USERNAME" ]; then
+            names="$names"$'\n'"docker.io/${DOCKERHUB_USERNAME,,}/channel-steer"
+          else
+            echo "::warning::DOCKERHUB_USERNAME isn't set, so this run only publishes to GitHub's registry."
+          fi
+          {
+            echo "list<<EOF"
+            echo "$names"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Work out tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.names.outputs.list }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,prefix=sha-
+
+      - name: Set up emulation for ARM builds
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub's registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check the image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA::7}"
+          docker pull -q "$image"
+
+          echo "Starts and asks for an address:"
+          out="$(docker run --rm "$image" 2>&1 || true)"
+          echo "$out"
+          echo "$out" | grep -q "DISPATCHARR_URL isn't set" || { echo "::error::The image didn't start as expected."; exit 1; }
+
+          echo "Answers requests, reads its settings, and writes to /data:"
+          docker run -d --name check -p 9292:9292 -e DISPATCHARR_URL=http://tv.invalid:9191 "$image"
+          for _ in $(seq 20); do curl -fs localhost:9292/healthz && break; sleep 1; done
+          where="$(curl -s -o /dev/null -w '%{redirect_url}' localhost:9292/proxy/ts/stream/00000000-0000-4000-8000-000000000001)"
+          echo "$where"
+          docker logs check
+          [ "$where" = "http://tv.invalid:9191/proxy/ts/stream/00000000-0000-4000-8000-000000000001" ] || { echo "::error::Wrong redirect."; exit 1; }
+          docker exec check test -s /data/decisions.jsonl || { echo "::error::No decision log written."; exit 1; }
+          docker rm -f check
+
+          echo "Honors TZ:"
+          zone="$(docker run --rm -e TZ=America/New_York "$image" python -c "import time; time.tzset(); print(time.tzname[0])")"
+          echo "$zone"
+          [ "$zone" = "EST" ] || { echo "::error::TZ didn't take effect."; exit 1; }
+
+          echo "Declares only the expected variables:"
+          names="$(docker buildx imagetools inspect "$image" --format '{{range (index .Image "linux/amd64").Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | sed '/^$/d' | sort | tr '\n' ' ')"
+          echo "Found: $names"
+          if [ "$names" != "DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE NEVER_STEER PATH PGID PUID TZ " ]; then
+            echo "Expected: DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE NEVER_STEER PATH PGID PUID TZ"
+            exit 1
+          fi
+
+      - name: Update the Docker Hub description
+        if: env.DOCKERHUB_USERNAME != '' && startsWith(github.ref, 'refs/tags/v')
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/channel-steer
+          short-description: Send Jellyfin viewers of the same broadcast to one shared Dispatcharr stream
+          readme-filepath: ./README.md
+          enable-url-completion: true

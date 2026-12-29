@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install and test
+        run: |
+          pip install ".[dev]"
+          pytest
+
+      - name: Build the image
+        run: docker build -t channel-steer:test .
+
+      - name: Check it starts
+        run: |
+          out="$(docker run --rm channel-steer:test 2>&1 || true)"
+          echo "$out"
+          echo "$out" | grep -q "DISPATCHARR_URL isn't set"

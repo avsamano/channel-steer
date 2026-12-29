@@ -1,0 +1,12 @@
+services:
+  channel-steer:
+    image: avsamano/channel-steer:latest
+    # To build from this folder's code instead of pulling the published image,
+    # replace the image line above with:  build: .
+    container_name: channel-steer
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "9292:9292"
+    volumes:
+      - ./data:/data
