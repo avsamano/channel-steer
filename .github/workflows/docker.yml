@@ -143,11 +143,16 @@ jobs:
           echo "Runs on ARM:"
           docker run --rm --platform linux/arm64 "$image" 2>&1 | grep "DISPATCHARR_URL isn't set"
 
+          echo "Leaves only the required variables blank:"
+          blank="$(docker inspect "$image" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '=$' | sort | tr '\n' ' ')"
+          echo "Found: $blank"
+          [ "$blank" = "DISPATCHARR_API_KEY= DISPATCHARR_URL= " ] || { echo "::error::An optional variable is blank."; exit 1; }
+
           echo "Declares only the expected variables:"
           names="$(docker buildx imagetools inspect "$image" --format '{{range (index .Image "linux/amd64").Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | sed '/^$/d' | sort | tr '\n' ' ')"
           echo "Found: $names"
-          if [ "$names" != "DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE NEVER_STEER PATH PGID PUID TZ VERIFY " ]; then
-            echo "Expected: DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE NEVER_STEER PATH PGID PUID TZ VERIFY"
+          if [ "$names" != "DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE PATH PGID PUID TZ VERIFY " ]; then
+            echo "Expected: DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE PATH PGID PUID TZ VERIFY"
             exit 1
           fi
 

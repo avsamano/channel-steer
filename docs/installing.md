@@ -28,6 +28,10 @@ Create a container from the `latest` tag of `avsamano/channel-steer` with these 
 | Folder or volume mapping | A folder on your machine, mapped to `/data` in the container |
 | Restart policy | Always, or unless stopped |
 
+Optional settings that aren't in the app's list, like `NEVER_STEER`, can be added as new environment variables. If the app won't accept a blank value for one you don't need, remove that row.
+
+Some apps choose the outside port for you. If yours isn't 9292, use that number wherever these pages say 9292.
+
 ### With Docker Compose
 
 1. Download [`docker-compose.yml`](../docker-compose.yml) and [`.env.example`](../.env.example) into a folder.

@@ -1,6 +1,6 @@
 # Settings
 
-Set these as environment variables on the container, then recreate it. A blank value uses the default.
+Set these as environment variables on the container, then recreate it. A blank value uses the default, and so does leaving the variable out.
 
 | Variable | Default | What it does |
 | --- | --- | --- |

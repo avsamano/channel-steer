@@ -28,13 +28,13 @@ LABEL org.opencontainers.image.title="channel-steer" \
       org.opencontainers.image.source="https://github.com/avsamano/channel-steer" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
-# The settings a person fills in when creating the container.
+# The settings a person fills in when creating the container. Only required ones may be blank
+# here, because some Docker apps refuse to create a container with a blank value.
 ENV DISPATCHARR_URL="" \
     DISPATCHARR_API_KEY="" \
     MODE="log" \
     VERIFY="false" \
     LINEUP_PATH="/hdhr/lineup.json" \
-    NEVER_STEER="" \
     TZ="Etc/UTC" \
     PUID="1000" \
     PGID="1000"
