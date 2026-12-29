@@ -1,0 +1,59 @@
+name: Remake docs images
+
+# The pictures in the README and docs come from the program's own pages. When code that shapes
+# those pages changes on main, this remakes them and commits any that changed.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/web.rs"
+      - "src/steer.rs"
+      - "src/scan.rs"
+      - "src/matcher.rs"
+      - "src/listing.rs"
+      - "Cargo.toml"
+      - "tools/docs_images.py"
+      - ".github/workflows/docs-images.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: docs-images
+  cancel-in-progress: true
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build the program and install Playwright and a font
+        run: |
+          rustup update stable
+          cargo build --release --locked
+          pip install playwright
+          sudo apt-get update
+          sudo apt-get install -y fonts-inter
+
+      - name: Make the images
+        env:
+          CHROME: /usr/bin/google-chrome
+        run: python tools/docs_images.py
+
+      - name: Commit any that changed
+        run: |
+          git add docs/images
+          if git diff --cached --quiet; then
+            echo "The images are already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Remake docs images"
+          git push

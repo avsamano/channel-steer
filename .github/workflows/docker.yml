@@ -41,16 +41,26 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Work out tags
+      # The image is pushed under a test tag first. The tags people install only move
+      # once that image passes its checks.
+      - name: Work out the test tag
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ steps.names.outputs.list }}
+          tags: type=sha,prefix=sha-
+          labels: org.opencontainers.image.licenses=AGPL-3.0-only
+
+      - name: Work out the release tags
+        id: release
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.names.outputs.list }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,prefix=sha-
 
       - name: Set up emulation for ARM builds
         uses: docker/setup-qemu-action@v4
@@ -72,7 +82,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and publish
+      - name: Build and push the test tag
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -110,7 +120,10 @@ jobs:
           case "$zone" in EST|EDT) ;; *) echo "::error::TZ didn't take effect."; exit 1 ;; esac
 
           echo "Has ffmpeg, runs as the chosen user, and includes the license:"
-          docker run --rm -e PUID=1234 "$image" sh -c 'ffmpeg -version | head -1 && [ "$(id -u)" = 1234 ] && grep -q AFFERO /usr/share/licenses/channel-steer/LICENSE'
+          docker run --rm -e PUID=1234 "$image" sh -c 'ffmpeg -version | head -1 && [ "$(id -u)" = 1234 ] && grep -q AFFERO /usr/share/licenses/channel-steer/LICENSE && test -s /usr/share/licenses/channel-steer/THIRD-PARTY-LICENSES.txt'
+
+          echo "Names the right license:"
+          docker inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' | grep -x "AGPL-3.0-only"
 
           echo "Runs on ARM:"
           docker run --rm --platform linux/arm64 "$image" 2>&1 | grep "DISPATCHARR_URL isn't set"
@@ -122,6 +135,17 @@ jobs:
             echo "Expected: DISPATCHARR_API_KEY DISPATCHARR_URL LINEUP_PATH MODE NEVER_STEER PATH PGID PUID TZ VERIFY"
             exit 1
           fi
+
+      # On a manual run there are no release tags, so this only reapplies the test tag.
+      - name: Publish the release tags
+        env:
+          TEST_TAGS: ${{ steps.meta.outputs.tags }}
+          RELEASE_TAGS: ${{ steps.release.outputs.tags }}
+        run: |
+          for tag in ${RELEASE_TAGS:-$TEST_TAGS}; do
+            echo "$tag"
+            docker buildx imagetools create -t "$tag" "${tag%:*}:sha-${GITHUB_SHA::7}"
+          done
 
       - name: Update the Docker Hub description
         if: env.DOCKERHUB_USERNAME != '' && startsWith(github.ref, 'refs/tags/v')
