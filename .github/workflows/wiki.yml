@@ -1,0 +1,60 @@
+name: Update wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "tools/build_wiki.py"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wiki
+  cancel-in-progress: false
+
+jobs:
+  wiki:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      # GitHub only creates a wiki once someone saves its first page by hand.
+      - name: See if the wiki exists
+        id: wiki
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          if git ls-remote "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.wiki.git" >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::There's no wiki yet. Turn it on in the repo's settings, save a first page, and run this again."
+          fi
+
+      - name: Check out the wiki
+        if: steps.wiki.outputs.ready
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}.wiki
+          path: wiki
+
+      - name: Build wiki pages from docs
+        run: python tools/build_wiki.py docs wiki "${{ github.repository }}"
+
+      - name: Publish
+        if: steps.wiki.outputs.ready
+        working-directory: wiki
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki already up to date."
+          else
+            git commit -m "Update wiki from docs at ${GITHUB_SHA::7}"
+            git push
+          fi

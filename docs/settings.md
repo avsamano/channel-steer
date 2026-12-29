@@ -1,0 +1,29 @@
+# Settings
+
+Set these as environment variables on the container, then recreate it. A blank value uses the default.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `DISPATCHARR_URL` | None, required | Dispatcharr's address |
+| `DISPATCHARR_PUBLIC_URL` | Same as `DISPATCHARR_URL` | The address Jellyfin should use for video, if it can't open the one above |
+| `DISPATCHARR_API_KEY` | None | An admin user's API key. Without it, nothing is matched |
+| `MODE` | `log` | `log` records matches without moving anyone. `steer` moves them |
+| `CONFIDENCE` | `certain` | `certain` moves people only for proven matches. `likely` also accepts probable ones |
+| `VERIFY` | `false` | `true` confirms probable matches by comparing the video. See [The Video Check](video-check.md) |
+| `VERIFY_KEEP_FREE` | `1` | Provider streams to leave unused while checking video |
+| `VERIFY_SECONDS` | `45` | How long each video check records, from 20 to 120 |
+| `VERIFY_GAP_SECONDS` | `240` | Time between checks of the same two channels |
+| `PROVIDER_STREAMS` | Read from Dispatcharr | How many streams your provider allows at once |
+| `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched |
+| `NEVER_STEER` | None | Parts of channel names to leave alone, separated by commas |
+| `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
+| `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
+| `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
+| `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
+| `PORT` | `9292` | The port inside the container |
+| `DATA_DIR` | `/data` | Where the decision log is kept inside the container |
+| `TZ` | `Etc/UTC` | Your time zone, for log times |
+| `PUID` / `PGID` | `1000` | The user and group that own the data files |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
+
+The pages on port 9292 have no login. Keep the port on your home network.

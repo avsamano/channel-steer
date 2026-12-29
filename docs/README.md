@@ -1,0 +1,10 @@
+# channel-steer Docs
+
+channel-steer sends people watching the same thing in Jellyfin on different channels to one shared Dispatcharr stream. Start with Installing.
+
+| Page | What it covers |
+| --- | --- |
+| [Installing](installing.md) | Running the container, connecting Jellyfin, storage, and updating |
+| [Settings](settings.md) | Every environment variable and its default |
+| [How Matching Works](matching.md) | What counts as the same broadcast, and what viewers notice |
+| [The Video Check](video-check.md) | Confirming uncertain matches by comparing the video and sound |

@@ -5,7 +5,7 @@ A missed match costs one extra stream. A wrong match puts someone on something t
 | Answer | What happens |
 | --- | --- |
 | The same | The guide proves it. People are moved to the channel already playing |
-| Probably the same | It looks right, but the guide can't prove it. Nobody is moved unless the video check confirms it, or `CONFIDENCE` is `likely` |
+| Probably the same | It looks right, but the guide can't prove it. Nobody is moved unless the [video check](video-check.md) confirms it, or `CONFIDENCE` is `likely` |
 | Different | Nobody is moved |
 
 ## Live Games
@@ -45,28 +45,6 @@ Movies need the same title, start time, and release year or movie ID. Live speci
 - A pregame or postgame show with the game itself
 - Men's and women's games
 - Channels named in `NEVER_STEER`
-
-## The Video Check
-
-With `VERIFY` on, channel-steer tests the pairs that are probably the same. While someone watches the first channel, it records about 45 seconds of both and compares them.
-
-Two channels never match exactly, so it ignores what channels change:
-
-| Difference | How it's handled |
-| --- | --- |
-| Logos and score boxes | It compares movement, and things that stay still have none. It also skips the edges of the picture |
-| A delay between channels | It tries every delay up to about 35 seconds |
-| Different ads | It needs only 8 seconds that agree. If an ad break hides the match, it tries again a few minutes later |
-| Different commentary | Matching video or matching sound is enough on its own |
-| Picture quality and volume | It uses a tiny gray picture, and compares pitch changes instead of loudness |
-
-The sound comparison follows Haitsma and Kalker, [A Highly Robust Audio Fingerprinting System](https://archives.ismir.net/ismir2002/paper/000014.pdf) (ISMIR 2002). Section 4.2 describes the pitch bands and frame sizes, and section 4.3 the limit on how many bits may differ. The paper allows 35 percent, and channel-steer allows 30 to be stricter.
-
-Two channels can also show the same ad or theme song at once. To rule that out, it needs two matches at least four minutes apart. After four misses in a row, it stops checking that pair until the next program.
-
-The check never overrules the guide. If the guide says two episodes are different, they stay different.
-
-It can't match two separate productions of one game, like the home and away broadcasts, because the cameras are different. Those are only matched when the guide proves the game is the same.
 
 ## What Viewers Notice
 
