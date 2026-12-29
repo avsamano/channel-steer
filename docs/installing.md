@@ -41,6 +41,7 @@ docker run -d --name channel-steer --restart unless-stopped \
   -e DISPATCHARR_URL=http://my-server:9191 \
   -e DISPATCHARR_API_KEY=your-key-here \
   -p 9292:9292 \
+  --log-opt max-size=10m --log-opt max-file=3 \
   -v /path/to/channel-steer-data:/data \
   avsamano/channel-steer:latest
 ```
@@ -96,6 +97,18 @@ The pages on port 9292 have no login. Keep the port on your home network.
 `/on-now` has a list called Probably the Same. If channels you care about keep landing there, set `VERIFY` to `true` and recreate the container.
 
 The check opens a second channel for about 45 seconds, which uses one of your provider's streams. It waits until enough streams are free, and stops as soon as someone opens a channel. Dispatcharr's tuner count tells it how many streams you have. If that number is higher than your provider allows, set `PROVIDER_STREAMS` to the real limit.
+
+## Storage
+
+| What | Most it can use |
+| --- | --- |
+| The decision log in `/data` | About 10 MB, in two files |
+| Recordings for the video check | A few MB, deleted after each check |
+| The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
+
+If you create the container in a Docker app, look for a log size setting there, or set a limit for all containers in Docker's own settings.
+
+Each update also leaves the old image behind. `docker image prune` removes images that no container uses and that have lost their tag.
 
 ## Updating
 

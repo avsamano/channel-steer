@@ -10,3 +10,9 @@ services:
       - "9292:9292"
     volumes:
       - ./data:/data
+    # Docker keeps a container's log forever unless it's told not to.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -7,6 +7,7 @@ use crate::verify::{Checker, Pair, Standing};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ const PENDING: Duration = Duration::from_secs(15);
 /// Requests this close together are one person tuning, since players retry.
 const SAME_TUNE: Duration = Duration::from_secs(10);
 const KEEP: usize = 200;
+/// Bytes in the decision log before it starts a new file.
+const LOG_LIMIT: u64 = 5_000_000;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Decision {
@@ -38,6 +41,15 @@ pub struct Steerer {
     checker: Arc<Checker>,
     state: tokio::sync::Mutex<State>,
     history: Mutex<VecDeque<Decision>>,
+}
+
+/// Adds a line, keeping one older file, so the two together stay under about twice the limit.
+fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        std::fs::rename(path, path.with_extension("jsonl.1"))?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")
 }
 
 impl Steerer {
@@ -191,12 +203,8 @@ impl Steerer {
     }
 
     fn save(&self, row: &Decision) -> std::io::Result<()> {
-        let path = std::path::Path::new(&self.cfg.data_dir).join("decisions.jsonl");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5_000_000) {
-            std::fs::rename(&path, path.with_extension("jsonl.1"))?;
-        }
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-        writeln!(file, "{}", serde_json::to_string(row)?)
+        let path = Path::new(&self.cfg.data_dir).join("decisions.jsonl");
+        append_capped(&path, &serde_json::to_string(row)?, LOG_LIMIT)
     }
 
     /// Makes earlier tunes look older, for tests.
@@ -205,5 +213,24 @@ impl Steerer {
         let mut state = self.state.lock().await;
         state.last.values_mut().for_each(|(at, _)| *at -= by);
         state.pending.values_mut().for_each(|at| *at -= by);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_decision_log_stops_growing() {
+        let dir = std::env::temp_dir().join("channel-steer-log-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..5000 {
+            append_capped(&dir.join("decisions.jsonl"), &format!("line {i}"), 1000).unwrap();
+        }
+        let sizes: Vec<u64> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().metadata().unwrap().len()).collect();
+        assert!(sizes.len() == 2 && sizes.iter().all(|s| *s < 1100), "{sizes:?}");
+        assert!(std::fs::read_to_string(dir.join("decisions.jsonl")).unwrap().ends_with("line 4999\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

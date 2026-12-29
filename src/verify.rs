@@ -80,6 +80,24 @@ impl Ledger {
     }
 }
 
+/// A temporary folder that's deleted when a check ends, even if it's cut short.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Partner {
     pair: Pair,
     id: String,
@@ -214,11 +232,10 @@ impl Checker {
     }
 
     async fn compare_live(&self, a: &str, b: &str) -> Result<Score, Error> {
-        let dir = std::env::temp_dir().join(format!("channel-steer-{}", std::process::id()));
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-        let result = tokio::try_join!(self.record(a, &dir, "a"), self.record(b, &dir, "b"));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        let (a, b) = result?;
+        // The name stays the same, so anything left by a crash is replaced by the next check.
+        let dir = Scratch::new(&format!("channel-steer-{}", self.cfg.port)).map_err(|e| e.to_string())?;
+        let (a, b) = tokio::try_join!(self.record(a, &dir.0, "a"), self.record(b, &dir.0, "b"))?;
+        drop(dir);
         tokio::task::spawn_blocking(move || fingerprint::compare(&a, &b)).await.map_err(|e| e.to_string())
     }
 
@@ -291,6 +308,18 @@ mod tests {
         assert_eq!(l.standing(&pair), Standing::Confirmed);
         // The next program starts over.
         assert_eq!(l.standing(&Pair::new(("a", &item(3)), ("b", &item(2)))), Standing::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_check_cut_short_leaves_no_files() {
+        let path = std::env::temp_dir().join("channel-steer-scratch-test");
+        let check = async {
+            let dir = Scratch::new("channel-steer-scratch-test").unwrap();
+            std::fs::write(dir.0.join("a.gray"), b"video").unwrap();
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(20), check).await.is_err());
+        assert!(!path.exists());
     }
 
     #[test]
