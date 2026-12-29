@@ -72,7 +72,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let app = router(Arc::new(App { cfg, api, steerer, scanning: Default::default() }));
+    let app = router(Arc::new(App { cfg, api, steerer, scanning: Default::default(), repaired: Default::default() }));
     let stop = async {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");

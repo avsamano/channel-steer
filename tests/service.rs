@@ -57,6 +57,27 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
     if path.starts_with("/proxy/ts/stream/") {
         return Json(json!({"opened": req.uri().to_string()})).into_response();
     }
+    if path.starts_with("/output/epg") {
+        if s.lock().unwrap().broken {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let at = |mins| (Utc::now() + Mins::minutes(mins)).format("%Y%m%d%H%M%S +0000").to_string();
+        let row = |title: &str, desc: &str| {
+            format!(
+                "  <programme start=\"{}\" stop=\"{}\" channel=\"7\">\n    <title>{title}</title>\n    <desc>{desc}</desc>\n  </programme>\n",
+                at(-20),
+                at(100)
+            )
+        };
+        let end = if path.ends_with("/Cut") { "" } else { "</tv>\n" };
+        return format!(
+            "<?xml version=\"1.0\"?>\n<tv asked=\"{}\">\n  <channel id=\"7\">\n    <display-name>Film One</display-name>\n    <icon src=\"{base}/logo/1\" />\n  </channel>\n{}{}{end}",
+            req.uri().to_string().replace('&', "+"),
+            row("Harbor Lights", "Two rivals. (movie) - 2001"),
+            row("Tiny Trains ᴺᵉʷ", "A friend. (Kids)")
+        )
+        .into_response();
+    }
     if path == "/hdhr/discover.json" {
         return Json(json!({"BaseURL": format!("{base}/hdhr"), "LineupURL": format!("{base}/hdhr/lineup.json"), "TunerCount": 4})).into_response();
     }
@@ -124,8 +145,14 @@ impl Rig {
         let api = Arc::new(Dispatcharr::new(cfg.clone()));
         let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
         let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker));
-        let at =
-            serve(router(Arc::new(App { cfg, api, steerer: steerer.clone(), scanning: Default::default() }))).await;
+        let at = serve(router(Arc::new(App {
+            cfg,
+            api,
+            steerer: steerer.clone(),
+            scanning: Default::default(),
+            repaired: Default::default(),
+        })))
+        .await;
         Self { at, fake: fake_state, steerer }
     }
 
@@ -278,4 +305,35 @@ async fn why_page_explains_a_miss() {
     let page = r.text("/why?a=espn&b=NFLN").await;
     assert!(page.contains("<h2>Different</h2><p>same teams, but one is a replay</p>"), "{page}");
     assert!(r.text("/why?a=espn&b=%3Cb%3Enope").await.contains("No channel in the lineup is named &lt;b&gt;nope"));
+}
+
+#[tokio::test]
+async fn the_guide_is_repaired_on_its_way() {
+    let r = Rig::new(&[("DISPATCHARR_PUBLIC_URL", "http://tv.example")]).await;
+    let guide = r.text("/output/epg/Family?days=3&tvg_id_source=tvg_id").await;
+    // The profile and options reach Dispatcharr.
+    assert!(guide.contains("asked=\"/output/epg/Family?days=3+tvg_id_source=tvg_id\""), "{guide}");
+    assert!(guide.contains("<category>Movie</category>") && guide.contains("<date>2001</date>"), "{guide}");
+    assert!(guide.contains("<title>Tiny Trains</title>") && guide.contains("<new />"), "{guide}");
+    assert!(guide.contains("<icon src=\"http://tv.example/logo/1\" />") && guide.ends_with("</tv>\n"), "{guide}");
+    assert!(r.text("/").await.contains("Guide last sent"));
+}
+
+#[tokio::test]
+async fn half_a_guide_never_looks_whole() {
+    let r = Rig::new(&[]).await;
+    let half = reqwest::get(format!("{}/output/epg/Cut", r.at)).await.unwrap();
+    assert!(half.text().await.is_err());
+    assert!(r.text("/").await.contains("No guide sent"));
+    r.fake.lock().unwrap().broken = true;
+    assert_eq!(reqwest::get(format!("{}/output/epg", r.at)).await.unwrap().status(), 502);
+    assert_eq!(reqwest::get(format!("{}/output/m3u", r.at)).await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn guide_page_shows_each_row() {
+    let r = Rig::new(&[]).await;
+    let page = r.text("/guide").await;
+    assert!(page.contains("<td>Movies<td>0<td>1</tr>") && page.contains("<td>Kids<td>0<td>1</tr>"), "{page}");
+    assert!(page.contains("<b>Harbor Lights</b> <small>Film One</small>"), "{page}");
 }

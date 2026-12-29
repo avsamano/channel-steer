@@ -14,7 +14,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `VERIFY_SECONDS` | `45` | How long each video check records, from 20 to 120 |
 | `VERIFY_GAP_SECONDS` | `240` | Time between checks of the same two channels |
 | `PROVIDER_STREAMS` | Read from Dispatcharr | How many streams your provider allows at once |
-| `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched |
+| `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched, and the `/guide` page reads the same profile |
 | `NEVER_STEER` | None | Parts of channel names to leave alone, separated by commas |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
 | `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |

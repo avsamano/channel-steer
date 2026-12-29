@@ -16,6 +16,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Has a page that scans your guide and shows what it would group right now
 - Gives you the exact channel if you pick it a second time
 - Opens the channel you picked if a lookup fails
+- Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
 
 ## Example
 
@@ -41,6 +42,7 @@ The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki).
 | --- | --- |
 | [Installing](https://github.com/avsamano/channel-steer/wiki/Installing) | Running the container, connecting Jellyfin, storage, and updating |
 | [Settings](https://github.com/avsamano/channel-steer/wiki/Settings) | Every environment variable and its default |
+| [The Guide Repair](https://github.com/avsamano/channel-steer/wiki/The-Guide-Repair) | Filling in Jellyfin's Movies, Sports, Kids, and News rows |
 | [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
@@ -61,6 +63,7 @@ cargo run
 | `fingerprint.rs` | Comparing the video and sound of two recordings |
 | `verify.rs` | When to record, and how many matches to require |
 | `steer.rs` | Choosing the channel to open |
+| `guide.rs` | Repairing the guide on its way to Jellyfin |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 

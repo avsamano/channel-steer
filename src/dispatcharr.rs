@@ -95,6 +95,13 @@ impl Dispatcharr {
         Ok((res.text().await.map_err(|e| root(&e))?, kind))
     }
 
+    /// Start downloading the guide. It can be large, and Dispatcharr may need a while to build it.
+    pub async fn guide(&self, path: &str) -> Result<reqwest::Response, Error> {
+        let request = self.http.get(format!("{}{path}", self.cfg.internal)).timeout(Duration::from_secs(900));
+        let res = request.send().await.map_err(|e| root(&e))?;
+        if res.status().is_success() { Ok(res) } else { Err(format!("error {}", res.status())) }
+    }
+
     /// Channel IDs and names in lineup order. Reloaded hourly, or for an unknown channel.
     pub async fn lineup(&self, wanted: Option<&str>) -> Result<Arc<Vec<(String, String)>>, Error> {
         {
@@ -210,7 +217,7 @@ impl Dispatcharr {
 }
 
 /// The innermost message, which is the useful one ("Connection refused").
-fn root(e: &dyn std::error::Error) -> String {
+pub fn root(e: &dyn std::error::Error) -> String {
     let mut e = e;
     while let Some(next) = e.source() {
         e = next;

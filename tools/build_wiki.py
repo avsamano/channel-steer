@@ -16,13 +16,14 @@ PAGES = {
     "README.md": "Home",
     "installing.md": "Installing",
     "settings.md": "Settings",
+    "guide.md": "The-Guide-Repair",
     "matching.md": "How-Matching-Works",
     "video-check.md": "The-Video-Check",
 }
 
 SIDEBAR_GROUPS = [
     ("Setup", ["installing.md", "settings.md"]),
-    ("How It Works", ["matching.md", "video-check.md"]),
+    ("How It Works", ["guide.md", "matching.md", "video-check.md"]),
 ]
 
 LINK = re.compile(r"\]\(([^)\s]+)\)")

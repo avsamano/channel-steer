@@ -77,7 +77,7 @@ fn digits_date(s: &str) -> Option<NaiveDate> {
 }
 
 /// Takes labels like "ᴸᶦᵛᵉ", "ᴺᵉʷ", and "(New)" off a title, and returns them.
-fn take_labels(title: &str) -> (String, Vec<String>) {
+pub(crate) fn take_labels(title: &str) -> (String, Vec<String>) {
     static BRACKETED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)[(\[](live|new|premiere|repeat|rerun|replay)[)\]]").unwrap());
     let mut labels: Vec<String> = BRACKETED.captures_iter(title).map(|c| norm(&c[1])).collect();
@@ -115,7 +115,7 @@ fn split_description(text: &str) -> (String, Vec<String>, Option<NaiveDate>) {
 }
 
 /// Some guides put everything in the title: "Hot Bench - Trash and Dash".
-fn split_title(title: &str) -> Option<(String, String)> {
+pub(crate) fn split_title(title: &str) -> Option<(String, String)> {
     static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-:\u{2013}\u{2014}]\s+").unwrap());
     let found = GAP.find(title)?;
     let (name, rest) = (title[..found.start()].trim(), title[found.end()..].trim());
@@ -232,6 +232,17 @@ impl Listing {
             .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day.parse().ok()?))
             .min_by_key(|d| (*d - today).num_days().abs())
             .is_some_and(|d| d > today || self.is_past(d))
+    }
+
+    /// True when the title names some other day, like "Kings vs Rangers @ Nov 19".
+    pub(crate) fn titled_for_another_day(&self) -> bool {
+        let named = Self { channel: self.title.clone(), start: self.start, ..Default::default() };
+        let dates = Self { title: self.title.clone(), ..Default::default() }.written_dates();
+        // Evenings in the Americas are already the next day in UTC.
+        let near = |d: &NaiveDate| {
+            self.start.is_none_or(|s| *d == s.date_naive() || *d == (s - chrono::Duration::hours(8)).date_naive())
+        };
+        named.named_for_another_day() || !dates.iter().all(near)
     }
 
     /// Dates written out in the listing, like "12/27/2026" or "Dec 27, 2026".

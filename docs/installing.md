@@ -64,6 +64,8 @@ The container's log should show three lines starting with `check:` that end in `
 5. Open `http://my-server:9292/` to see its decisions as people watch. Highlighted rows are matches.
 6. When the matches look right, set `MODE` to `steer` and recreate the container.
 
+To fill in Jellyfin's Movies, Sports, Kids, and News rows, see [The Guide Repair](guide.md).
+
 If the tuner address includes a channel profile, like `/hdhr/Family`, set `LINEUP_PATH` to `/hdhr/Family/lineup.json`.
 
 To stop using channel-steer, put the old tuner address back and run Refresh Guide again. While the tuner points at channel-steer, Jellyfin can't open new channels if the container is stopped.
