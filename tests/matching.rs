@@ -432,3 +432,35 @@ fn event_channels_with_the_day_in_the_name() {
     check(&event(-3), &live, Verdict::No);
     check(&event(3), &live, Verdict::No);
 }
+
+#[test]
+fn team_rankings() {
+    let tv = live("FOX Sports 1", "College Basketball", "San Diego State at UCLA");
+    let about = json!({"is_live": true, "description": "The Aztecs visit Los Angeles. (College Basketball)"});
+    check(&tv, &item("Campus 4", "San Diego State Aztecs @ No. 11 UCLA Bruins", "", about), Verdict::Same);
+    check(&tv, &live("Campus 5", "College Basketball", "#20 San Diego State at #11 UCLA"), Verdict::Same);
+    check(&tv, &live("Campus 6", "College Basketball", "No. 11 UCLA at No. 4 USC"), Verdict::No);
+}
+
+#[test]
+fn a_station_in_state_college_can_show_a_pro_game() {
+    let game = |channel| live(channel, "NBA Basketball", "Houston Rockets at Los Angeles Lakers");
+    check(&game("NBC 6 WJAC Johnstown Altoona State College"), &game("NBC 4 New York"), Verdict::Same);
+}
+
+#[test]
+fn cfp_means_college_football() {
+    // Miami and Utah both have pro teams too.
+    let a = live("TNT", "College Football Playoff", "Miami vs. Utah");
+    check(&a, &live("ESPN", "CFP Quarterfinal", "Miami vs. Utah"), Verdict::Same);
+}
+
+#[test]
+fn notices_and_condensed_games() {
+    let notice = |channel| live(channel, "Stream is live at event time only.", "");
+    check(&notice("Hub 8"), &notice("Hub 9"), Verdict::No);
+    let game = live("NBC 4 New York", "NBA Basketball", "Houston Rockets at Los Angeles Lakers");
+    for title in ["NBA Playback", "Lakers Compacto"] {
+        check(&game, &live("Spectrum SportsNet", title, "Houston Rockets at Los Angeles Lakers"), Verdict::No);
+    }
+}

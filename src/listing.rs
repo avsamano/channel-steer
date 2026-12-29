@@ -188,14 +188,16 @@ impl Listing {
     }
 
     pub fn context(&self) -> String {
-        norm(&format!(
+        let all = format!(
             "{} {} {} {} {}",
             self.channel,
             self.title,
             self.sub_title,
             self.blurb(),
             self.categories.join(" ")
-        ))
+        );
+        // A town with TV stations, not a college game.
+        norm(&all).replace("state college", "")
     }
 
     pub fn minutes(&self) -> Option<i64> {
@@ -263,7 +265,7 @@ impl Listing {
 
     pub fn freshness(&self) -> Freshness {
         static REPLAY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
+            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|playback|compacto|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
         });
         static LIVE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\b(live|en vivo|en directo|en direct)\b").unwrap());

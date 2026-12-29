@@ -72,7 +72,7 @@ rx!(
 // in college basketball isn't Texans at Bengals.
 rx!(
     NOT_PRO,
-    r"\b(college|ncaa\w*|cfb|cbb|wnba|mls|nwsl|soccer|ahl|pwhl|ufl|cfl|minor league|milb|high school|g league|lacrosse|rugby|cricket)\b"
+    r"\b(college|ncaa\w*|cfb|cfp|cbb|wnba|mls|nwsl|soccer|ahl|pwhl|ufl|cfl|minor league|milb|high school|g league|lacrosse|rugby|cricket)\b"
 );
 rx!(LEAGUE, r"\b(nfl|nba|nhl|mlb)\b");
 rx!(
@@ -80,6 +80,7 @@ rx!(
     r"(?i)(@|\bat\b)?\s*\b\d{1,2}(:\d\d)?\s*([ap]\.?m\b\.?)(\s*(et|est|edt|ct|pt|pst|gmt|utc|bst)\b)?|(@|\bat\b)\s*\d{1,2}:\d\d"
 );
 rx!(SPLIT, r"(?i)\s+(vs?\.?|versus|at|@)\s+");
+rx!(RANK, r"(?i)(\bno\.? ?|#)\d{1,2}\s+");
 rx!(PARENS, r"\([^)]*\)|\[[^\]]*\]");
 rx!(LEFT_CUT, r"[:|]|\.\s|\s[-\u{2013}\u{2014}]\s");
 rx!(RIGHT_CUT, r"(?i)[:|,;]|\.\s|\.$|\s[-\u{2013}\u{2014}]\s|\s@\s|\s(from|in|on|live|at|for|as|with)\s");
@@ -96,7 +97,7 @@ rx!(
 // Filler that guides use when a channel has nothing on.
 rx!(
     NOTHING_ON,
-    r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
+    r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|stream is live\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
 );
 // Shows that air more than one new episode a day, which stations schedule differently.
 rx!(
@@ -205,7 +206,8 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
     }
     let first_sentence: String = blurb.split(['.', ';']).next().unwrap_or("").chars().take(90).collect();
     for text in [&item.title, &item.sub_title, &item.channel, &first_sentence] {
-        let text: String = CLOCK.replace_all(text, " ").nfkd().collect::<String>().replace('@', " @ ");
+        let text: String =
+            RANK.replace_all(&CLOCK.replace_all(text, " "), "").nfkd().collect::<String>().replace('@', " @ ");
         let Some(found) = SPLIT.captures(&text) else {
             continue;
         };
