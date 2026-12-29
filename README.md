@@ -31,18 +31,18 @@ The log in steer mode, while one person watches Sports One and another watches C
 4. In Jellyfin, change your HDHomeRun tuner's address to use port 9292 instead of Dispatcharr's port.
 5. Watch the log at `http://my-server:9292/`. When its choices look right, set `MODE` to `steer`.
 
-[Installing](https://github.com/avsamano/channel-steer/blob/main/docs/installing.md) covers Docker apps, Compose, and the command line.
+[Installing](https://github.com/avsamano/channel-steer/wiki/Installing) covers Docker apps, Compose, and the command line.
 
 ## Documentation
 
+The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki). They're built from the [`docs/`](https://github.com/avsamano/channel-steer/tree/main/docs) folder, so edit them there.
+
 | Page | What it covers |
 | --- | --- |
-| [Installing](https://github.com/avsamano/channel-steer/blob/main/docs/installing.md) | Running the container, connecting Jellyfin, storage, and updating |
-| [Settings](https://github.com/avsamano/channel-steer/blob/main/docs/settings.md) | Every environment variable and its default |
-| [How Matching Works](https://github.com/avsamano/channel-steer/blob/main/docs/matching.md) | What counts as the same broadcast, and what viewers notice |
-| [The Video Check](https://github.com/avsamano/channel-steer/blob/main/docs/video-check.md) | Confirming uncertain matches by comparing the video and sound |
-
-The same pages are on the [Wiki](https://github.com/avsamano/channel-steer/wiki). It's built from the [`docs/`](https://github.com/avsamano/channel-steer/tree/main/docs) folder, so edit them there.
+| [Installing](https://github.com/avsamano/channel-steer/wiki/Installing) | Running the container, connecting Jellyfin, storage, and updating |
+| [Settings](https://github.com/avsamano/channel-steer/wiki/Settings) | Every environment variable and its default |
+| [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
+| [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
 ## Development
 
