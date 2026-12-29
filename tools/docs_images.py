@@ -102,6 +102,8 @@ def main():
                     # The same times every run, so a picture only changes when the page does.
                     page.evaluate("""document.querySelectorAll('time').forEach(
                         (t, i) => t.textContent = `1/3/2027, 1:${20 - i}:00 PM`)""")
+                    page.evaluate("""document.querySelectorAll('small').forEach(
+                        t => t.textContent = t.textContent.replace(/started \\d\\d:(\\d\\d)/, 'started 13:00'))""")
                     page.screenshot(path=ROOT / f"docs/images/{name}.png", full_page=True)
                 browser.close()
         finally:
