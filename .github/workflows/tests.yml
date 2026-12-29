@@ -14,20 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
+      - name: Show the Rust version
+        run: rustup update stable && rustup default stable && rustup component add clippy rustfmt && cargo --version
 
-      - name: Install and test
-        run: |
-          pip install ".[dev]"
-          pytest
+      - name: Check formatting
+        run: cargo fmt --check
 
-      - name: Build the image
-        run: docker build -t channel-steer:test .
+      - name: Look for common mistakes
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Check it starts
-        run: |
-          out="$(docker run --rm channel-steer:test 2>&1 || true)"
-          echo "$out"
-          echo "$out" | grep -q "DISPATCHARR_URL isn't set"
+      - name: Run the tests
+        run: cargo test --locked

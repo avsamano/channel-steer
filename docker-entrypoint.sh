@@ -10,7 +10,7 @@ DATA_DIR="${DATA_DIR:-/data}"
 if [ "$(id -u)" = "0" ]; then
     mkdir -p "$DATA_DIR"
     chown -R "$PUID:$PGID" "$DATA_DIR"
-    exec setpriv --reuid="$PUID" --regid="$PGID" --clear-groups "$@"
+    exec su-exec "$PUID:$PGID" "$@"
 fi
 
 exec "$@"

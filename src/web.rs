@@ -1,0 +1,149 @@
+//! The HTTP side: Dispatcharr's tuner files, redirects, and two status pages.
+
+use crate::config::{Config, Mode};
+use crate::dispatcharr::{Dispatcharr, stream_channel};
+use crate::scan::{Group, scan};
+use crate::steer::Steerer;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use regex::Regex;
+use std::fmt::Write;
+use std::sync::{Arc, LazyLock};
+
+/// Anyone running a changed version for others must point this at their own source.
+const SOURCE: &str = "https://github.com/avsamano/channel-steer";
+
+const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:1000px;padding:0 1rem}\
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
+.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}ul{margin-top:.25rem}";
+
+pub struct App {
+    pub cfg: Arc<Config>,
+    pub api: Arc<Dispatcharr>,
+    pub steerer: Arc<Steerer>,
+    pub scanning: tokio::sync::Mutex<()>,
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new().fallback(handle).with_state(app)
+}
+
+async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let mut res = if let Some(wanted) = stream_channel(&path) {
+        // HEAD only asks for the content type. Nobody is tuning in.
+        let target = if req.method() == Method::HEAD { wanted } else { app.steerer.choose(&wanted).await };
+        let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
+        (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
+    } else if path.starts_with("/hdhr/") && (path.ends_with(".json") || path.ends_with(".xml")) {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost").to_string();
+        device(&app, &format!("{path}{query}"), &host).await
+    } else {
+        match path.as_str() {
+            "/" => Html(home(&app)).into_response(),
+            "/on-now" => on_now(&app).await,
+            "/healthz" => "ok".into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Pass Dispatcharr's tuner files through with their addresses changed to ours.
+async fn device(app: &App, path: &str, host: &str) -> Response {
+    static ADDRESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^/"<\s]+/(hdhr|proxy/ts/stream)\b"#).unwrap());
+    match app.api.raw(path).await {
+        Ok((text, kind)) => {
+            let text =
+                ADDRESS.replace_all(&text, |c: &regex::Captures| format!("http://{host}/{}", &c[1])).into_owned();
+            ([(header::CONTENT_TYPE, kind)], text).into_response()
+        }
+        Err(e) => {
+            log::error!("Dispatcharr didn't answer {path}: {e}");
+            (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response()
+        }
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{title}</title>\
+         <style>{STYLE}</style><h1>{title}</h1>{body}<footer>channel-steer {} is free software under the GNU AGPL v3. \
+         <a href=\"{SOURCE}\">Source code</a></footer>",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn home(app: &App) -> String {
+    let state = if app.cfg.mode == Mode::Steer {
+        "Steering is on. Highlighted rows were moved to the channel already playing."
+    } else {
+        "Log only. Nobody is being moved. Highlighted rows show what it would have done."
+    };
+    let mut rows = String::new();
+    for d in app.steerer.history() {
+        let _ = write!(
+            rows,
+            "<tr{}><td><time datetime=\"{t}\">{t}</time><td>{}<td>{}<td>{}</tr>",
+            if d.matched { " class=hit" } else { "" },
+            escape(&d.picked),
+            escape(d.active_channel.as_deref().unwrap_or("")),
+            escape(&d.reason),
+            t = d.time,
+        );
+    }
+    page(
+        "channel-steer",
+        &format!(
+            "<meta http-equiv=refresh content=30><p>{state}</p><p><a href=\"/on-now\">Scan the guide for matches on now</a></p>\
+             <table><tr><th>Time<th>Picked<th>Already playing<th>Why</tr>{rows}</table>\
+             <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
+        ),
+    )
+}
+
+async fn on_now(app: &App) -> Response {
+    let _one_at_a_time = app.scanning.lock().await;
+    let found = match scan(&app.cfg, &app.api).await {
+        Ok(f) => f,
+        Err(e) => {
+            log::error!("guide scan failed: {e}");
+            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the guide: {e}")).into_response();
+        }
+    };
+    let list = |groups: &[Group]| {
+        let mut out = String::new();
+        for g in groups {
+            let _ = write!(out, "<h3>{}</h3><ul>", escape(&g.why));
+            for i in &g.items {
+                let sub = if i.sub_title.is_empty() { String::new() } else { format!(" - {}", i.sub_title) };
+                let _ = write!(out, "<li><b>{}</b>: {}", escape(&i.channel), escape(&format!("{}{sub}", i.title)));
+            }
+            out.push_str("</ul>");
+        }
+        if out.is_empty() { "<p>None right now.</p>".to_string() } else { out }
+    };
+    let body = format!(
+        "<p>{} channels, {} with guide data for this moment. <a href=\"/\">Decision log</a></p>\
+         <h2>The Same</h2><p>Each group would share one stream.</p>{}\
+         <h2>Probably the Same</h2><p>The guide can't prove these, so they're left alone unless the video check confirms them \
+         or CONFIDENCE is set to likely.</p>{}",
+        found.channels,
+        found.with_guide,
+        list(&found.same),
+        list(&found.likely)
+    );
+    Html(page("On now", &body)).into_response()
+}

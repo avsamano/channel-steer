@@ -1,0 +1,548 @@
+//! Decides whether two guide entries are the same broadcast.
+//!
+//! When unsure, the answer leans away from a match. A missed match costs one extra
+//! stream. A wrong match puts someone on something they didn't choose.
+
+use crate::listing::{Freshness, Listing, norm};
+use crate::teams;
+use regex::Regex;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    /// Something in the guide rules it out, or there's nothing to go on.
+    No,
+    /// Looks the same, but the guide can't prove it.
+    Likely,
+    /// The guide has enough to be sure.
+    Same,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub verdict: Verdict,
+    pub why: String,
+}
+
+fn no(why: impl Into<String>) -> Match {
+    Match { verdict: Verdict::No, why: why.into() }
+}
+fn likely(why: impl Into<String>) -> Match {
+    Match { verdict: Verdict::Likely, why: why.into() }
+}
+fn same(why: impl Into<String>) -> Match {
+    Match { verdict: Verdict::Same, why: why.into() }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    pub tolerance_min: i64,
+    pub separate_4k: bool,
+}
+
+macro_rules! rx {
+    ($name:ident, $pattern:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());
+    };
+}
+
+rx!(UHD, r"\b(4k|uhd|2160p?)\b");
+rx!(WOMEN, r"\b(women|womens|ladies|wsl|nwsl|wnba|pwhl|uwcl|lpga|wta)\b");
+rx!(
+    SHOULDER,
+    r"\b(pre ?game|post ?game|pre ?match|post ?match|pre ?show|post ?show|countdown|preview|warm ?up|kickoff show|tailgate|press conference|red carpet)\b"
+);
+// The same event with a different presentation, which someone picks on purpose.
+rx!(
+    ALTERNATE,
+    r"\b(manningcast|peyton|megacast|alternate|alt ?cast|skycam|all 22|command center|data ?cast|stat ?cast|bet ?cast|kids ?cast|nickelodeon|nick|toy story|funday|red ?zone|goal ?zone|goal rush|whip ?around|multi ?view|quad ?box|mosaic|audio descri\w+|described video|sign language|asl|commentary|watch ?along|watch party)\b"
+);
+rx!(NEWS, r"\b(news|newscast|newsroom|noticias|noticiero|weather|forecast|traffic|headlines)\b");
+rx!(
+    GENERIC,
+    r"^(paid program(ming)?|infomercials?|teleshopping|shopping|to be announced|tba|tbd|no (information|info|data|program|programme|listing|guide|epg).*|not available|unavailable|programming|programme|program|off ?air|sign off|local (program(ming)?|origination|content)|movies?|feature film|film|cinema|sports?|series|show|live|live (tv|event|stream|sports?)|event|special|various|music|music videos?|close|channel \w+|(college |nfl |nba |nhl |mlb |ncaa |mens |womens |live |high school |minor league )*(football|basketball|hockey|baseball|softball|soccer|golf|tennis|racing|boxing|wrestling|mma|cricket|rugby|volleyball|lacrosse)|nfl|nba|nhl|mlb|ncaa|ufc|wwe|premier league|la liga|bundesliga|serie a|sportscenter)$"
+);
+rx!(
+    SPORT,
+    r"\b(sports?|football|basketball|hockey|baseball|softball|soccer|nfl|nba|nhl|mlb|ncaa\w*|cfb|cbb|mls|premier league|la liga|serie a|bundesliga|ligue 1|champions league|rugby|cricket|lacrosse|volleyball|afl|cfl|bowl|ufc|mma|boxing|wwe|aew|nascar|formula 1|f1|motogp|indycar|grand prix|golf|pga|tennis|atp|olympics?)\b"
+);
+// Seen with these, the pro-team table can't be trusted. Houston at Cincinnati
+// in college basketball isn't Texans at Bengals.
+rx!(
+    NOT_PRO,
+    r"\b(college|ncaa\w*|cfb|cbb|wnba|mls|nwsl|soccer|ahl|pwhl|ufl|cfl|minor league|milb|high school|g league|lacrosse|rugby|cricket)\b"
+);
+rx!(LEAGUE, r"\b(nfl|nba|nhl|mlb)\b");
+rx!(
+    CLOCK,
+    r"(?i)(@|\bat\b)?\s*\b\d{1,2}(:\d\d)?\s*([ap]\.?m\b\.?)(\s*(et|est|edt|ct|pt|pst|gmt|utc|bst)\b)?|(@|\bat\b)\s*\d{1,2}:\d\d"
+);
+rx!(SPLIT, r"(?i)\s+(vs?\.?|versus|at|@)\s+");
+rx!(PARENS, r"\([^)]*\)|\[[^\]]*\]");
+rx!(LEFT_CUT, r"[:|]|\.\s|\s[-\u{2013}\u{2014}]\s");
+rx!(RIGHT_CUT, r"(?i)[:|,;]|\.\s|\.$|\s[-\u{2013}\u{2014}]\s|\s@\s|\s(from|in|on|live|at|for|as|with)\s");
+rx!(DASH, r"\s+[-\u{2013}\u{2014}]\s+");
+rx!(
+    COUNTER,
+    r"\b(game|week|round|day|part|night|stage|leg|heat|episode|ep|chapter|volume|vol|match|session|matchday|race|lap|set|hour) (\d+|one|two|three|four|five|six|seven)\b"
+);
+rx!(
+    SESSION,
+    r"\b(practice|qualifying|qualifiers?|sprint|race|prelims|early prelims|preliminary|main card|undercard|weigh in|semi ?finals?|quarter ?finals?|finals?|opening ceremony|closing ceremony|draft|shootout|heats?)\b"
+);
+
+/// Known team names next to each other in a sentence: "the Buffalo Bills visit the Patriots".
+static PROSE: LazyLock<Regex> = LazyLock::new(|| {
+    let mut names: Vec<&str> = teams::INDEX.keys().map(String::as_str).filter(|n| n.len() > 3).collect();
+    names.sort_by_key(|n| (std::cmp::Reverse(n.len()), *n));
+    let names = names.join("|");
+    Regex::new(&format!(
+        r"\b({names}) (?:v|vs|versus|at|visit|visits|host|hosts|face|faces|against|take on|takes on|battle|meet) (?:the )?({names})\b"
+    ))
+    .unwrap()
+});
+
+const LANGUAGES: &[(&str, &str)] = &[
+    (
+        "es",
+        r"\b(es|esp|spanish|espanol|deportes|telemundo|univision|unimas|tudn|universo|latino|latin|mx|galavision)\b",
+    ),
+    ("fr", r"\b(fr|french|francais|rds\d?|tva|ici)\b"),
+    ("pt", r"\b(pt|portuguese|br)\b"),
+    ("de", r"\b(de|german|deutsch)\b"),
+    ("it", r"\b(it|italian|italia|italiano)\b"),
+    ("ar", r"\b(ar|arabic)\b"),
+];
+static LANGUAGE_RX: LazyLock<Vec<(&str, Regex)>> =
+    LazyLock::new(|| LANGUAGES.iter().map(|(code, p)| (*code, Regex::new(p).unwrap())).collect());
+
+fn language(item: &Listing) -> &'static str {
+    let name = norm(&item.channel);
+    if let Some((code, _)) = LANGUAGE_RX.iter().find(|(_, rx)| rx.is_match(&name)) {
+        return code;
+    }
+    rx!(SPANISH, r"\b(en espanol|futbol|partido|en vivo|noticias)\b");
+    if SPANISH.is_match(&norm(&format!("{} {}", item.title, item.sub_title))) { "es" } else { "en" }
+}
+
+fn clean_side(raw: &str, left: bool) -> String {
+    let raw = PARENS.replace_all(raw, " ");
+    // Keep the piece nearest the separator, as in "NFL Football: Buffalo Bills".
+    let piece = if left { LEFT_CUT.split(&raw).last() } else { RIGHT_CUT.split(&raw).next() }.unwrap_or("");
+    let text = norm(piece);
+    let mut words: Vec<&str> = text
+        .split(' ')
+        .filter(|w| {
+            !matches!(
+                *w,
+                "" | "fc" | "afc" | "cf" | "sc" | "ac" | "the" | "club" | "live" | "hd" | "fhd" | "uhd" | "4k"
+            )
+        })
+        .collect();
+    let league = |w: &str| {
+        matches!(
+            w,
+            "nfl"
+                | "nba"
+                | "nhl"
+                | "mlb"
+                | "ncaa"
+                | "football"
+                | "basketball"
+                | "hockey"
+                | "baseball"
+                | "soccer"
+                | "college"
+                | "no"
+                | "womens"
+                | "mens"
+        )
+    };
+    // Drop rankings, and league words that run into the first name.
+    while words.len() > 1 && (words[0].chars().all(|c| c.is_ascii_digit()) || (left && league(words[0]))) {
+        words.remove(0);
+    }
+    teams::alias(&words.join(" ")).to_string()
+}
+
+/// The two sides of a game or fight, from the most trustworthy text first.
+pub fn matchup(item: &Listing) -> Option<(String, String)> {
+    let context = item.context();
+    let blurb = item.blurb();
+    let known = |n: &str| teams::INDEX.contains_key(n);
+    if NEWS.is_match(&norm(&item.title)) {
+        return None;
+    }
+    if !NOT_PRO.is_match(&context) {
+        for text in [&item.title, &item.sub_title, &item.channel, &blurb] {
+            let text = norm(text);
+            if let Some(c) = PROSE.captures(&text)
+                && c[1] != c[2]
+            {
+                return Some((c[1].to_string(), c[2].to_string()));
+            }
+        }
+    }
+    let first_sentence: String = blurb.split(['.', ';']).next().unwrap_or("").chars().take(90).collect();
+    for text in [&item.title, &item.sub_title, &item.channel, &first_sentence] {
+        let text: String = CLOCK.replace_all(text, " ").nfkd().collect::<String>().replace('@', " @ ");
+        let Some(found) = SPLIT.captures(&text) else {
+            continue;
+        };
+        let whole = found.get(0).unwrap();
+        let (a, b) = (clean_side(&text[..whole.start()], true), clean_side(&text[whole.end()..], false));
+        let word = |s: &str| s.chars().any(char::is_alphabetic);
+        if !word(&a) || !word(&b) || a == b || a.split(' ').count() > 5 || b.split(' ').count() > 5 {
+            continue;
+        }
+        // "X at Y" is ordinary English ("Breakfast at Tiffany's"), so it needs a sign of sport.
+        if matches!(found[1].to_lowercase().as_str(), "at" | "@")
+            && !(known(&a) && known(&b))
+            && !SPORT.is_match(&context)
+        {
+            continue;
+        }
+        return Some((a, b));
+    }
+    // "Bruins - Leafs" only counts when the text is nothing but two known teams.
+    for text in [&item.sub_title, &item.title] {
+        let tail = text.split_once(':').map_or(text.as_str(), |(_, t)| t);
+        let parts: Vec<String> = DASH.split(tail).map(norm).collect();
+        if let [a, b] = parts.as_slice()
+            && known(a)
+            && known(b)
+        {
+            return Some((a.clone(), b.clone()));
+        }
+    }
+    None
+}
+
+type Game = (String, BTreeSet<String>);
+
+/// Every pro game these two names could mean.
+fn pro_games(item: &Listing, sides: &(String, String)) -> BTreeSet<Game> {
+    let context = item.context();
+    let mut games = BTreeSet::new();
+    if NOT_PRO.is_match(&context) {
+        return games;
+    }
+    let (Some(a), Some(b)) = (teams::INDEX.get(&sides.0), teams::INDEX.get(&sides.1)) else {
+        return games;
+    };
+    for x in a {
+        for y in b {
+            let (league, other) = (x.split(':').next().unwrap(), y.split(':').next().unwrap());
+            if league == other && x != y {
+                games.insert((league.to_string(), BTreeSet::from([x.clone(), y.clone()])));
+            }
+        }
+    }
+    let hint = |league: &str| {
+        LEAGUE.find_iter(&context).any(|m| m.as_str() == league)
+            || match league {
+                "nfl" => context.contains("night football"),
+                "nba" => context.contains("basketball"),
+                "nhl" => context.contains("hockey"),
+                _ => context.contains("baseball"),
+            }
+    };
+    if games.iter().any(|g| hint(&g.0)) {
+        games.retain(|g| hint(&g.0));
+    }
+    games
+}
+
+/// "Michigan" and "Michigan Wolverines" are one team. "Michigan State" is another.
+fn same_name(a: &str, b: &str) -> bool {
+    const DIFFERENT_TEAM: &[&str] = &[
+        "state",
+        "st",
+        "tech",
+        "united",
+        "city",
+        "am",
+        "southern",
+        "northern",
+        "eastern",
+        "western",
+        "central",
+        "north",
+        "south",
+        "east",
+        "west",
+        "christian",
+        "international",
+        "ii",
+        "b",
+        "u23",
+        "u21",
+        "u20",
+        "u19",
+        "u18",
+        "u17",
+        "reserves",
+        "women",
+        "womens",
+        "academy",
+        "wednesday",
+        "county",
+        "rovers",
+        "athletic",
+        "real",
+        "sporting",
+        "inter",
+        "new",
+        "jr",
+        "a",
+    ];
+    if a == b {
+        return true;
+    }
+    let (x, y): (BTreeSet<&str>, BTreeSet<&str>) = (a.split(' ').collect(), b.split(' ').collect());
+    (x.is_subset(&y) || y.is_subset(&x)) && !x.symmetric_difference(&y).any(|w| DIFFERENT_TEAM.contains(w))
+}
+
+/// "Game 3" in one listing and "Game 5" in the other means different events.
+fn counters_conflict(a: &Listing, b: &Listing) -> Option<String> {
+    let find = |i: &Listing| -> Vec<(String, String)> {
+        let text = norm(&format!("{} {} {}", i.title, i.sub_title, i.blurb()));
+        COUNTER
+            .captures_iter(&text)
+            .map(|c| {
+                let n =
+                    ["zero", "one", "two", "three", "four", "five", "six", "seven"].iter().position(|w| *w == &c[2]);
+                (c[1].to_string(), n.map_or(c[2].trim_start_matches('0').to_string(), |n| n.to_string()))
+            })
+            .collect()
+    };
+    let (x, y) = (find(a), find(b));
+    x.iter().find_map(|(word, n)| {
+        let others: Vec<&String> = y.iter().filter(|(w, _)| w == word).map(|(_, n)| n).collect();
+        let mine = x.iter().filter(|(w, _)| w == word).any(|(_, n)| others.contains(&n));
+        (!others.is_empty() && !mine).then(|| format!("{word} {n} and {word} {}", others[0]))
+    })
+}
+
+fn dates_conflict(a: &Listing, b: &Listing) -> bool {
+    let (x, y) = (a.written_dates(), b.written_dates());
+    !x.is_empty() && !y.is_empty() && !x.iter().any(|d| y.iter().any(|e| (*d - *e).num_days().abs() <= 1))
+}
+
+fn compare_games(
+    a: &Listing,
+    b: &Listing,
+    ma: &(String, String),
+    mb: &(String, String),
+    rules: Rules,
+    gap: Option<i64>,
+) -> Match {
+    if WOMEN.is_match(&a.context()) != WOMEN.is_match(&b.context()) {
+        return no("men's and women's events");
+    }
+    let (ga, gb) = (pro_games(a, ma), pro_games(b, mb));
+    let sure;
+    let what = if !ga.is_empty() && !gb.is_empty() {
+        let shared: Vec<&Game> = ga.intersection(&gb).collect();
+        let Some((league, sides)) = shared.first() else {
+            return no("different games");
+        };
+        sure = ga.len() == 1 && gb.len() == 1;
+        let names: Vec<&str> = sides.iter().map(|t| t.split(':').nth(1).unwrap()).collect();
+        if sure {
+            format!("{} game, {}", league.to_uppercase(), names.join(" and "))
+        } else {
+            format!("possibly {}", names.join(" and "))
+        }
+    } else if (same_name(&ma.0, &mb.0) && same_name(&ma.1, &mb.1))
+        || (same_name(&ma.0, &mb.1) && same_name(&ma.1, &mb.0))
+    {
+        // One listing fits a pro game and the other doesn't, so the sport may differ.
+        sure = ga.is_empty() == gb.is_empty();
+        format!("{} and {}", ma.0, ma.1)
+    } else {
+        return no("different matchups");
+    };
+
+    // From here the teams match. The danger is an earlier game between them.
+    let Some(gap) = gap else {
+        return likely(format!("same teams ({what}), but a start time is missing"));
+    };
+    if gap > rules.tolerance_min {
+        return no(format!("same teams, but the start times are {gap} minutes apart"));
+    }
+    match (a.freshness(), b.freshness()) {
+        (Freshness::Replay, Freshness::Replay) => {
+            let one_airing = gap <= 3 && a.first_aired.is_some() && a.first_aired == b.first_aired;
+            if one_airing && sure {
+                same(format!("same replay ({what})"))
+            } else {
+                no("same teams, but these are replays that may be of different games")
+            }
+        }
+        (Freshness::Replay, _) | (_, Freshness::Replay) => no("same teams, but one is a replay"),
+        _ if !sure => likely(format!("same teams, but the listings are vague ({what})")),
+        (Freshness::Live, Freshness::Live) => same(format!("same live event ({what})")),
+        _ => likely(format!("same teams ({what}), but the guide doesn't say both are live")),
+    }
+}
+
+/// The title without words that vary between channels.
+pub fn core_title(item: &Listing) -> String {
+    let text = norm(&PARENS.replace_all(&item.title, " "));
+    let mut words: Vec<&str> = text.split(' ').collect();
+    while words.len() > 1 && matches!(words[0], "new" | "live" | "the" | "movie" | "film" | "premiere") {
+        words.remove(0);
+    }
+    while words.len() > 1 && matches!(words[words.len() - 1], "new" | "live" | "hd") {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+pub fn is_sport(item: &Listing) -> bool {
+    SPORT.is_match(&norm(&format!("{} {} {}", item.title, item.sub_title, item.categories.join(" "))))
+}
+
+/// Titles that say nothing about what's on, or that every station uses for its own show.
+fn too_generic(item: &Listing) -> bool {
+    let title = core_title(item);
+    title.is_empty()
+        || GENERIC.is_match(&title)
+        || (NEWS.is_match(&title) && !(item.is_live && title.split(' ').count() > 5))
+}
+
+fn same_event_title(a: &str, b: &str) -> bool {
+    const FILLER: &[&str] =
+        &["the", "live", "of", "and", "on", "at", "from", "coverage", "tv", "new", "a", "presents", "f1"];
+    let words = |t: &str| -> BTreeSet<String> {
+        t.replace("formula 1", "f1").split(' ').filter(|w| !FILLER.contains(w)).map(String::from).collect()
+    };
+    let (x, y) = (words(a), words(b));
+    let number =
+        |s: &BTreeSet<String>| s.iter().filter(|w| w.chars().all(|c| c.is_ascii_digit())).cloned().collect::<Vec<_>>();
+    let shared = x.intersection(&y).count();
+    shared >= 2
+        && number(&x) == number(&y)
+        && shared * 10 >= x.len().min(y.len()) * 8
+        && shared * 2 >= x.len().max(y.len())
+}
+
+fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Match {
+    if too_generic(a) || too_generic(b) {
+        return no("a title is too general to compare");
+    }
+    let Some(gap) = gap else {
+        return no("no guide times to compare");
+    };
+    let (ta, tb) = (core_title(a), core_title(b));
+    let event = is_sport(a) && is_sport(b);
+    if ta != tb {
+        // Races, fight nights, and tournaments are worded differently by each channel.
+        if !event || !same_event_title(&ta, &tb) {
+            return no("different titles");
+        }
+        let session = |i: &Listing| -> BTreeSet<String> {
+            SESSION.find_iter(&norm(&format!("{} {}", i.title, i.sub_title))).map(|m| m.as_str().to_string()).collect()
+        };
+        if session(a) != session(b) {
+            return no("different parts of an event");
+        }
+    }
+    if event {
+        if gap > rules.tolerance_min {
+            return no(format!("same event name, but the start times are {gap} minutes apart"));
+        }
+        if (a.freshness() == Freshness::Replay) != (b.freshness() == Freshness::Replay) {
+            return no("same event name, but one is a replay");
+        }
+        if ta != tb || gap > 3 {
+            return likely("similar event names");
+        }
+    }
+    if gap > 3 {
+        return no(format!("same title, but the start times are {gap} minutes apart"));
+    }
+
+    // Same title at the same time. Now it has to be the same episode.
+    let (sa, sb) = (norm(&a.sub_title), norm(&b.sub_title));
+    let named = |s: &str, t: &str| !s.is_empty() && s != t && !COUNTER.find(s).is_some_and(|m| m.as_str() == s);
+    let both_named = named(&sa, &ta) && named(&sb, &tb);
+    let numbers = |i: &Listing| Some((i.season?, i.episode?)).filter(|(_, e)| *e > 0);
+    let result = if let (Some(x), Some(y)) = (numbers(a), numbers(b)) {
+        if x != y {
+            return no(format!("different episodes (S{}E{} and S{}E{})", x.0, x.1, y.0, y.1));
+        }
+        if both_named && sa != sb {
+            likely("same episode number, but different episode names")
+        } else {
+            same(format!("same episode (S{}E{})", x.0, x.1))
+        }
+    } else if both_named {
+        if sa != sb {
+            return no("different episode names");
+        }
+        same("same episode name")
+    } else if let (Some(x), Some(y)) = (a.first_aired, b.first_aired) {
+        if x != y {
+            return no("first aired on different days");
+        }
+        same("same title and first air date")
+    } else if !a.movie_id.is_empty() && a.movie_id == b.movie_id && is_movie(a) && is_movie(b) {
+        same("same movie")
+    } else if let (Some(x), Some(y), true) = (a.year, b.year, is_movie(a) && is_movie(b)) {
+        if x != y {
+            return no("movies from different years");
+        }
+        same("same movie and year")
+    } else if a.is_live && b.is_live && norm(&a.description).len() >= 40 && norm(&a.description) == norm(&b.description)
+    {
+        same("same live event")
+    } else {
+        likely("same title and time, but the guide doesn't say which episode")
+    };
+    // Same start but very different lengths suggests a different cut or a marathon block.
+    if let (Some(x), Some(y)) = (a.minutes(), b.minutes())
+        && (x - y).abs() > 10.max(x.max(y) / 5)
+        && result.verdict == Verdict::Same
+    {
+        return likely(format!("{}, but one runs {} minutes longer", result.why, (x - y).abs()));
+    }
+    result
+}
+
+fn is_movie(item: &Listing) -> bool {
+    item.categories.iter().any(|c| c.split(' ').any(|w| matches!(w, "movie" | "movies" | "film" | "films" | "cinema")))
+}
+
+/// Compare two current listings. This doesn't depend on their order.
+pub fn compare(a: &Listing, b: &Listing, rules: Rules) -> Match {
+    if language(a) != language(b) || (!a.language.is_empty() && !b.language.is_empty() && a.language != b.language) {
+        return no("different languages");
+    }
+    if rules.separate_4k && UHD.is_match(&norm(&a.channel)) != UHD.is_match(&norm(&b.channel)) {
+        return no("one is 4K and the other isn't");
+    }
+    let head = |i: &Listing| norm(&format!("{} {} {}", i.channel, i.title, i.sub_title));
+    let special = |i: &Listing| ALTERNATE.find(&head(i)).map(|m| m.as_str().to_string());
+    if special(a) != special(b) {
+        return no(format!("one is a special version ({})", special(a).or(special(b)).unwrap_or_default()));
+    }
+    let shoulder = |i: &Listing| SHOULDER.is_match(&norm(&format!("{} {}", i.title, i.sub_title)));
+    if shoulder(a) != shoulder(b) {
+        return no("one is a pregame or postgame show");
+    }
+    if let Some(what) = counters_conflict(a, b) {
+        return no(format!("different installments ({what})"));
+    }
+    if dates_conflict(a, b) {
+        return no("different dates in the listings");
+    }
+    let gap = a.start.zip(b.start).map(|(x, y)| (x - y).num_minutes().abs());
+    match (matchup(a), matchup(b)) {
+        (Some(ma), Some(mb)) if !shoulder(a) => compare_games(a, b, &ma, &mb, rules, gap),
+        _ => compare_shows(a, b, rules, gap),
+    }
+}

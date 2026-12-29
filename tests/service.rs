@@ -1,0 +1,270 @@
+//! End to end over HTTP, with a stand-in for Dispatcharr that uses its response shapes.
+
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use channel_steer::config::Config;
+use channel_steer::dispatcharr::Dispatcharr;
+use channel_steer::steer::Steerer;
+use channel_steer::verify::Checker;
+use channel_steer::web::{App, router};
+use chrono::{Duration as Mins, Utc};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Name, title, subtitle, minutes from the usual start, and extra detail.
+const GUIDE: &[(&str, &str, &str, i64, &str)] = &[
+    ("ESPN", "NFL Football", "Buffalo Bills at New England Patriots", 0, r#"{"is_live":true}"#),
+    ("SKY", "Live NFL: Bills @ Patriots", "", -30, "{}"),
+    ("TSN", "NFL on TSN", "Buffalo vs New England", -20, r#"{"is_live":true}"#),
+    ("HGTV", "House Hunters", "Boise", 0, "{}"),
+    ("NFLN", "NFL Football", "Buffalo Bills at New England Patriots", 0, r#"{"is_previously_shown":true}"#),
+    ("TBS", "Friends", "", 0, "{}"),
+    ("CW", "Friends", "", 0, "{}"),
+    ("HIDDEN", "NFL Football", "Bills at Patriots", 0, r#"{"is_live":true}"#),
+];
+
+fn id(name: &str) -> String {
+    format!("0000000a-0000-4000-8000-00000000000{}", GUIDE.iter().position(|g| g.0 == name).unwrap())
+}
+
+#[derive(Default)]
+struct Fake {
+    playing: Vec<Value>,
+    broken: bool,
+}
+type Shared = Arc<Mutex<Fake>>;
+
+fn program(i: usize, detail: bool) -> Value {
+    let (_, title, sub, off, extra) = GUIDE[i];
+    let start = Utc::now() - Mins::minutes(20) + Mins::minutes(off);
+    let extra: Value = serde_json::from_str(extra).unwrap();
+    let mut p = json!({"id": i + 1, "channel_uuid": id(GUIDE[i].0), "title": title, "sub_title": sub, "description": null,
+        "start_time": start.to_rfc3339(), "end_time": (start + Mins::minutes(200)).to_rfc3339(),
+        "season": null, "episode": null, "is_new": false, "is_live": extra["is_live"].as_bool().unwrap_or(false)});
+    if detail {
+        p["is_previously_shown"] = json!(extra["is_previously_shown"].as_bool().unwrap_or(false));
+        p["categories"] = json!([]);
+    }
+    p
+}
+
+async fn fake(State(s): State<Shared>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    let base = format!("http://{}", req.headers()["host"].to_str().unwrap());
+    if path.starts_with("/proxy/ts/stream/") {
+        return Json(json!({"opened": req.uri().to_string()})).into_response();
+    }
+    if path == "/hdhr/discover.json" {
+        return Json(json!({"BaseURL": format!("{base}/hdhr"), "LineupURL": format!("{base}/hdhr/lineup.json"), "TunerCount": 4})).into_response();
+    }
+    if path == "/hdhr/lineup.json" {
+        let rows: Vec<Value> = GUIDE
+            .iter()
+            .filter(|g| g.0 != "HIDDEN")
+            .map(|g| json!({"GuideName": g.0, "URL": format!("{base}/proxy/ts/stream/{}?output_format=mpegts", id(g.0))}))
+            .collect();
+        return Json(rows).into_response();
+    }
+    if s.lock().unwrap().broken {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if req.headers().get("X-API-Key").is_none_or(|k| k != "k") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if path == "/proxy/ts/status" {
+        let mut rows = s.lock().unwrap().playing.clone();
+        rows.push(json!({"channel_id": "abc123hash", "state": "active", "client_count": 1, "clients": []}));
+        return Json(json!({"count": rows.len(), "channels": rows})).into_response();
+    }
+    if let Some(n) = path.strip_prefix("/api/epg/programs/") {
+        return Json(program(n.trim_end_matches('/').parse::<usize>().unwrap() - 1, true)).into_response();
+    }
+    if path == "/api/epg/current-programs/" {
+        let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+        let ids: Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = ids["channel_uuids"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let rows: Vec<Value> =
+            (0..GUIDE.len()).filter(|&i| ids.contains(&id(GUIDE[i].0).as_str())).map(|i| program(i, false)).collect();
+        return Json(rows).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn serve(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    at
+}
+
+struct Rig {
+    at: String,
+    fake: Shared,
+    steerer: Arc<Steerer>,
+}
+
+impl Rig {
+    async fn new(vars: &[(&str, &str)]) -> Self {
+        let fake_state = Shared::default();
+        let up = serve(Router::new().fallback(fake).with_state(fake_state.clone())).await;
+        let dir = std::env::temp_dir().join("channel-steer-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::from_lookup(|n| match n {
+            "DISPATCHARR_URL" => Some(up.clone()),
+            "DISPATCHARR_API_KEY" => Some("k".into()),
+            "DATA_DIR" => Some(dir.display().to_string()),
+            _ => {
+                vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).or((n == "MODE").then(|| "steer".into()))
+            }
+        });
+        let cfg = Arc::new(cfg.unwrap());
+        let api = Arc::new(Dispatcharr::new(cfg.clone()));
+        let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
+        let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker));
+        let at =
+            serve(router(Arc::new(App { cfg, api, steerer: steerer.clone(), scanning: Default::default() }))).await;
+        Self { at, fake: fake_state, steerer }
+    }
+
+    fn playing(&self, rows: &[(&str, &str, i64, &str)]) {
+        self.fake.lock().unwrap().playing = rows
+            .iter()
+            .map(|(n, state, viewers, agent)| {
+                json!({"channel_id": id(n), "state": state, "client_count": viewers,
+                    "clients": (0..*viewers).map(|_| json!({"user_agent": agent})).collect::<Vec<_>>()})
+            })
+            .collect();
+    }
+
+    async fn text(&self, path: &str) -> String {
+        reqwest::get(format!("{}{path}", self.at)).await.unwrap().text().await.unwrap()
+    }
+
+    /// Take a link from the lineup and follow it, like Jellyfin does.
+    async fn tune(&self, name: &str) -> &'static str {
+        let lineup: Value = serde_json::from_str(&self.text("/hdhr/lineup.json").await).unwrap();
+        let url = lineup.as_array().unwrap().iter().find(|c| c["GuideName"] == name).unwrap()["URL"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(url.starts_with(&self.at), "{url}");
+        let opened: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        let opened = opened["opened"].as_str().unwrap();
+        assert!(opened.ends_with("?output_format=mpegts"));
+        GUIDE.iter().find(|g| opened.contains(&id(g.0))).unwrap().0
+    }
+
+    async fn age(&self, secs: u64) {
+        self.steerer.age(Duration::from_secs(secs)).await;
+    }
+}
+
+#[tokio::test]
+async fn tuner_files_point_here() {
+    let r = Rig::new(&[]).await;
+    let d: Value = serde_json::from_str(&r.text("/hdhr/discover.json").await).unwrap();
+    assert_eq!(d["BaseURL"], format!("{}/hdhr", r.at));
+    assert_eq!(d["LineupURL"], format!("{}/hdhr/lineup.json", r.at));
+}
+
+#[tokio::test]
+async fn joins_the_same_live_game_only() {
+    let r = Rig::new(&[]).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "ESPN");
+    assert_eq!(r.tune("TSN").await, "ESPN");
+    assert_eq!(r.tune("HGTV").await, "HGTV");
+    // Same teams and time, but only the detail lookup says it's a replay.
+    assert_eq!(r.tune("NFLN").await, "NFLN");
+    assert!(r.steerer.history()[0].reason.contains("replay"));
+}
+
+#[tokio::test]
+async fn ignores_channels_nobody_can_join() {
+    let r = Rig::new(&[]).await;
+    r.playing(&[("ESPN", "stopping", 1, "Jellyfin"), ("TSN", "active", 0, ""), ("HIDDEN", "active", 1, "VLC")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn our_own_video_check_is_not_a_viewer() {
+    let r = Rig::new(&[]).await;
+    r.playing(&[("ESPN", "active", 1, "channel-steer")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn two_people_tuning_in_together_share() {
+    let r = Rig::new(&[]).await;
+    assert_eq!(r.tune("ESPN").await, "ESPN");
+    assert_eq!(r.tune("SKY").await, "ESPN");
+}
+
+#[tokio::test]
+async fn picking_twice_gives_the_exact_channel() {
+    let r = Rig::new(&[]).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "ESPN");
+    assert_eq!(r.tune("SKY").await, "ESPN"); // a player retrying right away
+    r.age(30).await;
+    assert_eq!(r.tune("SKY").await, "SKY");
+    r.age(2).await;
+    assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn unproven_matches_need_permission() {
+    let playing: &[_] = &[("TBS", "active", 1, "Jellyfin")];
+    let r = Rig::new(&[]).await;
+    r.playing(playing);
+    assert_eq!(r.tune("CW").await, "CW");
+    assert!(r.steerer.history()[0].reason.contains("probably the same"));
+    let r = Rig::new(&[("CONFIDENCE", "likely")]).await;
+    r.playing(playing);
+    assert_eq!(r.tune("CW").await, "TBS");
+}
+
+#[tokio::test]
+async fn failures_open_the_channel_as_picked() {
+    let r = Rig::new(&[]).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    r.fake.lock().unwrap().broken = true;
+    assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn log_mode_moves_nobody() {
+    let r = Rig::new(&[("MODE", "log")]).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
+    assert!(r.steerer.history()[0].matched);
+    let page = r.text("/").await;
+    assert!(page.contains("same live event (NFL game") && page.contains("Source code"));
+}
+
+#[tokio::test]
+async fn never_steer_list() {
+    let r = Rig::new(&[("NEVER_STEER", "sky, news")]).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn guide_scan_sorts_sure_from_likely() {
+    let page = Rig::new(&[]).await.text("/on-now").await;
+    let (same, likely) = page.split_once("Probably the Same").unwrap();
+    assert!(
+        ["ESPN", "SKY", "TSN"].iter().all(|c| same.contains(&format!("<b>{c}</b>"))) && !same.contains("Friends"),
+        "{page}"
+    );
+    assert!(
+        likely.contains("<b>TBS</b>")
+            && likely.contains("<b>CW</b>")
+            && !page.contains("House Hunters")
+            && !page.contains("NFLN"),
+        "{page}"
+    );
+}

@@ -1,0 +1,204 @@
+//! Chooses which channel to open when someone picks one.
+
+use crate::config::{Confidence, Config, Mode};
+use crate::dispatcharr::{Dispatcharr, Error};
+use crate::matcher::{Verdict, compare};
+use crate::verify::{Checker, Pair, Standing};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A channel someone was just sent to may not show up in the status yet.
+const PENDING: Duration = Duration::from_secs(15);
+/// Requests this close together are one person tuning, since players retry.
+const SAME_TUNE: Duration = Duration::from_secs(10);
+const KEEP: usize = 200;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Decision {
+    pub time: String,
+    pub mode: &'static str,
+    pub picked: String,
+    pub matched: bool,
+    pub active_channel: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<String, Instant>,
+    last: HashMap<String, (Instant, String)>,
+}
+
+pub struct Steerer {
+    cfg: Arc<Config>,
+    api: Arc<Dispatcharr>,
+    checker: Arc<Checker>,
+    state: tokio::sync::Mutex<State>,
+    history: Mutex<VecDeque<Decision>>,
+}
+
+impl Steerer {
+    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>) -> Self {
+        Self { cfg, api, checker, state: Default::default(), history: Mutex::default() }
+    }
+
+    pub fn history(&self) -> Vec<Decision> {
+        self.history.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// The channel to open. If anything goes wrong, that's the one asked for.
+    pub async fn choose(&self, wanted: &str) -> String {
+        self.checker.make_way(wanted);
+        // One at a time, so two people tuning in together can share.
+        let mut state = self.state.lock().await;
+        let limit = Duration::from_secs_f64(self.cfg.lookup_secs);
+        let (target, reason) = match tokio::time::timeout(limit, self.decide(wanted, &mut state)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => self.failed(wanted, &e),
+            Err(_) => self.failed(wanted, "Dispatcharr took too long"),
+        };
+        let now = Instant::now();
+        let opened = if self.cfg.mode == Mode::Steer { target.clone() } else { wanted.to_string() };
+        let repeat = state.last.get(wanted).is_some_and(|(at, t)| now - *at < SAME_TUNE && *t == target);
+        if !repeat {
+            state.last.insert(wanted.to_string(), (now, target.clone()));
+            self.record(wanted, &target, reason);
+        }
+        state.pending.insert(opened.clone(), now);
+        opened
+    }
+
+    fn failed(&self, wanted: &str, why: &str) -> (String, String) {
+        log::warn!("lookup failed, opening the channel as picked: {why}");
+        (wanted.to_string(), format!("lookup failed, so opened as picked ({why})"))
+    }
+
+    async fn decide(&self, wanted: &str, state: &mut State) -> Result<(String, String), Error> {
+        let stay = |why: &str| Ok((wanted.to_string(), why.to_string()));
+        let now = Instant::now();
+        if let Some((at, target)) = state.last.get(wanted) {
+            let age = now - *at;
+            if target == wanted && age < SAME_TUNE {
+                return stay("retry");
+            }
+            if target != wanted && age >= SAME_TUNE && age.as_secs() < self.cfg.override_secs {
+                return stay("picked twice, so giving the exact channel");
+            }
+        }
+
+        let mut active = self.api.playing().await?.channels;
+        state.pending.retain(|_, at| now - *at < PENDING);
+        for id in state.pending.keys() {
+            active.entry(id.clone()).or_insert(0);
+        }
+        if active.contains_key(wanted) {
+            return stay("already playing, so the stream is shared");
+        }
+        if active.is_empty() {
+            return stay("nothing else is playing");
+        }
+
+        let lineup = self.api.lineup(Some(wanted)).await?;
+        let Some(me) = lineup.iter().find(|(id, _)| id == wanted) else {
+            return stay("channel isn't in the lineup");
+        };
+        if self.cfg.never_steer(&me.1) {
+            return stay("channel is in NEVER_STEER");
+        }
+        let mut channels = vec![me.clone()];
+        channels
+            .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
+        channels[1..].sort_by_key(|(id, _)| std::cmp::Reverse(active[id]));
+        if channels.len() == 1 {
+            return stay("no other channel in the lineup is playing");
+        }
+
+        // Compare on the basics first, then get details only for channels still in the running.
+        let rules = self.cfg.rules();
+        let mut listings = self.api.listings(&channels).await?;
+        let mut why = vec![];
+        let (first, rest) = listings.split_first_mut().ok_or("no listings")?;
+        let mut close = vec![];
+        for (id, item) in rest {
+            let m = compare(&first.1, item, rules);
+            if m.verdict == Verdict::No {
+                why.push(format!("{}: {}", item.channel, m.why))
+            } else {
+                close.push((id, item))
+            }
+        }
+        if !close.is_empty() {
+            let mut all: Vec<_> = close.iter_mut().map(|(_, l)| &mut **l).collect();
+            all.push(&mut first.1);
+            self.api.add_details(all).await?;
+        }
+        for (id, item) in close {
+            let m = compare(&first.1, item, rules);
+            let proof = match m.verdict {
+                Verdict::Same => Some(m.why.clone()),
+                Verdict::No => None,
+                Verdict::Likely => match self.checker.standing(&Pair::new((wanted, &first.1), (id, item))) {
+                    Standing::Confirmed => Some(format!("{}, confirmed by comparing the video", m.why)),
+                    Standing::Rejected => None,
+                    Standing::Unknown => (self.cfg.confidence == Confidence::Likely).then(|| m.why.clone()),
+                },
+            };
+            if let Some(proof) = proof {
+                return Ok((id.clone(), proof));
+            }
+            let maybe = if m.verdict == Verdict::Likely { "probably the same, not confirmed. " } else { "" };
+            why.insert(0, format!("{}: {maybe}{}", item.channel, m.why));
+        }
+        why.truncate(6);
+        stay(&why.join("; "))
+    }
+
+    fn record(&self, wanted: &str, target: &str, reason: String) {
+        let name = |id: &str| self.api.name(id).unwrap_or_else(|| id.to_string());
+        let matched = wanted != target;
+        let steering = self.cfg.mode == Mode::Steer;
+        let row = Decision {
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            mode: if steering { "steer" } else { "log" },
+            picked: name(wanted),
+            matched,
+            active_channel: matched.then(|| name(target)),
+            reason,
+        };
+        match &row.active_channel {
+            Some(to) => log::info!(
+                "{} | {} -> {to} | {}",
+                if steering { "STEERED" } else { "WOULD STEER" },
+                row.picked,
+                row.reason
+            ),
+            None => log::info!("normal | {} | {}", row.picked, row.reason),
+        }
+        if let Err(e) = self.save(&row) {
+            log::warn!("couldn't write the decision log: {e}");
+        }
+        let mut history = self.history.lock().unwrap();
+        history.push_front(row);
+        history.truncate(KEEP);
+    }
+
+    fn save(&self, row: &Decision) -> std::io::Result<()> {
+        let path = std::path::Path::new(&self.cfg.data_dir).join("decisions.jsonl");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5_000_000) {
+            std::fs::rename(&path, path.with_extension("jsonl.1"))?;
+        }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "{}", serde_json::to_string(row)?)
+    }
+
+    /// Makes earlier tunes look older, for tests.
+    #[doc(hidden)]
+    pub async fn age(&self, by: Duration) {
+        let mut state = self.state.lock().await;
+        state.last.values_mut().for_each(|(at, _)| *at -= by);
+        state.pending.values_mut().for_each(|at| *at -= by);
+    }
+}

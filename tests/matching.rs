@@ -1,0 +1,266 @@
+//! Example listings, and whether they should count as the same broadcast.
+
+use channel_steer::listing::Listing;
+use channel_steer::matcher::{Rules, Verdict, compare};
+use chrono::{Duration, TimeZone, Utc};
+use serde_json::{Value, json};
+
+const RULES: Rules = Rules { tolerance_min: 75, separate_4k: true };
+
+/// `extra` may set anything Dispatcharr returns, plus "off" (start, in minutes) and "len".
+fn item(channel: &str, title: &str, sub: &str, extra: Value) -> Listing {
+    let start =
+        Utc.with_ymd_and_hms(2026, 12, 27, 18, 0, 0).unwrap() + Duration::minutes(extra["off"].as_i64().unwrap_or(0));
+    let mut p = json!({"id": 1, "title": title, "sub_title": sub, "start_time": start.to_rfc3339(),
+        "end_time": (start + Duration::minutes(extra["len"].as_i64().unwrap_or(180))).to_rfc3339()});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    let mut l = Listing::new(channel, &p);
+    l.add_detail(&p);
+    l
+}
+fn live(channel: &str, title: &str, sub: &str) -> Listing {
+    item(channel, title, sub, json!({"is_live": true}))
+}
+#[track_caller]
+fn check(a: &Listing, b: &Listing, want: Verdict) {
+    for (x, y) in [(a, b), (b, a)] {
+        let got = compare(x, y, RULES);
+        assert_eq!(
+            got.verdict, want,
+            "{} [{} | {}] and {} [{} | {}]: {}",
+            x.channel, x.title, x.sub_title, y.channel, y.title, y.sub_title, got.why
+        );
+    }
+}
+
+#[test]
+fn one_live_game_in_every_wording() {
+    let l = json!({"is_live": true});
+    let with = |off: i64| json!({"is_live": true, "off": off});
+    let all = [
+        item("US: CBS 4 Boston", "NFL Football", "Buffalo Bills at New England Patriots", l.clone()),
+        item("CBS 2 New York", "NFL Football: Bills at Patriots", "", l.clone()),
+        item("UK: Sky Sports NFL", "Live NFL: Buffalo @ New England", "", with(-30)),
+        item("CA: TSN 1 HD", "NFL on TSN", "Buffalo vs. New England", with(-40)),
+        item("ESPN", "NFL: BUF @ NE", "", l.clone()),
+        item("NFL 03: Bills vs Patriots @ 1:00 PM ET", "NFL Football", "", l.clone()),
+        item(
+            "CTV",
+            "NFL Football",
+            "",
+            json!({"is_live": true, "description": "The Buffalo Bills visit the New England Patriots at Gillette Stadium."}),
+        ),
+    ];
+    for a in &all {
+        for b in &all {
+            check(a, b, Verdict::Same);
+        }
+    }
+}
+
+#[test]
+fn a_replay_is_not_the_live_game() {
+    let now = live("ESPN", "MLB Baseball", "New York Yankees at Boston Red Sox");
+    let game = |extra| item("MLB Network", "MLB Baseball", "New York Yankees at Boston Red Sox", extra);
+    check(&now, &game(json!({"is_previously_shown": true})), Verdict::No);
+    check(&now, &game(json!({"original_air_date": "20261226"})), Verdict::No);
+    check(&now, &game(json!({"description": "From 12/26/2026 at Fenway Park."})), Verdict::No);
+    check(&now, &game(json!({"off": 120, "is_live": true})), Verdict::No);
+    check(&now, &item("MLB Network", "MLB Classics", "New York Yankees at Boston Red Sox", json!({})), Verdict::No);
+    // Nothing marks it as a replay, but nothing says it's live either.
+    check(&now, &game(json!({})), Verdict::Likely);
+    check(&game(json!({})), &game(json!({})), Verdict::Likely);
+    // Two replays could be of two different games.
+    check(&game(json!({"is_previously_shown": true})), &game(json!({"is_previously_shown": true})), Verdict::No);
+    let same_day = json!({"is_previously_shown": true, "original_air_date": "20261020"});
+    check(&game(same_day.clone()), &game(same_day), Verdict::Same);
+}
+
+#[test]
+fn an_evening_game_dated_yesterday_in_utc_is_still_live() {
+    let at = |ch: &str| {
+        item(ch, "NBA Basketball", "Celtics at Knicks", json!({"off": 450, "original_air_date": "20261227"}))
+    };
+    check(&at("ESPN"), &at("MSG"), Verdict::Same);
+}
+
+#[test]
+fn different_games() {
+    let nfl = |ch: &str, sub: &str| live(ch, "NFL Football", sub);
+    check(
+        &nfl("FOX 5", "Dallas Cowboys at New York Giants"),
+        &nfl("CBS 2", "Buffalo Bills at New York Jets"),
+        Verdict::No,
+    );
+    check(&nfl("FOX 5", ""), &nfl("CBS 2", ""), Verdict::No);
+    check(&nfl("A", "New York at Los Angeles"), &nfl("B", "Giants at Chargers"), Verdict::Likely);
+    check(&live("A", "Boston at Toronto", ""), &live("B", "NBA Basketball", "Celtics at Raptors"), Verdict::Likely);
+    check(
+        &live("ESPN", "College Football", "Michigan at Penn State"),
+        &live("FOX", "College Football", "Michigan State at Penn State"),
+        Verdict::No,
+    );
+    check(&live("ESPN", "College Basketball", "Houston at Cincinnati"), &nfl("CBS", "Texans at Bengals"), Verdict::No);
+    check(
+        &live("TNT SPORTS 1", "Live: Chelsea v Arsenal", ""),
+        &live("Sky", "Women's Super League: Chelsea v Arsenal", ""),
+        Verdict::No,
+    );
+    check(
+        &live("ABC", "NBA Finals", "Celtics at Lakers, Game 3"),
+        &live("NBA TV", "NBA Finals", "Celtics at Lakers, Game 5"),
+        Verdict::No,
+    );
+}
+
+#[test]
+fn versions_people_choose_on_purpose() {
+    let sub = "Buffalo Bills at New England Patriots";
+    let espn = live("ESPN", "Monday Night Football", sub);
+    check(&espn, &live("ESPN2", "Monday Night Football with Peyton and Eli", sub), Verdict::No);
+    check(&espn, &live("ESPN Deportes", "Monday Night Football", sub), Verdict::No);
+    check(&espn, &live("ESPN 4K", "Monday Night Football", sub), Verdict::No);
+    check(&espn, &live("ABC", "NFL Pregame", sub), Verdict::No);
+    check(&espn, &live("ABC", "Monday Night Football", sub), Verdict::Same);
+}
+
+#[test]
+fn other_sports() {
+    check(
+        &live("Sky Sports Main Event", "Live: Man Utd v Arsenal", ""),
+        &item(
+            "USA Network",
+            "Premier League Soccer",
+            "Manchester United vs. Arsenal",
+            json!({"is_live": true, "off": 20}),
+        ),
+        Verdict::Same,
+    );
+    check(
+        &live("ESPN", "College Football", "Michigan Wolverines at Ohio State Buckeyes"),
+        &live("FOX", "College Football: #3 Michigan at #1 Ohio State", ""),
+        Verdict::Same,
+    );
+    check(
+        &live("Sky Sports F1", "Live: Monaco Grand Prix", ""),
+        &live("ESPN", "Formula 1 Monaco Grand Prix", ""),
+        Verdict::Likely,
+    );
+    check(
+        &live("Sky Sports F1", "Monaco Grand Prix Qualifying", ""),
+        &live("ESPN", "Formula 1 Monaco Grand Prix", ""),
+        Verdict::No,
+    );
+    check(&live("A", "UFC 320: Prelims", ""), &live("B", "UFC 321: Prelims", ""), Verdict::No);
+}
+
+#[test]
+fn episodes() {
+    let friends = |ch: &str, extra: Value| item(ch, "Friends", "", extra);
+    let blurb = "Six friends living in New York City navigate work, love, and life together.";
+    check(
+        &friends("TBS", json!({"season": 5, "episode": 14})),
+        &friends("CW", json!({"season": 5, "episode": 14})),
+        Verdict::Same,
+    );
+    check(
+        &friends("TBS", json!({"season": 5, "episode": 14})),
+        &friends("CW", json!({"season": 5, "episode": 15})),
+        Verdict::No,
+    );
+    // Every episode can share one description, so it proves nothing.
+    check(
+        &friends("TBS", json!({"description": blurb})),
+        &friends("CW", json!({"description": blurb})),
+        Verdict::Likely,
+    );
+    check(&friends("TBS", json!({"season": 5, "episode": 14})), &friends("CW", json!({})), Verdict::Likely);
+    check(
+        &friends("TBS", json!({"season": 5, "episode": 14})),
+        &friends("CW", json!({"season": 5, "episode": 14, "off": 30})),
+        Verdict::No,
+    );
+    check(
+        &friends("TBS", json!({"original_air_date": "19990211"})),
+        &friends("CW", json!({"original_air_date": "19990218"})),
+        Verdict::No,
+    );
+    check(
+        &item("TBS", "Friends", "The One Where Everybody Finds Out", json!({})),
+        &item("CW", "Friends", "The One With the Cop", json!({})),
+        Verdict::No,
+    );
+    check(
+        &item("CBS 2", "NCIS", "Page Not Found", json!({})),
+        &item("CBS 4", "NCIS", "Page Not Found", json!({})),
+        Verdict::Same,
+    );
+    check(
+        &item("A", "NCIS", "Page Not Found", json!({"len": 60})),
+        &item("B", "NCIS", "Page Not Found", json!({"len": 120})),
+        Verdict::Likely,
+    );
+    check(&item("A", "Show", "Episode 5", json!({})), &item("B", "Show", "Episode 5", json!({})), Verdict::No);
+    check(&item("A", "Dark Skies", "Part 1", json!({})), &item("B", "Dark Skies", "Part 2", json!({})), Verdict::No);
+}
+
+#[test]
+fn generic_listings_never_match() {
+    let same = json!({"is_live": true, "is_new": true, "description": "The latest news, weather, and sports from around the area tonight.", "original_air_date": "20261227", "season": 1, "episode": 2});
+    for t in [
+        "Local News",
+        "Eyewitness News at 6",
+        "Channel 2 News",
+        "News",
+        "KDKA Weather",
+        "Paid Programming",
+        "To Be Announced",
+        "Movie",
+        "Live Event",
+        "College Basketball",
+        "No Information Available",
+        "SportsCenter",
+        "",
+    ] {
+        check(&item("CBS 2", t, "", same.clone()), &item("CBS 4", t, "", same.clone()), Verdict::No);
+    }
+}
+
+#[test]
+fn movies_and_specials() {
+    let movie = |y: &str, off: i64| json!({"categories": ["Movie", "Drama"], "production_date": y, "off": off});
+    check(
+        &item("TNT", "Little Women", "", movie("2019", 0)),
+        &item("AMC", "Little Women", "", movie("2019", 1)),
+        Verdict::Same,
+    );
+    check(
+        &item("TNT", "Little Women", "", movie("2019", 0)),
+        &item("AMC", "Little Women", "", movie("1994", 0)),
+        Verdict::No,
+    );
+    check(
+        &item("TNT", "Breakfast at Tiffany's", "", movie("1961", 0)),
+        &item("AMC", "Breakfast at Tiffany's", "", movie("1961", 60)),
+        Verdict::No,
+    );
+    check(&item("TNT", "Little Women", "", json!({})), &item("AMC", "Little Women", "", json!({})), Verdict::Likely);
+    let gala =
+        json!({"is_live": true, "description": "Music and performances from Times Square to ring in the new year."});
+    check(
+        &item("ABC 7", "New Year's Rockin' Eve", "", gala.clone()),
+        &item("ABC 5", "New Year's Rockin' Eve", "", gala),
+        Verdict::Same,
+    );
+}
+
+#[test]
+fn missing_guide_data() {
+    let empty = Listing::new("ESPN", &Value::Null);
+    check(&empty, &empty, Verdict::No);
+    // Event channels often carry the game in the channel name and no guide at all.
+    let named = Listing::new("NFL 03: Bills vs Patriots @ 1:00 PM ET", &Value::Null);
+    check(&named, &live("ESPN", "NFL Football", "Bills at Patriots"), Verdict::Likely);
+}

@@ -1,39 +1,38 @@
 # syntax=docker/dockerfile:1
 # check=skip=SecretsUsedInArgOrEnv
 
-# Build stage: install the app into Python's folder.
-FROM python:3.12-slim-bookworm AS build
-COPY pyproject.toml README.md /src/
-COPY channel_steer /src/channel_steer
-RUN pip install --no-cache-dir /src
+# Build stage: compile on the build machine for whichever processor the image is for.
+FROM --platform=$BUILDPLATFORM tonistiigi/xx:1 AS xx
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS build
+COPY --from=xx / /
+RUN apk add --no-cache clang lld musl-dev
+WORKDIR /src
+ARG TARGETPLATFORM
+RUN xx-apk add --no-cache musl-dev gcc
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN xx-cargo build --release --locked --target-dir /out \
+ && cp /out/$(xx-cargo --print-target-triple)/release/channel-steer /channel-steer \
+ && xx-verify --static /channel-steer
 
-# Final stage: plain Debian with that Python copied in. Starting from Debian rather
-# than the Python image keeps the Python image's build variables out of the list
-# that Docker dashboards show when you create a container.
-FROM debian:bookworm-slim
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      ca-certificates netbase tzdata \
-      libssl3 libsqlite3-0 libffi8 libbz2-1.0 liblzma5 zlib1g libexpat1 \
-      libncursesw6 libreadline8 libuuid1 \
- && rm -rf /var/lib/apt/lists/*
-
-COPY --from=build /usr/local /usr/local
-RUN ldconfig && mkdir -p /data
-
+# Final stage: the program, plus ffmpeg for the optional video check.
+FROM alpine:3
+RUN apk add --no-cache ffmpeg su-exec tzdata && mkdir -p /data
+COPY --from=build /channel-steer /usr/local/bin/channel-steer
+COPY LICENSE /usr/share/licenses/channel-steer/LICENSE
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 LABEL org.opencontainers.image.title="channel-steer" \
       org.opencontainers.image.description="Send Jellyfin viewers of the same broadcast to one shared Dispatcharr stream" \
       org.opencontainers.image.source="https://github.com/avsamano/channel-steer" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 
 # The settings a person fills in when creating the container.
 ENV DISPATCHARR_URL="" \
     DISPATCHARR_API_KEY="" \
     MODE="log" \
+    VERIFY="false" \
     LINEUP_PATH="/hdhr/lineup.json" \
     NEVER_STEER="" \
     TZ="Etc/UTC" \
@@ -42,6 +41,6 @@ ENV DISPATCHARR_URL="" \
 
 EXPOSE 9292
 VOLUME ["/data"]
-HEALTHCHECK CMD python3 -c "import os,urllib.request as u;u.urlopen('http://127.0.0.1:'+(os.environ.get('PORT') or '9292')+'/healthz',timeout=3)"
+HEALTHCHECK CMD ["channel-steer", "health"]
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["channel-steer"]

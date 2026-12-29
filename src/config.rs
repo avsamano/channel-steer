@@ -1,0 +1,140 @@
+//! Settings from environment variables.
+
+use crate::listing::norm;
+use crate::matcher::Rules;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Log,
+    Steer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confidence {
+    Certain,
+    Likely,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Address this service uses for Dispatcharr.
+    pub internal: String,
+    /// Address Jellyfin uses for Dispatcharr.
+    pub public: String,
+    pub api_key: String,
+    pub mode: Mode,
+    pub confidence: Confidence,
+    pub lineup_path: String,
+    pub never: Vec<String>,
+    pub tolerance_min: i64,
+    pub separate_4k: bool,
+    pub override_secs: u64,
+    pub lookup_secs: f64,
+    pub port: u16,
+    pub data_dir: String,
+    pub verify: bool,
+    pub verify_secs: u64,
+    pub verify_gap_secs: u64,
+    pub keep_free: i64,
+    pub provider_streams: Option<i64>,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Blank counts as unset, since Docker apps often pass empty variables.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let text = |name: &str, default: &str| {
+            get(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+        };
+        fn number<T: std::str::FromStr>(name: &str, value: String) -> Result<T, String> {
+            value.parse().map_err(|_| format!("{name} must be a number, not '{value}'"))
+        }
+        let yes = |name: &str, default: &str| {
+            matches!(text(name, default).to_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        };
+
+        let internal = text("DISPATCHARR_URL", "").trim_end_matches('/').to_string();
+        if internal.is_empty() {
+            return Err("DISPATCHARR_URL isn't set. Use Dispatcharr's address, like http://my-server:9191".into());
+        }
+        if !internal.starts_with("http://") && !internal.starts_with("https://") {
+            return Err("DISPATCHARR_URL must start with http:// or https://".into());
+        }
+        let mode = match text("MODE", "log").to_lowercase().as_str() {
+            "log" => Mode::Log,
+            "steer" => Mode::Steer,
+            _ => return Err("MODE must be 'log' or 'steer'".into()),
+        };
+        let confidence = match text("CONFIDENCE", "certain").to_lowercase().as_str() {
+            "certain" => Confidence::Certain,
+            "likely" => Confidence::Likely,
+            _ => return Err("CONFIDENCE must be 'certain' or 'likely'".into()),
+        };
+        let streams = text("PROVIDER_STREAMS", "");
+        Ok(Self {
+            public: text("DISPATCHARR_PUBLIC_URL", &internal).trim_end_matches('/').to_string(),
+            internal,
+            api_key: text("DISPATCHARR_API_KEY", ""),
+            mode,
+            confidence,
+            lineup_path: format!("/{}", text("LINEUP_PATH", "/hdhr/lineup.json").trim_start_matches('/')),
+            never: text("NEVER_STEER", "").split(',').map(norm).filter(|n| !n.is_empty()).collect(),
+            tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
+            separate_4k: yes("SEPARATE_4K", "true"),
+            override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,
+            lookup_secs: number::<f64>("LOOKUP_TIMEOUT", text("LOOKUP_TIMEOUT", "4"))?.clamp(0.5, 30.0),
+            port: number("PORT", text("PORT", "9292"))?,
+            data_dir: text("DATA_DIR", "/data"),
+            verify: yes("VERIFY", "false"),
+            verify_secs: number::<u64>("VERIFY_SECONDS", text("VERIFY_SECONDS", "45"))?.clamp(20, 120),
+            verify_gap_secs: number("VERIFY_GAP_SECONDS", text("VERIFY_GAP_SECONDS", "240"))?,
+            keep_free: number("VERIFY_KEEP_FREE", text("VERIFY_KEEP_FREE", "1"))?,
+            provider_streams: if streams.is_empty() { None } else { Some(number("PROVIDER_STREAMS", streams)?) },
+        })
+    }
+
+    pub fn rules(&self) -> Rules {
+        Rules { tolerance_min: self.tolerance_min, separate_4k: self.separate_4k }
+    }
+
+    pub fn never_steer(&self, channel: &str) -> bool {
+        let name = norm(channel);
+        self.never.iter().any(|n| name.contains(n.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(vars: &[(&str, &str)]) -> Result<Config, String> {
+        Config::from_lookup(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn address_is_required() {
+        assert!(load(&[("DISPATCHARR_URL", " ")]).unwrap_err().contains("DISPATCHARR_URL isn't set"));
+        assert!(load(&[("DISPATCHARR_URL", "tv:9191")]).is_err());
+    }
+
+    #[test]
+    fn blank_values_use_defaults() {
+        let c = load(&[("DISPATCHARR_URL", "http://tv:9191/"), ("MODE", ""), ("NEVER_STEER", ""), ("LINEUP_PATH", "")])
+            .unwrap();
+        assert_eq!(
+            (c.public.as_str(), c.mode, c.lineup_path.as_str()),
+            ("http://tv:9191", Mode::Log, "/hdhr/lineup.json")
+        );
+        assert!(c.never.is_empty() && !c.verify && c.confidence == Confidence::Certain);
+    }
+
+    #[test]
+    fn bad_values_are_explained() {
+        let e = load(&[("DISPATCHARR_URL", "http://tv"), ("PORT", "abc")]).unwrap_err();
+        assert_eq!(e, "PORT must be a number, not 'abc'");
+        assert!(load(&[("DISPATCHARR_URL", "http://tv"), ("MODE", "on")]).is_err());
+    }
+}

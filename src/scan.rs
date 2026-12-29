@@ -1,0 +1,76 @@
+//! Scans the whole guide for channels showing the same thing now.
+
+use crate::config::Config;
+use crate::dispatcharr::{Dispatcharr, Error};
+use crate::listing::Listing;
+use crate::matcher::{Rules, Verdict, compare, core_title, is_sport, matchup};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub struct Group {
+    pub why: String,
+    pub items: Vec<Listing>,
+}
+
+pub struct Scan {
+    pub same: Vec<Group>,
+    pub likely: Vec<Group>,
+    pub channels: usize,
+    pub with_guide: usize,
+}
+
+/// Groups where each channel matches the first one at least this well.
+fn group(items: Vec<Listing>, rules: Rules, least: Verdict) -> Vec<Group> {
+    let mut buckets: HashMap<String, Vec<Group>> = HashMap::new();
+    for item in items {
+        let key = if matchup(&item).is_some() {
+            "a game".to_string()
+        } else if is_sport(&item) {
+            "an event".to_string()
+        } else {
+            core_title(&item)
+        };
+        let groups = buckets.entry(key).or_default();
+        let found = groups.iter_mut().find_map(|g| {
+            let m = compare(&g.items[0], &item, rules);
+            (m.verdict >= least).then_some((g, m.why))
+        });
+        match found {
+            Some((g, why)) => {
+                g.items.push(item);
+                g.why = why;
+            }
+            None => groups.push(Group { why: String::new(), items: vec![item] }),
+        }
+    }
+    let mut out: Vec<Group> = buckets.into_values().flatten().filter(|g| g.items.len() > 1).collect();
+    out.sort_by_key(|g| (std::cmp::Reverse(g.items.len()), g.items[0].channel.clone()));
+    out
+}
+
+pub async fn scan(cfg: &Config, api: &Arc<Dispatcharr>) -> Result<Scan, Error> {
+    let rules = cfg.rules();
+    let lineup: Vec<_> = api.lineup(None).await?.iter().filter(|(_, n)| !cfg.never_steer(n)).cloned().collect();
+    let items: Vec<Listing> = api.listings(&lineup).await?.into_iter().map(|(_, l)| l).collect();
+    let (channels, with_guide) = (items.len(), items.iter().filter(|l| l.program_id > 0).count());
+
+    // Details take a request each, so only get them for channels that might match.
+    let maybe = run(move || group(items, rules, Verdict::Likely)).await?;
+    let mut items: Vec<Listing> = maybe.into_iter().flat_map(|g| g.items).collect();
+    api.add_details(items.iter_mut().collect()).await?;
+
+    let (same, likely) = run(move || {
+        let same = group(items.clone(), rules, Verdict::Same);
+        let likely = group(items, rules, Verdict::Likely)
+            .into_iter()
+            .filter(|g| g.items.iter().any(|i| compare(&g.items[0], i, rules).verdict == Verdict::Likely))
+            .collect();
+        (same, likely)
+    })
+    .await?;
+    Ok(Scan { same, likely, channels, with_guide })
+}
+
+async fn run<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    tokio::task::spawn_blocking(job).await.map_err(|e| e.to_string())
+}

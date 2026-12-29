@@ -3,12 +3,7 @@
 .env
 data
 docs
-examples
 tests
 private
-**/__pycache__
-**/*.pyc
-*.egg-info
-build
-dist
-tools
+target
+*.md
