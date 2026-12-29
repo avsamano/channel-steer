@@ -37,6 +37,10 @@ pub struct Config {
     pub verify_gap_secs: u64,
     pub keep_free: i64,
     pub provider_streams: Option<i64>,
+    /// How many event channels to add. Zero turns them off.
+    pub event_channels: usize,
+    pub event_first_number: String,
+    pub favorite_teams: Vec<String>,
 }
 
 impl Config {
@@ -74,6 +78,11 @@ impl Config {
             _ => return Err("CONFIDENCE must be 'certain' or 'likely'".into()),
         };
         let streams = text("PROVIDER_STREAMS", "");
+        let list = |name: &str| text(name, "").split(',').map(norm).filter(|n| !n.is_empty()).collect::<Vec<_>>();
+        let event_first_number = text("EVENT_FIRST_NUMBER", "0.01");
+        if event_first_number.starts_with('-') || event_first_number.parse::<f64>().is_err() {
+            return Err(format!("EVENT_FIRST_NUMBER must be a number, not '{event_first_number}'"));
+        }
         Ok(Self {
             public: text("DISPATCHARR_PUBLIC_URL", &internal).trim_end_matches('/').to_string(),
             internal,
@@ -81,7 +90,10 @@ impl Config {
             mode,
             confidence,
             lineup_path: format!("/{}", text("LINEUP_PATH", "/hdhr/lineup.json").trim_start_matches('/')),
-            never: text("NEVER_STEER", "").split(',').map(norm).filter(|n| !n.is_empty()).collect(),
+            never: list("NEVER_STEER"),
+            event_channels: number::<usize>("EVENT_CHANNELS", text("EVENT_CHANNELS", "0"))?.min(50),
+            event_first_number,
+            favorite_teams: list("FAVORITE_TEAMS"),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,
@@ -94,6 +106,14 @@ impl Config {
             keep_free: number("VERIFY_KEEP_FREE", text("VERIFY_KEEP_FREE", "1"))?,
             provider_streams: if streams.is_empty() { None } else { Some(number("PROVIDER_STREAMS", streams)?) },
         })
+    }
+
+    /// Counts up from the first number in its last decimal place: 0.01, 0.02, or 1, 2.
+    pub fn event_number(&self, slot: usize) -> String {
+        let places = self.event_first_number.split_once('.').map_or(0, |(_, d)| d.len());
+        let scale = 10f64.powi(places as i32);
+        let first: f64 = self.event_first_number.parse().unwrap_or(0.01);
+        format!("{:.places$}", ((first * scale).round() + slot as f64) / scale)
     }
 
     pub fn rules(&self) -> Rules {

@@ -36,6 +36,8 @@ GUIDE = [
 # Channel, title, and description, as a guide that keeps everything in the text.
 RAW_GUIDE = [
     ("Sports One", f"NFL Football - {GAME} \u1d38\u1da6\u1d5b\u1d49", "The Bills visit the Patriots. (sports) - 2027-01-03"),
+    ("Channel 4 Boston", f"NFL Football - {GAME} \u1d38\u1da6\u1d5b\u1d49", "The Bills visit the Patriots. (sports) - 2027-01-03"),
+    ("Sports Two UK", "NHL Hockey - Boston Bruins at Ottawa Senators \u1d38\u1da6\u1d5b\u1d49", "The Bruins are in Ottawa. (sports) - 2027-01-03"),
     ("Movie Channel", "The Lighthouse Letters", "A keeper finds a stack of old mail. (movie) - 2009"),
     ("Movie Channel 2", "The Lighthouse Letters", "A keeper finds a stack of old mail. (movie) - 2009"),
     ("Film Classics (UK)", "Midnight Ferry (1956)", "A crossing goes wrong. (Thriller) - 1956"),
@@ -102,7 +104,7 @@ def main():
     at = "http://127.0.0.1:9797"
     with tempfile.TemporaryDirectory() as data:
         env = {**os.environ, "DISPATCHARR_URL": f"http://127.0.0.1:{server.server_port}", "MODE": "steer",
-               "PORT": "9797", "DATA_DIR": data}
+               "EVENT_CHANNELS": "10", "PORT": "9797", "DATA_DIR": data}
         app = subprocess.Popen([ROOT / "target/release/channel-steer"], env=env)
         try:
             for _ in range(50):
@@ -119,7 +121,7 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
                 page = browser.new_page(viewport={"width": 1000, "height": 400}, device_scale_factor=2)
-                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide")):
+                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide"), ("/events", "events")):
                     page.goto(at + path)
                     # The same times every run, so a picture only changes when the page does.
                     page.evaluate("""document.querySelectorAll('time').forEach(

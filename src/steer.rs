@@ -91,6 +91,49 @@ impl Steerer {
         (wanted.to_string(), format!("{FAILED}, so opened as picked ({why})"))
     }
 
+    /// The channel to open for an event: one that's already playing, or else the best one.
+    /// Picking the event again soon after gives the next channel, in case the first one is bad.
+    pub async fn choose_for_event(&self, picked: &str, name: &str, channels: &[(String, String)]) -> Option<String> {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        let place = |id: &str| channels.iter().position(|(c, _)| c == id);
+        let last = state.last.get(picked).map(|(at, id)| (now - *at, id.clone()));
+        let (target, joined, reason) = match last.and_then(|(age, id)| Some((age, place(&id)?))) {
+            Some((age, i)) if age < SAME_TUNE => (i, false, "retry"),
+            Some((age, i)) if age.as_secs() < self.cfg.override_secs && channels.len() > 1 => {
+                ((i + 1) % channels.len(), false, "picked again, so trying the next channel")
+            }
+            _ => {
+                let limit = Duration::from_secs_f64(self.cfg.lookup_secs);
+                let playing = match tokio::time::timeout(limit, self.api.playing()).await {
+                    Ok(Ok(p)) => p.channels,
+                    _ => HashMap::new(),
+                };
+                state.pending.retain(|_, at| now - *at < PENDING);
+                match channels.iter().position(|(id, _)| playing.contains_key(id) || state.pending.contains_key(id)) {
+                    Some(i) => (i, true, "someone is already watching this event"),
+                    None => (0, false, "the best channel for this event"),
+                }
+            }
+        };
+        let (id, channel) = channels.get(target)?.clone();
+        self.checker.make_way(&id);
+        if reason != "retry" {
+            state.last.insert(picked.to_string(), (now, id.clone()));
+            log::info!("event | {name} -> {channel} | {reason}");
+            self.keep(Decision {
+                time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                mode: "event",
+                picked: name.to_string(),
+                matched: joined,
+                active_channel: Some(channel),
+                reason: reason.to_string(),
+            });
+        }
+        state.pending.insert(id.clone(), now);
+        Some(id)
+    }
+
     async fn decide(&self, wanted: &str, state: &mut State) -> Result<(String, String), Error> {
         let stay = |why: &str| Ok((wanted.to_string(), why.to_string()));
         let now = Instant::now();
@@ -198,6 +241,10 @@ impl Steerer {
             None if row.reason.starts_with(FAILED) => log::warn!("normal | {} | {}", row.picked, row.reason),
             None => log::info!("normal | {} | {}", row.picked, row.reason),
         }
+        self.keep(row);
+    }
+
+    fn keep(&self, row: Decision) {
         if let Err(e) = self.save(&row) {
             log::warn!("couldn't write the decision log: {e}");
         }

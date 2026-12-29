@@ -55,4 +55,4 @@ Listings with no category and no known teams stay out of the rows, because the g
 
 If Dispatcharr stops partway through, channel-steer breaks off the download instead of passing on half a guide. Current versions of Jellyfin then keep using the last one they downloaded. While the provider points at channel-steer, Jellyfin can't get a new guide if the container is stopped.
 
-Nothing is saved. The guide is repaired a piece at a time as it passes through.
+The guide itself isn't saved. It's repaired a piece at a time as it passes through.

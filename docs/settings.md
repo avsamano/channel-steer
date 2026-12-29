@@ -16,6 +16,9 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `PROVIDER_STREAMS` | Read from Dispatcharr | How many streams your provider allows at once |
 | `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched, and the `/guide` page reads the same profile |
 | `NEVER_STEER` | None | Parts of channel names to leave alone, separated by commas |
+| `EVENT_CHANNELS` | `0` | How many [event channels](events.md) to add to the top of the guide, up to 50 |
+| `FAVORITE_TEAMS` | None | Teams to put on the first event channels, separated by commas |
+| `EVENT_FIRST_NUMBER` | `0.01` | The first event channel's number |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
 | `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |

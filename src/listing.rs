@@ -188,14 +188,16 @@ impl Listing {
     }
 
     pub fn context(&self) -> String {
-        norm(&format!(
+        let all = format!(
             "{} {} {} {} {}",
             self.channel,
             self.title,
             self.sub_title,
             self.blurb(),
             self.categories.join(" ")
-        ))
+        );
+        // A town with TV stations, not a college game.
+        norm(&all).replace("state college", "")
     }
 
     pub fn minutes(&self) -> Option<i64> {
@@ -232,6 +234,10 @@ impl Listing {
             .filter_map(|y| NaiveDate::from_ymd_opt(y, month, day.parse().ok()?))
             .min_by_key(|d| (*d - today).num_days().abs())
             .is_some_and(|d| d > today || self.is_past(d))
+    }
+
+    pub fn is_english(&self) -> bool {
+        crate::matcher::language(self) == "en"
     }
 
     /// True when the title names some other day, like "Kings vs Rangers @ Nov 19".
@@ -272,12 +278,17 @@ impl Listing {
         out
     }
 
-    pub fn freshness(&self) -> Freshness {
-        static REPLAY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
-        });
+    /// True when the listing itself says it's live, which a recent date alone doesn't.
+    pub fn says_live(&self) -> bool {
         static LIVE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\b(live|en vivo|en directo|en direct)\b").unwrap());
+        self.is_live || LIVE.is_match(&norm(&format!("{} {}", self.title, self.sub_title)))
+    }
+
+    pub fn freshness(&self) -> Freshness {
+        static REPLAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|playback|compacto|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
+        });
         let head = norm(&format!("{} {}", self.title, self.sub_title));
         if self.previously_shown
             || REPLAY.is_match(&head)
@@ -288,7 +299,7 @@ impl Listing {
         {
             return Freshness::Replay;
         }
-        if self.is_live || self.is_new || LIVE.is_match(&head) || self.first_aired.is_some() {
+        if self.is_new || self.says_live() || self.first_aired.is_some() {
             return Freshness::Live;
         }
         Freshness::Unknown

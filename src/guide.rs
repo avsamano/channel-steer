@@ -4,6 +4,7 @@
 //! of the fields Jellyfin reads. This adds the missing fields. Everything it doesn't
 //! understand passes through unchanged.
 
+use crate::events::{self, Candidate};
 use crate::listing::{Listing, norm, split_title, take_labels};
 use crate::matcher::{matchup, nothing_on};
 use crate::teams;
@@ -29,6 +30,7 @@ const JELLYFIN: [&[&str]; 4] = [
 /// More than any real listing or channel list needs.
 const MAX_BUFFER: usize = 64 << 20;
 const MAX_TITLES: usize = 500;
+const MAX_CANDIDATES: usize = 30_000;
 
 fn rows_for<'a>(categories: impl IntoIterator<Item = &'a str>) -> [bool; 4] {
     let mut rows = [false; 4];
@@ -332,24 +334,35 @@ impl Summary {
     }
 }
 
+/// The end of a repaired guide, with room to add to it.
+pub struct Finished {
+    pub before_end: Vec<u8>,
+    pub end_tag: Vec<u8>,
+    pub candidates: Vec<Candidate>,
+    pub summary: Summary,
+}
+
 /// Takes the guide in pieces of any size, and gives back the repaired guide.
 pub struct Repairer {
     held: Vec<u8>,
     searched: usize,
     names: HashMap<String, String>,
     keep_titles: bool,
+    /// Listings that may be live games, if event channels are on.
+    candidates: Option<Vec<Candidate>>,
     /// Dispatcharr's address in picture links, and the one Jellyfin can open.
     address: Option<(String, String)>,
     summary: Summary,
 }
 
 impl Repairer {
-    pub fn new(keep_titles: bool, internal: &str, public: &str) -> Self {
+    pub fn new(keep_titles: bool, want_events: bool, internal: &str, public: &str) -> Self {
         Self {
             held: vec![],
             searched: 0,
             names: HashMap::new(),
             keep_titles,
+            candidates: want_events.then(Vec::new),
             address: (internal != public).then(|| (format!("{internal}/"), format!("{public}/"))),
             summary: Summary { at: Some(Utc::now()), ..Default::default() },
         }
@@ -378,14 +391,17 @@ impl Repairer {
     }
 
     /// Whatever is left. A guide that stops early is an error, so Jellyfin keeps its old one.
-    pub fn finish(mut self) -> Result<(Vec<u8>, Summary), String> {
+    pub fn finish(mut self) -> Result<Finished, String> {
         if find(&self.held, b"</tv>").is_none() {
             return Err("the guide was cut short".into());
         }
-        let mut out = vec![];
-        let rest = std::mem::take(&mut self.held);
-        self.text(&String::from_utf8_lossy(&rest), &mut out);
-        Ok((out, self.summary))
+        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.held)).into_owned();
+        let end = rest.rfind("</tv>").unwrap_or(0);
+        let (mut before_end, mut end_tag) = (vec![], vec![]);
+        self.text(&rest[..end], &mut before_end);
+        self.text(&rest[end..], &mut end_tag);
+        let candidates = self.candidates.take().unwrap_or_default();
+        Ok(Finished { before_end, end_tag, candidates, summary: self.summary })
     }
 
     fn text(&self, text: &str, out: &mut Vec<u8>) {
@@ -399,7 +415,7 @@ impl Repairer {
         let text = String::from_utf8_lossy(block);
         let start = text.find("<programme").unwrap_or(0);
         let (head, listing) = text.split_at(start);
-        if self.keep_titles {
+        if self.keep_titles || self.candidates.is_some() {
             self.learn_names(head);
         }
         self.text(head, out);
@@ -414,7 +430,32 @@ impl Repairer {
         if self.keep_titles && fixed.after.contains(&true) {
             self.note_if_on_now(listing, &fixed);
         }
+        if fixed.after[SPORTS] {
+            self.note_if_event(listing);
+        }
         self.text(&fixed.xml, out);
+    }
+
+    fn note_if_event(&mut self, listing: &str) {
+        let now = self.summary.at.unwrap_or_default();
+        let Some(candidates) = self.candidates.as_mut().filter(|c| c.len() < MAX_CANDIDATES) else {
+            return;
+        };
+        let text = |name: &str| element(listing, name).map(|(r, _)| decode(&listing[r])).unwrap_or_default();
+        let when = |name: &str| time(attribute(listing, name)).map(|t| t.to_rfc3339());
+        let guide_id = attribute(listing, "channel").unwrap_or_default();
+        let channel = self.names.get(&guide_id).unwrap_or(&guide_id);
+        let program = serde_json::json!({
+            "title": text("title"), "sub_title": text("sub-title"), "description": text("desc"),
+            "start_time": when("start"), "end_time": when("stop"),
+            "is_live": listing.contains("<live"), "is_new": listing.contains("<new"),
+        });
+        let mut item = Listing::new(channel, &program);
+        item.previously_shown |= listing.contains("<previously-shown");
+        if events::wanted(&item, now) {
+            let icon = listing.find("<icon ").and_then(|at| attribute(&listing[at..], "src"));
+            candidates.push(Candidate { guide_id, item, icon });
+        }
     }
 
     fn learn_names(&mut self, head: &str) {
@@ -594,13 +635,14 @@ mod tests {
             listing("Harbor Lights", "(movie) - 2001", "")
         );
         let run = |size: usize| {
-            let mut r = Repairer::new(true, "http://a", "http://a");
+            let mut r = Repairer::new(true, false, "http://a", "http://a");
             let mut out = vec![];
             for piece in guide.as_bytes().chunks(size) {
                 out.extend(r.push(piece).unwrap());
             }
-            let (rest, summary) = r.finish().unwrap();
-            out.extend(rest);
+            let Finished { before_end, end_tag, summary, .. } = r.finish().unwrap();
+            out.extend(before_end);
+            out.extend(end_tag);
             (String::from_utf8(out).unwrap(), summary.after)
         };
         let whole = run(1 << 20);
@@ -613,14 +655,14 @@ mod tests {
 
     #[test]
     fn a_guide_cut_short_is_an_error() {
-        let mut r = Repairer::new(false, "http://a", "http://a");
+        let mut r = Repairer::new(false, false, "http://a", "http://a");
         r.push(format!("<tv>{}", listing("A", "", "")).as_bytes()).unwrap();
         assert!(r.finish().is_err());
     }
 
     #[test]
     fn memory_is_capped() {
-        let mut r = Repairer::new(false, "http://a", "http://a");
+        let mut r = Repairer::new(false, false, "http://a", "http://a");
         let piece = vec![b'x'; 8 << 20];
         assert!((0..20).any(|_| r.push(&piece).is_err()));
         assert!(r.held.len() <= MAX_BUFFER + piece.len());

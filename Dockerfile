@@ -34,6 +34,7 @@ ENV DISPATCHARR_URL="" \
     DISPATCHARR_API_KEY="" \
     MODE="log" \
     VERIFY="false" \
+    EVENT_CHANNELS="0" \
     LINEUP_PATH="/hdhr/lineup.json" \
     TZ="Etc/UTC" \
     PUID="1000" \
