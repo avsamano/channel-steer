@@ -50,6 +50,9 @@ The container's log should show three lines starting with `check:` that end in `
 ## Connect Jellyfin
 
 1. During some live games, open `http://my-server:9292/on-now` and check that the groups make sense. Jellyfin isn't involved yet. A long channel list can take a while to scan.
+
+   ![The On Now page, with a live game and an episode of Friends grouped under The Same, and a listing with no episode number under Probably the Same](images/on-now.png)
+
 2. In Jellyfin's dashboard, open the Live TV settings and note your HDHomeRun tuner's address, so you can go back to it.
 3. Edit the tuner and change only the host and port. For example, `http://my-server:9191/hdhr` becomes `http://my-server:9292/hdhr`.
 4. Run the **Refresh Guide** scheduled task.

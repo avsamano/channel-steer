@@ -60,6 +60,8 @@ Two channels never match exactly, so it ignores what channels change:
 | Different commentary | Matching video or matching sound is enough on its own |
 | Picture quality and volume | It uses a tiny gray picture, and compares pitch changes instead of loudness |
 
+The sound comparison follows Haitsma and Kalker, [A Highly Robust Audio Fingerprinting System](https://archives.ismir.net/ismir2002/paper/000014.pdf) (ISMIR 2002). Section 4.2 describes the pitch bands and frame sizes, and section 4.3 the limit on how many bits may differ. The paper allows 35 percent, and channel-steer allows 30 to be stricter.
+
 Two channels can also show the same ad or theme song at once. To rule that out, it needs two matches at least four minutes apart. After four misses in a row, it stops checking that pair until the next program.
 
 The check never overrules the guide. If the guide says two episodes are different, they stay different.

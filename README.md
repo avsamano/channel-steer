@@ -19,13 +19,9 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 
 ## Example
 
-The log in steer mode, with ESPN and TBS already playing:
+The log in steer mode, while one person watches Sports One and another watches Comedy East:
 
-```
-STEERED | Sky Sports NFL -> ESPN | same live event (NFL game, buffalo bills and new england patriots)
-normal | NFL Network | ESPN: same teams, but one is a replay; TBS: different titles
-normal | CW | TBS: different episodes (S5E14 and S5E15); ESPN: different titles
-```
+<img src="https://raw.githubusercontent.com/avsamano/channel-steer/main/docs/images/decisions.png" alt="The decision log. Sports Two UK was moved to Sports One for the same live game, and Comedy West to Comedy East for the same episode. A replay, a different episode, and local news were left alone" width="800">
 
 ## Quick Start
 
@@ -64,10 +60,14 @@ cargo run
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 
-To add a case to the matcher, put the two listings in `tests/matching.rs`.
+To add a case to the matcher, put the two listings in `tests/matching.rs`. After changing `Cargo.lock`, run `python tools/third_party.py` to update the library licenses.
+
+The pictures in this README and the docs come from the program's own pages, made by `tools/docs_images.py`. A workflow remakes them when those pages change.
 
 ## Legal
 
 This is an unofficial project, not affiliated with Dispatcharr, Jellyfin, or HDHomeRun. It includes no channels or streams.
 
-Released under the [GNU Affero General Public License v3.0](https://github.com/avsamano/channel-steer/blob/main/LICENSE). If you share a changed version, or run one that other people use, you have to offer them its source code under the same license.
+Copyright (C) 2026 avsamano. Released under the [GNU Affero General Public License v3.0](https://github.com/avsamano/channel-steer/blob/main/LICENSE). Anyone can use, change, and share it. Whoever runs a changed version for other people, including over a network, must offer them its source code under the same license.
+
+The libraries it's built with keep their own licenses, listed in [`THIRD-PARTY-LICENSES.txt`](https://github.com/avsamano/channel-steer/blob/main/THIRD-PARTY-LICENSES.txt). The Docker image also includes FFmpeg from Alpine Linux, which is a separate program under the GPL.
