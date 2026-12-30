@@ -524,4 +524,40 @@ fn colleges_known_by_initials() {
         &game("Campus 8", "Long Island University Sharks @ No. 8 Florida Gators"),
         Verdict::Same,
     );
+    check(
+        &game("ESPNU", "College Basketball - Lindenwood at Southern Illinois-Edwardsville"),
+        &game("Campus 9", "Lindenwood Lions @ SIU Edwardsville Cougars"),
+        Verdict::Same,
+    );
+    check(
+        &game("SEC Network", "College Basketball - North Carolina at Florida"),
+        &game("Campus 10", "UNC Greensboro Spartans @ Florida Gators"),
+        Verdict::No,
+    );
+}
+
+#[test]
+fn an_episode_dated_today_counts_as_new() {
+    let about = "Reporting on international news stories, interviews, and in-depth pieces, covering topics from news.";
+    let on = |date: &str| format!("{about} (News) - {date}");
+    let new = json!({"is_new": true, "description": on("2026-12-27"), "len": 60});
+    let dated = json!({"description": on("2026-12-27"), "len": 60});
+    let older = json!({"description": on("2026-10-15"), "len": 60});
+    let show = |channel, about: &Value| item(channel, "CBS Mornings", "", about.clone());
+    check(&show("CBS (Los Angeles)", &new), &show("CBS (San Francisco)", &dated), Verdict::Same);
+    // With neither marked new, or an older date, the guide still can't prove it.
+    check(&show("CBS (Los Angeles)", &dated), &show("CBS (San Francisco)", &dated), Verdict::Likely);
+    check(&show("CBS (Los Angeles)", &older), &show("CBS (San Francisco)", &older), Verdict::Likely);
+}
+
+#[test]
+fn mens_and_womens_games_between_the_same_schools() {
+    let game = |channel, sport| {
+        item(channel, "Lindenwood Lions @ SIU Edwardsville Cougars", "", json!({"is_live": true, "description": sport}))
+    };
+    check(
+        &game("Campus 1", "College basketball • Women | LIN 5-11 • SIUE 9-6"),
+        &game("Campus 2", "College basketball • Men | LIN 6-9 • SIUE 7-8"),
+        Verdict::No,
+    );
 }

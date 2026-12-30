@@ -190,7 +190,7 @@ fn clean_side(raw: &str, left: bool) -> String {
     while words.len() > 1 && (words[0].chars().all(|c| c.is_ascii_digit()) || (left && league(words[0]))) {
         words.remove(0);
     }
-    teams::alias(&words.join(" ")).to_string()
+    teams::full_school_name(teams::alias(&words.join(" ")))
 }
 
 /// The two sides of a game or fight, from the most trustworthy text first.
@@ -702,7 +702,14 @@ fn new_everywhere(a: &Listing, b: &Listing, title: &str) -> bool {
 
 fn same_new_description(a: &Listing, b: &Listing, title: &str) -> bool {
     let about = norm(&a.description);
-    a.is_new && b.is_new && about.len() >= 40 && about == norm(&b.description) && !SEVERAL_A_DAY.is_match(title)
+    // Some guides date an episode today without marking it new.
+    let fresh = |i: &Listing| i.is_new || i.start.is_some_and(|s| i.first_aired == Some(s.date_naive()));
+    (a.is_new || b.is_new)
+        && fresh(a)
+        && fresh(b)
+        && about.len() >= 40
+        && about == norm(&b.description)
+        && !SEVERAL_A_DAY.is_match(title)
 }
 
 /// "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are one channel.

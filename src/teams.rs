@@ -97,7 +97,7 @@ pub fn alias(name: &str) -> &str {
         "mtsu" => "middle tennessee",
         "njit" => "new jersey institute of technology",
         "ole miss" => "mississippi",
-        "siue" => "southern illinois edwardsville",
+        "siue" | "siu edwardsville" => "southern illinois edwardsville",
         "smu" => "southern methodist",
         "tcu" => "texas christian",
         "ucf" => "central florida",
@@ -108,4 +108,33 @@ pub fn alias(name: &str) -> &str {
         "vcu" => "virginia commonwealth",
         _ => name,
     }
+}
+
+/// Spells out a school's initials when its nickname follows: "SIU Edwardsville Cougars".
+/// Initials that also start another school's name, like "UNC Greensboro", are left out.
+pub fn full_school_name(name: &str) -> String {
+    const SCHOOLS: &[&str] = &[
+        "siu edwardsville",
+        "siue",
+        "etsu",
+        "fau",
+        "fdu",
+        "fgcu",
+        "fiu",
+        "liu",
+        "mtsu",
+        "ole miss",
+        "smu",
+        "tcu",
+        "ucf",
+        "uconn",
+        "unlv",
+        "vcu",
+    ];
+    for school in SCHOOLS {
+        if let Some(nickname) = name.strip_prefix(school).and_then(|rest| rest.strip_prefix(' ')) {
+            return format!("{} {nickname}", alias(school));
+        }
+    }
+    name.to_string()
 }
