@@ -2,8 +2,9 @@
 
 use crate::config::Config;
 use crate::listing::Listing;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -54,6 +55,8 @@ pub struct Dispatcharr {
     details: Mutex<HashMap<i64, Value>>,
 }
 
+const NOT_FOUND: &str = "404";
+
 /// One lineup entry's number, ID, and name.
 pub fn row(entry: &Value) -> Option<(String, String, String)> {
     let number = &entry["GuideNumber"];
@@ -88,6 +91,7 @@ impl Dispatcharr {
             code @ (401 | 403) => {
                 Err(format!("Dispatcharr refused {path} ({code}). DISPATCHARR_API_KEY must be an admin user's key"))
             }
+            404 => Err(format!("Dispatcharr answered {path} with error {NOT_FOUND}")),
             code => Err(format!("Dispatcharr answered {path} with error {code}")),
         }
     }
@@ -167,11 +171,17 @@ impl Dispatcharr {
 
     /// Current guide entries. Channels without guide data get an entry with only a name.
     pub async fn listings(&self, channels: &[(String, String)]) -> Result<Vec<(String, Listing)>, Error> {
-        let mut programs: HashMap<String, Value> = HashMap::new();
-        for chunk in channels.chunks(300) {
+        let ask = |chunk: &[(String, String)]| {
             let ids: Vec<&String> = chunk.iter().map(|(id, _)| id).collect();
-            let rows = self.call("/api/epg/current-programs/", Some(json!({"channel_uuids": ids}))).await?;
-            for row in rows.as_array().ok_or("the guide isn't a list")? {
+            let body = json!({"channel_uuids": ids});
+            async move { self.call("/api/epg/current-programs/", Some(body)).await }
+        };
+        // Dispatcharr looks channels up one at a time, so a long list takes it a while.
+        let answers: Vec<Result<Value, Error>> =
+            futures_util::stream::iter(channels.chunks(200).map(ask)).buffer_unordered(4).collect().await;
+        let mut programs: HashMap<String, Value> = HashMap::new();
+        for rows in answers {
+            for row in rows?.as_array().ok_or("the guide isn't a list")? {
                 if let Some(id) = row["channel_uuid"].as_str() {
                     programs.insert(id.to_lowercase(), row.clone());
                 }
@@ -183,40 +193,56 @@ impl Dispatcharr {
             .collect())
     }
 
-    async fn detail(&self, id: i64) -> Result<Value, Error> {
+    /// None if it's gone. Dispatcharr gives every listing a new ID when it refreshes its guide.
+    async fn detail(&self, id: i64) -> Result<Option<Value>, Error> {
         if let Some(found) = self.details.lock().unwrap().get(&id) {
-            return Ok(found.clone());
+            return Ok(Some(found.clone()));
         }
-        let found = self.call(&format!("/api/epg/programs/{id}/"), None).await?;
+        let found = match self.call(&format!("/api/epg/programs/{id}/"), None).await {
+            Ok(found) => found,
+            Err(e) if e.ends_with(NOT_FOUND) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let mut cache = self.details.lock().unwrap();
         if cache.len() > 3000 {
             cache.clear();
         }
         cache.insert(id, found.clone());
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Add rerun flags, air dates, and categories, which need one request per program.
-    pub async fn add_details(self: &Arc<Self>, items: Vec<&mut Listing>) -> Result<(), Error> {
+    /// Says how many programs were gone. Those channels are left with no guide data, because
+    /// without the details a replay could pass for a live game.
+    pub async fn add_details(self: &Arc<Self>, items: Vec<&mut Listing>) -> Result<usize, Error> {
         let mut jobs = JoinSet::new();
         let limit = Arc::new(tokio::sync::Semaphore::new(8));
-        for (i, item) in items.iter().enumerate().filter(|(_, l)| l.program_id > 0) {
-            let (api, id, limit) = (self.clone(), item.program_id, limit.clone());
+        // Channels with the same guide share its programs.
+        let wanted: HashSet<i64> = items.iter().map(|l| l.program_id).filter(|id| *id > 0).collect();
+        for id in wanted {
+            let (api, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _permit = limit.acquire_owned().await;
-                (i, api.detail(id).await)
+                (id, api.detail(id).await)
             });
         }
-        let mut found = vec![];
+        let mut found = HashMap::new();
         while let Some(done) = jobs.join_next().await {
-            let (i, detail) = done.map_err(|e| e.to_string())?;
-            found.push((i, detail?));
+            let (id, detail) = done.map_err(|e| e.to_string())?;
+            found.insert(id, detail?);
         }
-        let mut items = items;
-        for (i, detail) in found {
-            items[i].add_detail(&detail);
+        let mut gone = 0;
+        for item in items {
+            match found.get(&item.program_id) {
+                Some(Some(detail)) => item.add_detail(detail),
+                Some(None) => {
+                    *item = Listing { id: item.id.clone(), ..Listing::new(&item.channel, &Value::Null) };
+                    gone += 1;
+                }
+                None => {}
+            }
         }
-        Ok(())
+        Ok(gone)
     }
 
     /// How many provider streams can be open at once.

@@ -49,7 +49,7 @@ If a section is full, channels numbered 1000 and up keep their numbers. Others g
 In the US, set `LOCAL_ZIP` to your ZIP code. ABC, CBS, NBC, FOX, The CW, and PBS then get the numbers they have on an antenna in your area, like NBC on 4.
 
 - **If your own station is in the lineup,** it gets the number. channel-steer looks for your city or the station's call letters in the channel's name.
-- **If it isn't,** the first channel from the same network gets it, even if it's from another city. Your own station takes over if you add it later.
+- **If it isn't,** the same network from another city gets it. Stations in your time zone come first, so shows air at the usual hour. Your own station takes over if you add it later.
 
 The `/channels` page lists your stations and which channel got each number. Two stations can't share a number, so the second one stays with the other locals.
 

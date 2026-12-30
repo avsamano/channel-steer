@@ -71,6 +71,7 @@ cargo run
 | `events.rs` | Planning the event channels |
 | `order.rs` | Sorting and numbering the channels |
 | `locals.rs` | Looking up the local stations for a ZIP code |
+| `zones.rs` | Finding a station's time zone from its name |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 

@@ -9,6 +9,7 @@ use crate::listing::{Listing, norm};
 use crate::locals::{Locals, is_regional_news, is_station, network_of};
 use crate::matcher::{COPY_WORDS, matchup, nothing_on};
 use crate::teams;
+use crate::zones::mismatch;
 use chrono::{Duration, NaiveDate, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -389,6 +390,7 @@ fn number_channels(
         }
     }
     // Then the local stations' numbers, for networks the viewer didn't choose one for.
+    let zone = locals.and_then(Locals::zone);
     let mut taken: HashSet<u32> = cfg.channel_numbers.iter().map(|(n, _)| *n).collect();
     let chosen: HashSet<String> =
         lineup.iter().filter(|(_, id, _)| pinned.contains(id.as_str())).filter_map(|(.., n)| network_of(n)).collect();
@@ -396,7 +398,8 @@ fn number_channels(
         if chosen.contains(&station.network) || station.number >= KEPT_FROM || !taken.insert(station.number) {
             continue;
         }
-        // The station itself if it's in the lineup. If not, the same network from another city.
+        // The station itself if it's in the lineup. If not, the same network from another city,
+        // in the same time zone if there is one.
         let own = |name: &str| locals.is_some_and(|l| l.is_own(name, station));
         let holds = |id: &str| places.get(id).is_some_and(|p| p.pinned && p.number == station.number);
         let best = lineup
@@ -408,7 +411,7 @@ fn number_channels(
                     && !is_backup(name)
                     && (own(name) || network_of(name).as_ref() == Some(&station.network))
             })
-            .min_by_key(|(i, (_, id, name))| (!own(name), !holds(id), *i));
+            .min_by_key(|(i, (_, id, name))| (!own(name), mismatch(zone, name), !holds(id), *i));
         if let Some((_, (_, id, name))) = best {
             places.retain(|other, p| p.number != station.number || other == id);
             places.insert(id.clone(), Place { number: station.number, name: name.clone(), pinned: true, seen: today });
@@ -753,6 +756,10 @@ mod tests {
         let want = ["hidden", "4", "hidden", "33", "hidden", "hidden", "300"];
         assert_eq!(numbers(&got).iter().map(|n| n.1).collect::<Vec<_>>(), want);
         assert!(got[0].away && !got[1].away);
+        // It's Springfield, IL, so the stand-in is on Central time if it can be.
+        let names = ["CW [Boston]", "Cw (wkbd)", "CW [Seattle]", "Cw 26[chicago]"];
+        let got = arrange(&c, Some(&l), &rows(&names), &mut Places::new(), day(0));
+        assert_eq!(numbers(&got).iter().map(|n| n.1).collect::<Vec<_>>(), ["hidden", "hidden", "hidden", "33"]);
         // Without a lookup there's no telling which are the viewer's, so none are hidden.
         let got = arrange(&c, None, &rows(&names), &mut Places::new(), day(0));
         assert!(!got.iter().any(|c| c.hidden));

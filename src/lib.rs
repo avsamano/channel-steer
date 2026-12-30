@@ -19,3 +19,4 @@ pub mod steer;
 pub mod teams;
 pub mod verify;
 pub mod web;
+pub mod zones;

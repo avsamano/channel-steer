@@ -715,8 +715,8 @@ fn same_new_description(a: &Listing, b: &Listing, title: &str) -> bool {
 /// "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are one channel.
 fn one_channel(a: &Listing, b: &Listing, gap: Option<i64>) -> bool {
     let full = |i: &Listing| norm(&i.channel);
-    let base = |i: &Listing| COPY_WORDS.replace_all(&full(i), " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    if base(a).is_empty() || base(a) != base(b) {
+    let base = base_name(a);
+    if base.is_empty() || base != base_name(b) {
         return false;
     }
     let (ta, tb) = (core_title(a), core_title(b));
@@ -726,6 +726,52 @@ fn one_channel(a: &Listing, b: &Listing, gap: Option<i64>) -> bool {
     }
     let (sa, sb) = (norm(&a.sub_title), norm(&b.sub_title));
     ta == tb && gap.is_some_and(|g| g <= 3) && (sa == sb || sa.is_empty() || sb.is_empty())
+}
+
+/// What rules out most pairs, worked out once for each listing. A full scan has far too many
+/// pairs to compare them all from scratch.
+pub struct Outline {
+    base: String,
+    untitled: bool,
+    shoulder: bool,
+    game: Option<((String, String), BTreeSet<Game>)>,
+}
+
+impl Outline {
+    pub fn new(item: &Listing) -> Self {
+        let game = matchup(item).map(|names| {
+            let pro = pro_games(item, &names);
+            (names, pro)
+        });
+        Self {
+            base: base_name(item),
+            untitled: core_title(item).is_empty(),
+            shoulder: SHOULDER.is_match(&norm(&format!("{} {}", item.title, item.sub_title))),
+            game,
+        }
+    }
+
+    /// False only if `compare` is sure to say no.
+    pub fn may_match(&self, other: &Self) -> bool {
+        if self.base == other.base {
+            return true;
+        }
+        match (&self.game, &other.game) {
+            (Some((a, x)), Some((b, y))) if !self.shoulder && !other.shoulder => {
+                if !x.is_empty() && !y.is_empty() {
+                    return x.intersection(y).next().is_some();
+                }
+                (same_name(&a.0, &b.0) && same_name(&a.1, &b.1)) || (same_name(&a.0, &b.1) && same_name(&a.1, &b.0))
+            }
+            (None, None) => !(self.untitled || other.untitled),
+            _ => true,
+        }
+    }
+}
+
+/// The channel's name without words like "Backup" and "1080p".
+fn base_name(item: &Listing) -> String {
+    COPY_WORDS.replace_all(&norm(&item.channel), " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The channel's filler text, like "No Game Today", if that's all it has.

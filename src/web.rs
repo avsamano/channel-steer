@@ -641,8 +641,14 @@ async fn on_now(app: &App) -> Response {
         }
         if out.is_empty() { "<p>None right now.</p>".to_string() } else { out }
     };
+    let changed = match found.changed {
+        0 => String::new(),
+        n => format!(
+            "<p class=hit>Dispatcharr updated its guide during this scan. Channels left out: {n}. Reload in a minute to see them.</p>"
+        ),
+    };
     let body = format!(
-        "<p>{} channels, {} with guide data for this moment. Is a match missing? \
+        "{changed}<p>{} channels, {} with guide data for this moment. Is a match missing? \
          <a href=\"/why\">Compare two channels</a>. <a href=\"/\">Decision log</a></p>\
          <h2>The Same</h2><p>Each group would share one stream.</p>{}\
          <h2>Probably the Same</h2><p>The guide can't prove these, so they're left alone unless the video check confirms them \

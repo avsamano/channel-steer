@@ -7,6 +7,7 @@
 use crate::config::Config;
 use crate::dispatcharr::root;
 use crate::listing::norm;
+use crate::zones::zone_of;
 use chrono::{Duration, NaiveDate, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,9 @@ pub struct Locals {
     /// The market and the stations' cities, in `norm` form.
     cities: Vec<String>,
     pub stations: Vec<Station>,
+    /// The first station's city and state. Missing from files saved before this was kept.
+    #[serde(default)]
+    place: Option<String>,
     checked: NaiveDate,
 }
 
@@ -82,6 +86,11 @@ pub fn is_regional_news(channel: &str) -> bool {
 }
 
 impl Locals {
+    /// The viewer's time zone, for choosing a stand-in.
+    pub fn zone(&self) -> Option<i8> {
+        zone_of(self.place.as_deref().unwrap_or("")).or_else(|| zone_of(&self.market))
+    }
+
     /// True for any station in the viewer's market.
     pub fn is_ours(&self, channel: &str) -> bool {
         let name = format!(" {} ", norm(channel));
@@ -138,7 +147,8 @@ impl Locals {
         cities.sort();
         cities.dedup();
         cities.truncate(MAX_FOUND);
-        Ok(Self { zip: zip.into(), market, cities, stations, checked: today })
+        let place = CITY.captures(&text).map_or(String::new(), |c| c[0].split('·').next().unwrap_or("").trim().into());
+        Ok(Self { zip: zip.into(), market, cities, stations, place: Some(place), checked: today })
     }
 }
 
@@ -168,7 +178,7 @@ impl Lookup {
         let mut state = self.state.lock().await;
         state.saved = state.saved.take().filter(|s| s.zip == cfg.local_zip);
         let today = Utc::now().date_naive();
-        if state.saved.as_ref().is_some_and(|s| today - s.checked < Duration::days(RECHECK_DAYS)) {
+        if state.saved.as_ref().is_some_and(|s| s.place.is_some() && today - s.checked < Duration::days(RECHECK_DAYS)) {
             return (state.saved.clone(), None);
         }
         if state.failed.as_ref().is_none_or(|(at, _)| at.elapsed() > RETRY) {

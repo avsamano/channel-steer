@@ -34,6 +34,8 @@ fn id(name: &str) -> String {
 struct Fake {
     playing: Vec<Value>,
     broken: bool,
+    /// A program Dispatcharr replaced since it was listed.
+    gone: Option<usize>,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -124,7 +126,11 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
         return Json(json!({"count": rows.len(), "channels": rows})).into_response();
     }
     if let Some(n) = path.strip_prefix("/api/epg/programs/") {
-        return Json(program(n.trim_end_matches('/').parse::<usize>().unwrap() - 1, true)).into_response();
+        let i = n.trim_end_matches('/').parse::<usize>().unwrap() - 1;
+        if s.lock().unwrap().gone == Some(i) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return Json(program(i, true)).into_response();
     }
     if path == "/api/epg/current-programs/" {
         let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
@@ -504,4 +510,16 @@ async fn a_zip_code_sets_the_local_numbers() {
     let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("LOCAL_ZIP", "88888")]).await;
     assert_eq!(number(r.text("/hdhr/lineup.json").await), "60");
     assert!(r.text("/channels").await.contains("Couldn't look up your local stations"));
+}
+
+#[tokio::test]
+async fn a_guide_update_during_a_scan_only_costs_that_channel() {
+    let r = Rig::new(&[]).await;
+    r.fake.lock().unwrap().gone = Some(1);
+    let page = r.text("/on-now").await;
+    assert!(page.contains("Channels left out: 1."), "{page}");
+    assert!(page.contains("<b>ESPN</b>") && page.contains("<b>TSN</b>") && !page.contains("<b>SKY</b>"), "{page}");
+    // It can't tell whether SKY has a replay, so nobody is moved.
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
 }
