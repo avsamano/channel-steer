@@ -94,6 +94,12 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
         )
         .into_response();
     }
+    if path == "/zip/99999" {
+        if s.lock().unwrap().broken {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        return "<p>For ZIP code 99999, nearby station matches are WQCW-TV for <b>The CW</b> (channel 33) and WQPB for PBS (channel 21).</p>".into_response();
+    }
     if path == "/hdhr/discover.json" {
         return Json(json!({"BaseURL": format!("{base}/hdhr"), "LineupURL": format!("{base}/hdhr/lineup.json"), "TunerCount": 4})).into_response();
     }
@@ -158,6 +164,7 @@ impl Rig {
             "DISPATCHARR_URL" => Some(up.clone()),
             "DISPATCHARR_API_KEY" => Some("k".into()),
             "DATA_DIR" => Some(dir.display().to_string()),
+            "LOCAL_SITE" => Some(format!("{up}/zip")),
             _ => {
                 vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).or((n == "MODE").then(|| "steer".into()))
             }
@@ -168,6 +175,7 @@ impl Rig {
         let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker));
         let schedule = channel_steer::events::Schedule::load(&cfg);
         let order = channel_steer::order::Order::load(&cfg);
+        let locals = channel_steer::locals::Lookup::load(&cfg);
         let at = serve(router(Arc::new(App {
             cfg,
             api,
@@ -176,6 +184,7 @@ impl Rig {
             repaired: Default::default(),
             schedule,
             order,
+            locals,
         })))
         .await;
         Self { at, fake: fake_state, steerer }
@@ -474,4 +483,25 @@ async fn the_channels_page_is_a_preview_until_turned_on() {
     assert!(page.contains("No channel has the name in <code>CHANNEL_NUMBERS</code> for 9 (nowhere)."), "{page}");
     let lineup: Vec<Value> = serde_json::from_str(&r.text("/hdhr/lineup.json").await).unwrap();
     assert_eq!((&lineup[0]["GuideName"], &lineup[0]["GuideNumber"]), (&json!("ESPN"), &json!("1")));
+}
+
+#[tokio::test]
+async fn a_zip_code_sets_the_local_numbers() {
+    let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("LOCAL_ZIP", "99999")]).await;
+    let number = |text: String| {
+        let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+        rows.iter().find(|c| c["GuideName"] == "CW").unwrap()["GuideNumber"].as_str().unwrap().to_string()
+    };
+    assert_eq!(number(r.text("/hdhr/lineup.json").await), "33");
+    let page = r.text("/channels").await;
+    assert!(
+        page.contains("<td>33<td>CW (WQCW)<td>CW<td>May be from another city")
+            && page.contains("<td>21<td>PBS (WQPB)<td><td>Not in your lineup"),
+        "{page}"
+    );
+
+    // An unknown ZIP code changes nothing else, and says so.
+    let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("LOCAL_ZIP", "88888")]).await;
+    assert_eq!(number(r.text("/hdhr/lineup.json").await), "60");
+    assert!(r.text("/channels").await.contains("Couldn't look up your local stations"));
 }

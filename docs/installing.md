@@ -98,6 +98,7 @@ Most setups only need the first two settings above. [Settings](settings.md) list
 | The decision log in `/data` | About 10 MB, in two files |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
+| Your local stations in `/data` | A few KB. Each lookup replaces it |
 | Recordings for the video check | A few MB, deleted after each check |
 | The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
 

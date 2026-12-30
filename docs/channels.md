@@ -14,7 +14,7 @@ Decide on this before anyone makes favorites or sets recordings. Jellyfin treats
 
 1. Point Jellyfin's tuner at channel-steer, as in [Installing](installing.md).
 2. Point Jellyfin's guide at channel-steer, as in [The Guide Repair](guide.md).
-3. Set `CHANNEL_ORDER` to `true`. To hide empty channels too, set `HIDE_EMPTY` to `true`. Recreate the container.
+3. Set `CHANNEL_ORDER` to `true`, and `LOCAL_ZIP` to your ZIP code. To hide empty channels too, set `HIDE_EMPTY` to `true`. Recreate the container.
 4. Run the **Refresh Guide** scheduled task.
 
 Both the tuner and the guide have to come from channel-steer. If the guide comes straight from Dispatcharr, it has the old numbers, and channels show the wrong listings.
@@ -25,8 +25,8 @@ To go back, set both to `false`, recreate the container, and run Refresh Guide a
 
 | Numbers | Section |
 | --- | --- |
-| 1 to 59 | Left open for numbers you choose |
-| 60 to 99 | Local stations, like "NBC (Springfield)" |
+| 1 to 59 | Your local stations, and numbers you choose |
+| 60 to 99 | Other local stations, like "NBC (Springfield)" |
 | 100 to 199 | National sports |
 | 200 to 299 | News and weather |
 | 300 to 399 | Entertainment |
@@ -44,9 +44,20 @@ Channels numbered 1000 and up in Dispatcharr keep their numbers. That's a good p
 
 If a section is full, the extra channels go in 950 to 999, and then in 9000 and up.
 
+## Your Local Stations
+
+In the US, set `LOCAL_ZIP` to your ZIP code. ABC, CBS, NBC, FOX, The CW, and PBS then get the numbers they have on an antenna in your area, like NBC on 4.
+
+- **If your own station is in the lineup,** it gets the number. channel-steer looks for your city or the station's call letters in the channel's name.
+- **If it isn't,** the first channel from the same network gets it, even if it's from another city. Your own station takes over if you add it later.
+
+The `/channels` page lists your stations and which channel got each number. Two stations can't share a number, so the second one stays with the other locals.
+
+The numbers come from the station list on [Where's It On](https://wheresiton.com/local-channels), which is shared under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). channel-steer sends your ZIP code there, saves the answer, and checks again after 30 days. If the site can't be reached, it keeps using the last answer. channel-steer isn't affiliated with the site.
+
 ## Choose Your Own Numbers
 
-Set `CHANNEL_NUMBERS` to give a channel the number you know it by:
+This is optional. Set `CHANNEL_NUMBERS` to put any channel on the number you want. It wins over `LOCAL_ZIP`:
 
 ```
 CHANNEL_NUMBERS=4=NBC (Springfield),7=ABC (Springfield),11=PBS
@@ -63,7 +74,7 @@ If another channel has that number, it moves to the next open one in its section
 - **A channel that moves to another number in Dispatcharr** keeps the number it has here, unless it goes to 1000 or higher.
 - **A removed channel** has its number held for 60 days, in case it comes back. That includes one made again in Dispatcharr with the same name.
 
-The numbers are saved in `channels.json` in the data folder. If you delete that file, every channel gets sorted again from the start.
+The numbers are saved in `channels.json` in the data folder. If you delete that file while the container is stopped, every channel gets sorted again from the start.
 
 ## Which Channels Are Hidden
 

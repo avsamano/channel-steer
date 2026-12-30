@@ -6,6 +6,7 @@
 use crate::config::Config;
 use crate::events::Row;
 use crate::listing::{Listing, norm};
+use crate::locals::{Locals, network_of};
 use crate::matcher::{COPY_WORDS, matchup, nothing_on};
 use crate::teams;
 use chrono::{Duration, NaiveDate, Utc};
@@ -246,10 +247,10 @@ impl Order {
     }
 
     /// Numbers for every channel, remembered for next time.
-    pub fn apply(&self, cfg: &Config, lineup: &[Row]) -> Vec<Channel> {
+    pub fn apply(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row]) -> Vec<Channel> {
         let mut places = self.places.lock().unwrap();
         let before = places.clone();
-        let channels = arrange(cfg, lineup, &mut places, Utc::now().date_naive());
+        let channels = arrange(cfg, locals, lineup, &mut places, Utc::now().date_naive());
         if *places != before {
             let part = self.file.with_extension("part");
             let saved = serde_json::to_vec_pretty(&*places)
@@ -264,8 +265,8 @@ impl Order {
     }
 
     /// The same, without remembering anything.
-    pub fn preview(&self, cfg: &Config, lineup: &[Row]) -> Vec<Channel> {
-        arrange(cfg, lineup, &mut self.places.lock().unwrap().clone(), Utc::now().date_naive())
+    pub fn preview(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row]) -> Vec<Channel> {
+        arrange(cfg, locals, lineup, &mut self.places.lock().unwrap().clone(), Utc::now().date_naive())
     }
 }
 
@@ -282,10 +283,16 @@ pub fn unchanged(lineup: &[Row]) -> Vec<Channel> {
     lineup.iter().map(same).collect()
 }
 
-fn arrange(cfg: &Config, lineup: &[Row], places: &mut Places, today: NaiveDate) -> Vec<Channel> {
+fn arrange(
+    cfg: &Config,
+    locals: Option<&Locals>,
+    lineup: &[Row],
+    places: &mut Places,
+    today: NaiveDate,
+) -> Vec<Channel> {
     let hidden: Vec<bool> = lineup.iter().map(|(_, _, name)| cfg.hide_empty && is_empty(name)).collect();
     if cfg.channel_order {
-        number_channels(cfg, lineup, &hidden, places, today);
+        number_channels(cfg, locals, lineup, &hidden, places, today);
     }
     lineup
         .iter()
@@ -307,7 +314,14 @@ fn arrange(cfg: &Config, lineup: &[Row], places: &mut Places, today: NaiveDate) 
         .collect()
 }
 
-fn number_channels(cfg: &Config, lineup: &[Row], hidden: &[bool], places: &mut Places, today: NaiveDate) {
+fn number_channels(
+    cfg: &Config,
+    locals: Option<&Locals>,
+    lineup: &[Row],
+    hidden: &[bool],
+    places: &mut Places,
+    today: NaiveDate,
+) {
     let here: HashSet<&str> = lineup.iter().map(|(_, id, _)| id.as_str()).collect();
 
     // The viewer's own choices come first. Whoever had that number gets another.
@@ -322,6 +336,33 @@ fn number_channels(cfg: &Config, lineup: &[Row], hidden: &[bool], places: &mut P
             lineup.iter().find(|(_, id, _)| places.get(id).is_some_and(|p| p.pinned && p.number == *number))
         {
             // The channel was renamed since the viewer chose its number.
+            pinned.insert(id);
+        }
+    }
+    // Then the local stations' numbers, for networks the viewer didn't choose one for.
+    let mut taken: HashSet<u32> = cfg.channel_numbers.iter().map(|(n, _)| *n).collect();
+    let chosen: HashSet<String> =
+        lineup.iter().filter(|(_, id, _)| pinned.contains(id.as_str())).filter_map(|(.., n)| network_of(n)).collect();
+    for station in locals.iter().flat_map(|l| &l.stations) {
+        if chosen.contains(&station.network) || station.number >= KEPT_FROM || !taken.insert(station.number) {
+            continue;
+        }
+        // The station itself if it's in the lineup. If not, the same network from another city.
+        let own = |name: &str| locals.is_some_and(|l| l.is_own(name, station));
+        let holds = |id: &str| places.get(id).is_some_and(|p| p.pinned && p.number == station.number);
+        let best = lineup
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, id, name))| {
+                !hidden[*i]
+                    && !pinned.contains(id.as_str())
+                    && !is_backup(name)
+                    && (own(name) || network_of(name).as_ref() == Some(&station.network))
+            })
+            .min_by_key(|(i, (_, id, name))| (!own(name), !holds(id), *i));
+        if let Some((_, (_, id, name))) = best {
+            places.retain(|other, p| p.number != station.number || other == id);
+            places.insert(id.clone(), Place { number: station.number, name: name.clone(), pinned: true, seen: today });
             pinned.insert(id);
         }
     }
@@ -494,7 +535,7 @@ mod tests {
             "Hallmark",
             "Boston Bruins",
         ];
-        let got = arrange(&cfg(&[]), &rows(&names), &mut Places::new(), day(0));
+        let got = arrange(&cfg(&[]), None, &rows(&names), &mut Places::new(), day(0));
         assert_eq!(
             numbers(&got),
             [
@@ -522,18 +563,18 @@ mod tests {
     #[test]
     fn nothing_else_moves_when_channels_change() {
         let (c, mut places) = (cfg(&[]), Places::new());
-        arrange(&c, &rows(&["TNT", "TBS", "FX"]), &mut places, day(0));
+        arrange(&c, None, &rows(&["TNT", "TBS", "FX"]), &mut places, day(0));
         // One is added first in the list, one is gone, and one has a new name.
-        let got = arrange(&c, &rows(&["USA Network", "FX|FX HD (US)", "TNT"]), &mut places, day(1));
+        let got = arrange(&c, None, &rows(&["USA Network", "FX|FX HD (US)", "TNT"]), &mut places, day(1));
         assert_eq!(numbers(&got), [("USA Network", "303"), ("FX HD (US)", "302"), ("TNT", "300")]);
         // It comes back, made again with another ID.
-        let got = arrange(&c, &rows(&["new-id|TBS", "TNT"]), &mut places, day(30));
+        let got = arrange(&c, None, &rows(&["new-id|TBS", "TNT"]), &mut places, day(30));
         assert_eq!(numbers(&got), [("TBS", "301"), ("TNT", "300")]);
         // A renamed channel stays put even if the name fits somewhere else.
-        let got = arrange(&c, &rows(&["TNT|CNN"]), &mut places, day(31));
+        let got = arrange(&c, None, &rows(&["TNT|CNN"]), &mut places, day(31));
         assert_eq!(numbers(&got), [("CNN", "300")]);
         // After long enough, a missing channel's number is let go.
-        arrange(&c, &rows(&["TNT"]), &mut places, day(200));
+        arrange(&c, None, &rows(&["TNT"]), &mut places, day(200));
         assert_eq!(places.len(), 1);
     }
 
@@ -541,18 +582,45 @@ mod tests {
     fn chosen_numbers_win() {
         let mut places = Places::new();
         let names = ["TNT", "FOX (Springfield)", "TBS"];
-        arrange(&cfg(&[]), &rows(&names), &mut places, day(0));
+        arrange(&cfg(&[]), None, &rows(&names), &mut places, day(0));
         let chosen = cfg(&[("CHANNEL_NUMBERS", "8=FOX (Springfield), 300 = tbs")]);
-        let got = arrange(&chosen, &rows(&names), &mut places, day(0));
+        let got = arrange(&chosen, None, &rows(&names), &mut places, day(0));
         assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield)", "8"), ("TBS", "300")]);
         assert_eq!(got[1].section, Some(LOCALS));
         // It keeps the number through a new name.
         let renamed = ["TNT", "FOX (Springfield)|FOX (Springfield) FHD", "TBS"];
-        let got = arrange(&chosen, &rows(&renamed), &mut places, day(0));
+        let got = arrange(&chosen, None, &rows(&renamed), &mut places, day(0));
         assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield) FHD", "8"), ("TBS", "300")]);
         // Without the setting, only those two move back.
-        let got = arrange(&cfg(&[]), &rows(&names), &mut places, day(0));
+        let got = arrange(&cfg(&[]), None, &rows(&names), &mut places, day(0));
         assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield)", "60"), ("TBS", "302")]);
+    }
+
+    #[test]
+    fn local_stations_get_the_numbers_people_know() {
+        let l = crate::locals::tests::springfield();
+        let (c, mut places) = (cfg(&[]), Places::new());
+        let mut lineup =
+            rows(&["NBC [Chicago]", "NBC (Springfield) (Backup)", "NBC [Boston]", "PBS", "CBS (Springfield)", "TNT"]);
+        lineup.push(("2019".into(), "ABC (Maple Falls)".into(), "ABC (Maple Falls)".into()));
+        let got = arrange(&c, Some(&l), &lineup, &mut places, day(0));
+        assert_eq!(numbers(&got).iter().map(|n| n.1).collect::<Vec<_>>(), ["4", "61", "60", "21", "12", "300", "7"]);
+        // The stand-in keeps its place when another one is listed first.
+        lineup.rotate_left(2);
+        let got = arrange(&c, Some(&l), &lineup, &mut places, day(1));
+        assert_eq!(got.iter().find(|c| c.name == "NBC [Chicago]").unwrap().number, "4");
+        // The real one takes over once it's there, and nothing else moves.
+        lineup.push(("9".into(), "new".into(), "NBC (Springfield)".into()));
+        let got = arrange(&c, Some(&l), &lineup, &mut places, day(2));
+        let number = |name: &str| got.iter().find(|c| c.name == name).unwrap().number.clone();
+        assert_eq!((number("NBC (Springfield)"), number("NBC [Chicago]")), ("4".into(), "62".into()));
+        assert_eq!((number("NBC [Boston]"), number("TNT")), ("60".into(), "300".into()));
+        // The viewer's own choice beats the lookup.
+        let own = cfg(&[("CHANNEL_NUMBERS", "25=PBS,7=NBC [Boston]")]);
+        let got = arrange(&own, Some(&l), &lineup, &mut places, day(2));
+        let number = |name: &str| got.iter().find(|c| c.name == name).unwrap().number.clone();
+        assert_eq!((number("PBS"), number("NBC [Boston]")), ("25".into(), "7".into()));
+        assert_ne!(number("NBC (Springfield)"), "4");
     }
 
     #[test]
@@ -562,7 +630,8 @@ mod tests {
             ("2019".to_string(), "b".to_string(), "FOX (Springfield)".to_string()),
             ("1001".to_string(), "c".to_string(), "MLB 01: No Game Today".to_string()),
         ];
-        let got = arrange(&cfg(&[("CHANNEL_NUMBERS", "8=FOX (Springfield)")]), &lineup, &mut Places::new(), day(0));
+        let got =
+            arrange(&cfg(&[("CHANNEL_NUMBERS", "8=FOX (Springfield)")]), None, &lineup, &mut Places::new(), day(0));
         assert_eq!(numbers(&got).iter().map(|n| n.1).collect::<Vec<_>>(), ["1000", "8", "hidden"]);
         assert_eq!(got[0].section, None);
     }
@@ -575,13 +644,13 @@ mod tests {
         let mut lineup = many("a", 200);
         lineup.push(("9000".into(), "kept".into(), "MLB 01: Boston Red Sox".into()));
         let mut places = Places::new();
-        let got = arrange(&cfg(&[]), &lineup, &mut places, day(0));
+        let got = arrange(&cfg(&[]), None, &lineup, &mut places, day(0));
         assert_eq!((got[49].number.as_str(), got[50].number.as_str()), ("999", "9001"));
         assert_eq!(got[50].section, Some(NOT_SORTED));
         assert_eq!(got.iter().map(|c| &c.number).collect::<HashSet<_>>().len(), 201);
         // New channels every day, each gone the next. The file still can't outgrow the numbers.
         for n in 1..=30 {
-            arrange(&cfg(&[]), &many(&format!("b{n}-"), 200), &mut places, day(n));
+            arrange(&cfg(&[]), None, &many(&format!("b{n}-"), 200), &mut places, day(n));
         }
         let numbers: HashSet<u32> = places.values().map(|p| p.number).collect();
         assert_eq!(numbers.len(), places.len());
@@ -591,7 +660,7 @@ mod tests {
     #[test]
     fn event_channels_keep_their_numbers() {
         let c = cfg(&[("EVENT_CHANNELS", "3"), ("EVENT_FIRST_NUMBER", "300")]);
-        let got = arrange(&c, &rows(&["TNT"]), &mut Places::new(), day(0));
+        let got = arrange(&c, None, &rows(&["TNT"]), &mut Places::new(), day(0));
         assert_eq!(numbers(&got), [("TNT", "303")]);
     }
 
@@ -627,7 +696,7 @@ mod tests {
     fn off_changes_nothing() {
         let c = cfg(&[("CHANNEL_ORDER", "false"), ("HIDE_EMPTY", "false")]);
         let mut places = Places::new();
-        let got = arrange(&c, &rows(&["### A ###", "TNT"]), &mut places, day(0));
+        let got = arrange(&c, None, &rows(&["### A ###", "TNT"]), &mut places, day(0));
         assert_eq!(numbers(&got), [("### A ###", "1"), ("TNT", "2")]);
         assert!(places.is_empty());
     }

@@ -1,6 +1,7 @@
 //! Settings from environment variables.
 
 use crate::listing::norm;
+use crate::locals::SITE;
 use crate::matcher::Rules;
 use crate::order::KEPT_FROM;
 
@@ -46,6 +47,10 @@ pub struct Config {
     pub channel_order: bool,
     /// Numbers the viewer chose, with the channels' names in `norm` form.
     pub channel_numbers: Vec<(u32, String)>,
+    /// Blank, or the five digits that say which local stations are the viewer's.
+    pub local_zip: String,
+    /// Where to look them up. Only the tests change it.
+    pub local_site: String,
     /// Leave out dividers, and game channels waiting for a game.
     pub hide_empty: bool,
 }
@@ -110,6 +115,11 @@ impl Config {
             }
             channel_numbers.push((number, norm(name)));
         }
+        // The last four digits of a longer one don't matter here.
+        let local_zip = text("LOCAL_ZIP", "").split('-').next().unwrap_or("").trim().to_string();
+        if !local_zip.is_empty() && (local_zip.len() != 5 || !local_zip.bytes().all(|b| b.is_ascii_digit())) {
+            return Err("LOCAL_ZIP must be a five-digit US ZIP code".into());
+        }
         Ok(Self {
             public: text("DISPATCHARR_PUBLIC_URL", &internal).trim_end_matches('/').to_string(),
             internal,
@@ -123,6 +133,8 @@ impl Config {
             favorite_teams: list("FAVORITE_TEAMS"),
             channel_order: yes("CHANNEL_ORDER", "false"),
             channel_numbers,
+            local_zip,
+            local_site: text("LOCAL_SITE", SITE),
             hide_empty: yes("HIDE_EMPTY", "false"),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
@@ -186,6 +198,10 @@ mod tests {
         let e = load(&[("DISPATCHARR_URL", "http://tv"), ("PORT", "abc")]).unwrap_err();
         assert_eq!(e, "PORT must be a number, not 'abc'");
         assert!(load(&[("DISPATCHARR_URL", "http://tv"), ("MODE", "on")]).is_err());
+        for (zip, want) in [("", Some("")), ("12345", Some("12345")), ("12345-6789", Some("12345")), ("1234", None)] {
+            let got = load(&[("DISPATCHARR_URL", "http://tv"), ("LOCAL_ZIP", zip)]).ok().map(|c| c.local_zip);
+            assert_eq!(got.as_deref(), want);
+        }
         for bad in ["FOX", "0=FOX", "1000=FOX", "8=FOX,8=CBS"] {
             let e = load(&[("DISPATCHARR_URL", "http://tv"), ("CHANNEL_NUMBERS", bad)]).unwrap_err();
             assert!(e.starts_with("CHANNEL_NUMBERS"), "{e}");

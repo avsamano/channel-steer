@@ -10,6 +10,7 @@ pub mod events;
 pub mod fingerprint;
 pub mod guide;
 pub mod listing;
+pub mod locals;
 pub mod matcher;
 pub mod order;
 pub mod quiet;

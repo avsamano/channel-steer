@@ -18,7 +18,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Opens the channel you picked if a lookup fails
 - Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
 - Can add event channels to the top of the guide that list each live game once (off by default)
-- Can sort your channels like a cable lineup, with numbers that stay put, and hide empty ones (off by default)
+- Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels (off by default)
 
 ## Example
 
@@ -70,6 +70,7 @@ cargo run
 | `guide.rs` | Repairing the guide on its way to Jellyfin |
 | `events.rs` | Planning the event channels |
 | `order.rs` | Sorting and numbering the channels |
+| `locals.rs` | Looking up the local stations for a ZIP code |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 

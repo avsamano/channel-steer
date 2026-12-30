@@ -5,6 +5,7 @@ use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
 use crate::events::{self, Event, Schedule};
 use crate::guide::{self, Finished, ROWS, Repairer, Summary};
 use crate::listing::{Listing, norm};
+use crate::locals::{self, Locals, Lookup, Station};
 use crate::matcher::{Verdict, compare};
 use crate::order::{self, Channel, NOT_SORTED, Order, Renumber, SECTIONS};
 use crate::scan::{Group, scan};
@@ -34,6 +35,7 @@ pub struct App {
     pub repaired: Mutex<Option<Summary>>,
     pub schedule: Schedule,
     pub order: Order,
+    pub locals: Lookup,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -92,7 +94,8 @@ async fn device(app: &App, path: &str, host: &str) -> Response {
             let text =
                 ADDRESS.replace_all(&text, |c: &regex::Captures| format!("http://{host}/{}", &c[1])).into_owned();
             let ours = path.split('?').next() == Some(app.cfg.lineup_path.as_str());
-            let text = if ours { lineup(app, &text, host).unwrap_or(text) } else { text };
+            let (locals, _) = if ours { locals(app).await } else { (None, None) };
+            let text = if ours { lineup(app, locals.as_ref(), &text, host).unwrap_or(text) } else { text };
             ([(header::CONTENT_TYPE, kind)], text).into_response()
         }
         Err(e) => {
@@ -116,15 +119,20 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
     app.steerer.choose_for_event(picked, &name, &event.channels).await
 }
 
+/// The viewer's local stations, if they're used for anything.
+async fn locals(app: &App) -> (Option<Locals>, Option<String>) {
+    if app.cfg.channel_order { app.locals.get(&app.cfg).await } else { (None, None) }
+}
+
 /// The lineup as Jellyfin gets it: in order, without hidden channels, and with the event channels on top.
-fn lineup(app: &App, lineup: &str, host: &str) -> Option<String> {
+fn lineup(app: &App, locals: Option<&Locals>, lineup: &str, host: &str) -> Option<String> {
     if !app.cfg.changes_lineup() && app.cfg.event_channels == 0 {
         return None;
     }
     let mut rows: Vec<serde_json::Value> = serde_json::from_str(lineup).ok()?;
     if app.cfg.changes_lineup() {
         let known: Vec<events::Row> = rows.iter().filter_map(row).collect();
-        let mut channels = app.order.apply(&app.cfg, &known).into_iter();
+        let mut channels = app.order.apply(&app.cfg, locals, &known).into_iter();
         rows.retain_mut(|r| {
             let Some(channel) = row(r).and_then(|_| channels.next()) else { return true };
             if channel.number != channel.old {
@@ -190,7 +198,7 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
     let ours = path.trim_end_matches('/') == guide::path_for(&app.cfg.lineup_path);
     // Read first, because a guide with the old numbers would put every listing on the wrong channel.
     let channels = match app.api.numbered().await {
-        Ok(rows) if ours && app.cfg.changes_lineup() => app.order.apply(&app.cfg, &rows),
+        Ok(rows) if ours && app.cfg.changes_lineup() => app.order.apply(&app.cfg, locals(&app).await.0.as_ref(), &rows),
         Ok(rows) => order::unchanged(&rows),
         Err(_) if !app.cfg.changes_lineup() => vec![],
         Err(e) => {
@@ -367,7 +375,8 @@ async fn channels_page(app: &App) -> Response {
     };
     // When a setting is off, this shows what it would do.
     let cfg = Config { channel_order: true, hide_empty: true, ..(*app.cfg).clone() };
-    let mut channels = app.order.preview(&cfg, &rows);
+    let (locals, problem) = app.locals.get(&cfg).await;
+    let mut channels = app.order.preview(&cfg, locals.as_ref(), &rows);
     channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
     let state = |on: bool, yes: &str, no: &str| format!("<p>{}</p>", if on { yes } else { no });
     let mut body = state(
@@ -411,6 +420,14 @@ async fn channels_page(app: &App) -> Response {
             missing.join(", ")
         );
     }
+    if let Some(l) = &locals {
+        body += &local_table(&app.cfg, l, &channels);
+    }
+    if let Some(e) = problem {
+        let after =
+            if locals.is_some() { "The last ones it found are still used." } else { "It tries again every hour." };
+        let _ = write!(body, "<p class=hit>Couldn't look up your local stations: {}. {after}</p>", escape(&e));
+    }
     for (i, section) in SECTIONS.iter().enumerate() {
         let note = if i == NOT_SORTED {
             "<p>Their names don't say where they belong. To place one, give it a number in <code>CHANNEL_NUMBERS</code>.</p>"
@@ -422,6 +439,46 @@ async fn channels_page(app: &App) -> Response {
     body += &list("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
     body += &list("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden);
     Html(page("Channels", &body)).into_response()
+}
+
+/// Each local station, and the channel that has its number.
+fn local_table(cfg: &Config, locals: &Locals, channels: &[Channel]) -> String {
+    let mut rows = String::new();
+    let mut stations: Vec<&Station> = locals.stations.iter().collect();
+    stations.sort_by_key(|s| s.number);
+    for s in stations {
+        // The viewer may have put this network on a number of their own.
+        let chosen = channels.iter().find(|c| {
+            let theirs = |(n, _): &(u32, String)| c.number == n.to_string();
+            !c.hidden
+                && locals::network_of(&c.name).as_ref() == Some(&s.network)
+                && cfg.channel_numbers.iter().any(theirs)
+        });
+        let holder = channels.iter().find(|c| !c.hidden && c.number == s.number.to_string());
+        let holder = holder.filter(|c| locals::network_of(&c.name).is_none_or(|n| n == s.network));
+        let (name, note) = match holder {
+            _ if chosen.is_some_and(|c| c.number != s.number.to_string()) => {
+                let c = chosen.expect("just checked");
+                (escape(&c.name), format!("You put it on {}", escape(&c.number)))
+            }
+            Some(c) if locals.is_own(&c.name, s) => (escape(&c.name), "Your station".into()),
+            Some(c) => (escape(&c.name), "May be from another city".into()),
+            None => (String::new(), "Not in your lineup".into()),
+        };
+        let _ = write!(
+            rows,
+            "<tr><td>{}<td>{} ({})<td>{name}<td>{note}</tr>",
+            s.number,
+            s.network.to_uppercase(),
+            escape(&s.call_sign)
+        );
+    }
+    format!(
+        "<h2>Your Local Stations</h2><p>The {} market, from <a href=\"https://wheresiton.com/local-channels\">Where's It On</a> \
+         (<a href=\"https://creativecommons.org/licenses/by-sa/4.0/\">CC BY-SA 4.0</a>).</p>\
+         <table><tr><th>Number<th>Station<th>Channel<th></tr>{rows}</table>",
+        escape(&locals.market)
+    )
 }
 
 fn escape(text: &str) -> String {

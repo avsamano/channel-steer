@@ -20,6 +20,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `FAVORITE_TEAMS` | None | Teams to put on the first event channels, separated by commas |
 | `EVENT_FIRST_NUMBER` | `0.01` | The first event channel's number |
 | `CHANNEL_ORDER` | `false` | `true` sorts channels into sections. See [Channel Order](channels.md) |
+| `LOCAL_ZIP` | None | Your US ZIP code, to give [your local stations](channels.md#your-local-stations) their usual numbers. Needs `CHANNEL_ORDER` |
 | `CHANNEL_NUMBERS` | None | Numbers you choose, like `4=NBC (Springfield),11=PBS`. Needs `CHANNEL_ORDER` |
 | `HIDE_EMPTY` | `false` | `true` hides dividers, and game channels with no game |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
@@ -27,7 +28,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
 | `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
 | `PORT` | `9292` | The port inside the container |
-| `DATA_DIR` | `/data` | Where the decision log, event schedule, and channel numbers are kept inside the container |
+| `DATA_DIR` | `/data` | Where the decision log, event schedule, channel numbers, and local stations are kept inside the container |
 | `TZ` | `Etc/UTC` | Your time zone, for log times |
 | `PUID` / `PGID` | `1000` | The user and group that own the data files |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |

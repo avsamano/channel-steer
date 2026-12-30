@@ -14,6 +14,7 @@ on:
       - "src/guide.rs"
       - "src/events.rs"
       - "src/order.rs"
+      - "src/locals.rs"
       - "Cargo.toml"
       - "tools/docs_images.py"
       - ".github/workflows/docs-images.yml"
