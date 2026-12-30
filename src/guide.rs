@@ -170,6 +170,8 @@ struct Ending {
     year: Option<String>,
     /// The date is a year and nothing more.
     year_only: bool,
+    /// Where it starts.
+    at: Option<usize>,
 }
 
 fn ending(description: &str) -> Ending {
@@ -184,6 +186,7 @@ fn ending(description: &str) -> Ending {
         names: BETWEEN.split(&c[1].replace(" + ", " & ")).map(str::to_string).collect(),
         year: c.get(2).map(|y| y.as_str().to_string()),
         year_only: c.get(2).is_some() && c.get(3).is_none(),
+        at: Some(c.get(0).unwrap().start()),
     }
 }
 
@@ -384,33 +387,61 @@ impl Once {
                 return repeat;
             }
         }
-        // "Local News" and "College Basketball" can be something else on every channel, so what
-        // it's about has to match too. A movie's title is enough.
-        let about = if after[MOVIES] {
-            ""
-        } else if sub_title.is_empty() {
-            &description
-        } else {
-            &sub_title
+        // Each row has its own copy, so a program doesn't leave Sports because Shows has it.
+        let row = after.iter().position(|on| *on).unwrap_or(after.len());
+        let mut key = |kind: u8, about: &str, add: bool| {
+            let mut hash = DefaultHasher::new();
+            (row, kind, norm(&title), about, start.timestamp()).hash(&mut hash);
+            if add { !self.seen.insert(hash.finish()) } else { self.seen.contains(&hash.finish()) }
         };
-        let mut hash = DefaultHasher::new();
-        (norm(&title), norm(about), start.timestamp()).hash(&mut hash);
-        !self.seen.insert(hash.finish())
+        if after[MOVIES] {
+            return key(0, "", true);
+        }
+        // "Local News" and "College Basketball" can be something else on every channel, so what
+        // it's about has to match too. Some guides put the episode's name in the description, as
+        // in "S3 E2 The Long Way Home Two rivals meet.", so the end of it is what gets compared.
+        const EPISODE: u8 = 1;
+        const ABOUT: u8 = 2;
+        const ABOUT_ALONE: u8 = 3;
+        let said = norm(&description[..ending(&description).at.unwrap_or(description.len())]);
+        let about: String = said.chars().rev().take(60).collect();
+        if sub_title.is_empty() {
+            key(ABOUT_ALONE, &about, true);
+            return key(ABOUT, &about, true);
+        }
+        // Two episode names are two episodes, even with one description.
+        let known = key(EPISODE, &norm(&sub_title), true) | key(ABOUT_ALONE, &about, false);
+        key(ABOUT, &about, true);
+        known
     }
 }
 
-/// Takes out what puts a listing in Jellyfin's rows: the row's category, the episode number, which
-/// the Shows row needs, and the live mark, which moves it to the front of On Now.
+/// Takes out what puts a listing in Jellyfin's rows: the row's category, the episode's number and
+/// name, because either one makes it a show, and the live mark, which moves it to the front of On
+/// Now. The episode's name goes in the description.
 fn out_of_rows(xml: &str) -> String {
     static MARKS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?s)\s*(?:<category(?: [^>]*)?>([^<]*)</category>|<episode-num(?: [^>]*)?>.*?</episode-num>|<live\s*/>|<live>.*?</live>)").unwrap()
+        Regex::new(r"(?s)\s*(?:<category(?: [^>]*)?>([^<]*)</category>|<episode-num(?: [^>]*)?>.*?</episode-num>|<sub-title(?: [^>]*)?>[^<]*</sub-title>|<live\s*/>|<live>.*?</live>)").unwrap()
     });
-    MARKS
+    let episode = element(xml, "sub-title").map(|(r, _)| xml[r].trim()).unwrap_or_default();
+    let mut out = MARKS
         .replace_all(xml, |c: &regex::Captures| match c.get(1) {
             Some(name) if !rows_for([decode(name.as_str()).trim()]).contains(&true) => c[0].to_string(),
             _ => String::new(),
         })
-        .into_owned()
+        .into_owned();
+    if episode.is_empty() {
+        return out;
+    }
+    if let Some((desc, _)) = element(&out, "desc") {
+        if !norm(&decode(&out[desc.clone()])).contains(&norm(&decode(episode))) {
+            let stop = if episode.ends_with(['.', '!', '?']) { "" } else { "." };
+            out.insert_str(desc.start, &format!("{episode}{stop} "));
+        }
+    } else if let Some((_, end)) = element(&out, "title") {
+        out.insert_str(end, &format!("\n    <desc>{episode}</desc>"));
+    }
+    out
 }
 
 /// The end of a repaired guide, with room to add to it.
@@ -561,7 +592,8 @@ impl Repairer {
         let Some(mut fixed) = fixed else {
             return self.text(&renumbered(listing), out);
         };
-        let shown = fixed.after.contains(&true) || fixed.xml.contains("<episode-num") || fixed.xml.contains("<live");
+        let marked = |tag: &str| fixed.xml.contains(tag);
+        let shown = fixed.after.contains(&true) || marked("<sub-title") || marked("<episode-num") || marked("<live");
         if shown && self.once.as_mut().is_some_and(|o| o.is_repeat(&fixed.xml, &fixed.after)) {
             fixed.xml = out_of_rows(&fixed.xml);
             fixed.after = [false; 4];
@@ -928,5 +960,39 @@ mod tests {
         assert_eq!(out.matches("<category>Reality</category>").count(), 2, "{out}");
         assert_eq!(run(Some(vec![])).0, [1, 3, 4, 5, 6, 8, 10]);
         assert_eq!(run(None).0.len(), 11);
+    }
+
+    #[test]
+    fn an_episode_is_in_the_shows_row_once() {
+        let show = |ch: u32, name: &str, desc: &str| {
+            let name =
+                if name.is_empty() { String::new() } else { format!("<sub-title lang=\"en\">{name}</sub-title>") };
+            format!(
+                "<programme start=\"20270105010000 +0000\" stop=\"20270105020000 +0000\" channel=\"{ch}\"><title>Harbor Lights</title>{name}{desc}</programme>\n"
+            )
+        };
+        let about = "<desc>Two old rivals have to share a boat, and only one of them can swim to shore.";
+        let guide = [
+            // An episode name and no number is still a show to Jellyfin.
+            show(1, "The Long Way Home", &format!("{about} (Drama) - 2026-04-26</desc>")),
+            show(2, "The Long Way Home", &format!("{about} (Drama) - 2026-04-26</desc>")),
+            // One description for two episodes.
+            show(3, "Low Tide", &format!("{about} (Drama) - 2026-04-26</desc>")),
+            // Another guide's way of writing the same episode.
+            show(5, "", "<desc>S03 E02 The Long Way Home Two old rivals have to share a boat, and only one of them can swim to shore. (Drama)</desc>"),
+            show(4, "The Long Way Home", ""),
+        ]
+        .concat();
+        let mut r = Repairer::new(false, false, "http://a", "http://a").once(Some(vec![]));
+        let mut out = r.push(format!("<tv>\n{guide}</tv>").as_bytes()).unwrap();
+        out.extend(r.finish().unwrap().before_end);
+        let out = String::from_utf8(out).unwrap();
+        let listings: Vec<&str> = out.split("<programme ").skip(1).collect();
+        let shows = |l: &&str| l.contains("<sub-title") || l.contains("<episode-num");
+        assert_eq!(listings.iter().map(shows).collect::<Vec<_>>(), [true, false, true, false, false], "{out}");
+        // The copies still say which episode it is, once.
+        assert!(listings[1].contains("<desc>The Long Way Home. Two old rivals"), "{out}");
+        assert!(listings[3].contains("<desc>S03 E02 The Long Way Home Two old rivals"), "{out}");
+        assert!(listings[4].contains("<desc>The Long Way Home</desc>"), "{out}");
     }
 }

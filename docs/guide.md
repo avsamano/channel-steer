@@ -48,7 +48,7 @@ When several channels have the same program, Jellyfin's rows show it once for ea
 Every program stays in the guide on all of its channels. The extra copies lose what puts them in a row:
 
 - Their Movies, Sports, Kids, or News category. Jellyfin's guide filters and colors use it too, so they skip these copies.
-- Their season and episode number, which the Shows row needs
+- Their season and episode number, and the episode's name, because either one puts a program in the Shows row. The name moves to the description.
 - Their Live badge, which moves a program to the front of the On Now row
 
 Two listings count as copies when they start at the same time with the same name and are about the same thing. A game only needs the same teams at about the same time. If channels describe a program differently, it can still show up twice. The On Now row lists everything that's playing, so ordinary programs can repeat there after the live ones.
