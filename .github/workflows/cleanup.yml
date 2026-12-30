@@ -1,0 +1,132 @@
+name: Remove old test images
+
+# Every build leaves a sha- test tag behind. This keeps the newest few, and never
+# touches latest, a version tag, or an image that one of those still uses.
+on:
+  workflow_run:
+    workflows: ["Publish image"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only list what would be deleted
+        type: boolean
+        default: true
+
+permissions:
+  packages: write
+
+concurrency:
+  group: cleanup
+
+env:
+  KEEP: 5
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+jobs:
+  docker-hub:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Remove old test tags from Docker Hub
+        run: |
+          set -euo pipefail
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::warning::The Docker Hub secrets aren't set, so nothing was cleaned up there."
+            exit 0
+          fi
+          hub=https://hub.docker.com/v2
+          repo="$hub/repositories/${DOCKERHUB_USERNAME,,}/channel-steer"
+          token="$(jq -n '{identifier: env.DOCKERHUB_USERNAME, secret: env.DOCKERHUB_TOKEN}' \
+            | curl -fsS --retry 3 -H 'Content-Type: application/json' -d @- "$hub/auth/token" | jq -er .access_token)"
+          echo "::add-mask::$token"
+
+          url="$repo/tags?page_size=100"
+          : > tags.jsonl
+          while [ -n "$url" ]; do
+            curl -fsS --retry 3 -H "Authorization: Bearer $token" "$url" > page.json
+            jq -c '.results[] | {name, last_updated}' page.json >> tags.jsonl
+            url="$(jq -r '.next // ""' page.json)"
+          done
+          jq -rs --argjson keep "$KEEP" \
+            'map(select(.name | test("^sha-[0-9a-f]{7,40}$"))) | sort_by(.last_updated) | reverse | .[$keep:][].name' tags.jsonl > old
+          echo "$(wc -l < tags.jsonl) tags, $(wc -l < old) old test tags"
+
+          while read -r tag; do
+            if [ "$DRY_RUN" = true ]; then
+              echo "Would delete $tag"
+              continue
+            fi
+            status="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $token" "$repo/tags/$tag/")"
+            case "$status" in
+              2*) echo "Deleted $tag" ;;
+              404) echo "$tag is already gone" ;;
+              401 | 403)
+                echo "::warning::Docker Hub refused to delete $tag. DOCKERHUB_TOKEN needs Read, Write, Delete access."
+                exit 0
+                ;;
+              *) echo "::error::Docker Hub answered $status for $tag."; exit 1 ;;
+            esac
+          done < old
+
+  github:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Remove old test images from GitHub's registry
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          versions="/users/$GITHUB_REPOSITORY_OWNER/packages/container/${GITHUB_REPOSITORY#*/}/versions"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin > /dev/null
+
+          gh api --paginate "$versions?per_page=100" \
+            --jq '.[] | {id, digest: .name, created: .created_at, tags: .metadata.container.tags}' > all.jsonl
+
+          # Tags on one image can't be removed separately here, so an image that also has
+          # a release tag is kept whole.
+          jq -cs --argjson keep "$KEEP" '
+            def test_only: (.tags | length) > 0 and all(.tags[]; test("^sha-[0-9a-f]{7,40}$"));
+            map(select(test_only)) | sort_by(.created) | reverse | .[$keep:][]' all.jsonl > old.jsonl
+
+          # Each platform's image is stored as a version with no tag. Anything a kept
+          # image points to has to stay, so a manifest that can't be read stops this.
+          jq -cs --slurpfile old old.jsonl \
+            '($old | map(.id)) as $gone | .[] | select((.tags | length) > 0 and (.id | IN($gone[]) | not))' all.jsonl > kept.jsonl
+          : > needed
+          while read -r digest; do
+            echo "$digest" >> needed
+            docker buildx imagetools inspect --raw "$image@$digest" > manifest.json
+            jq -r '.manifests[]?.digest' manifest.json >> needed
+          done < <(jq -r .digest kept.jsonl)
+          test -s needed
+
+          # A build in progress has parts with no tag yet, so only older ones go.
+          jq -cs --rawfile needed needed '
+            ($needed | split("\n")) as $n | (now - 86400) as $yesterday
+            | .[] | select((.tags | length) == 0 and (.created | fromdateiso8601) < $yesterday and (.digest | IN($n[]) | not))
+            ' all.jsonl > loose.jsonl
+          echo "$(wc -l < all.jsonl) stored, $(wc -l < kept.jsonl) tagged images kept, $(wc -l < old.jsonl) old test images, $(wc -l < loose.jsonl) unused parts"
+
+          while read -r id what; do
+            if [ "$DRY_RUN" = true ]; then
+              echo "Would delete $what"
+            else
+              gh api -X DELETE "$versions/$id" --silent
+              echo "Deleted $what"
+            fi
+          done < <(cat old.jsonl loose.jsonl | jq -r '"\(.id) \(.tags | join(",")) \(.digest)"')
+
+          # The images people install still have to open.
+          if [ "$DRY_RUN" != true ]; then
+            while read -r digest; do
+              docker buildx imagetools inspect --raw "$image@$digest" \
+                | jq -r '.manifests[]?.digest' | while read -r part; do
+                  docker buildx imagetools inspect --raw "$image@$part" > /dev/null
+                done
+            done < <(jq -r .digest kept.jsonl)
+            echo "Every kept image is complete."
+          fi
