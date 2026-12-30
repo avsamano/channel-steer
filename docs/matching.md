@@ -39,7 +39,7 @@ The title must match, and the start times must be within three minutes. Then it 
 
 If these differ, the shows are different. If neither listing says which episode it is, the answer is probably the same. A matching description doesn't count on its own, since many guides repeat one description for every episode.
 
-Stations of one network, like CBS in two cities, also match when both listings are marked new and have the same start time and description. This leaves out shows that air several new episodes a day, like Family Feud.
+Stations of one network, like CBS in two cities, also match when both listings are marked new and have the same start time and description. A listing dated today counts as new if the other one is marked new. This leaves out shows that air several new episodes a day, like Family Feud.
 
 Some game shows use one episode name all week. So listings with the same name don't match if they first aired on different days, and only probably match if just one is marked new.
 

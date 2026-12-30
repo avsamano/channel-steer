@@ -68,6 +68,23 @@ If the tuner address includes a channel profile, like `/hdhr/Family`, set `LINEU
 
 To stop using channel-steer, put the old tuner address back and run Refresh Guide again. While the tuner points at channel-steer, Jellyfin can't open new channels if the container is stopped.
 
+## If Live Channels Start Slowly
+
+This comes from Jellyfin, with or without channel-steer. When Jellyfin runs in Docker, it can give players its internal Docker address, which they can't reach. The player tries it, fails, and starts over, which can add several seconds or more.
+
+To check, play a live channel and open **Playback Info**. If it says Remuxing, and the reason is an error starting direct playback, this is probably the cause.
+
+On Jellyfin 12.0 and later:
+
+1. In the dashboard, open **Networking** and find **Published Server URI**. Write down what's there now, in case you want to go back.
+2. Enter the address you open Jellyfin with at home, like `http://192.0.2.10:8096`. If you've set a **Base URL**, add it to the end.
+3. Turn on **Use same published server URI for internal and external access** and save. You don't need to restart.
+4. Stop the channel and open it again. Playback Info should say Direct Playing.
+
+If the container has a `JELLYFIN_PublishedServerUrl` variable, change that instead, because it overrides this setting. On Jellyfin 10.11 and earlier, the setting doesn't affect live TV. Update Jellyfin, or run its container on the host network.
+
+People watching from outside your home can't reach a home address, so this doesn't speed things up for them. The Android app also says Transcode when Jellyfin is only remuxing. The dashboard shows which one it is.
+
 ## Settings
 
 Most setups only need the first two settings above. [Settings](settings.md) lists the rest.
