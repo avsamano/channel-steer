@@ -151,8 +151,8 @@ jobs:
           echo "Declares only the expected variables:"
           names="$(docker buildx imagetools inspect "$image" --format '{{range (index .Image "linux/amd64").Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | sed '/^$/d' | sort | tr '\n' ' ')"
           echo "Found: $names"
-          if [ "$names" != "CHANNEL_ORDER DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY LINEUP_PATH MODE PATH PGID PUID TZ VERIFY " ]; then
-            echo "Expected: CHANNEL_ORDER DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY LINEUP_PATH MODE PATH PGID PUID TZ VERIFY"
+          if [ "$names" != "CHANNEL_ORDER DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY HIDE_OTHER_LOCALS LINEUP_PATH MODE PATH PGID PUID TZ VERIFY " ]; then
+            echo "Expected: CHANNEL_ORDER DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY HIDE_OTHER_LOCALS LINEUP_PATH MODE PATH PGID PUID TZ VERIFY"
             exit 1
           fi
 

@@ -374,7 +374,7 @@ async fn channels_page(app: &App) -> Response {
         }
     };
     // When a setting is off, this shows what it would do.
-    let cfg = Config { channel_order: true, hide_empty: true, ..(*app.cfg).clone() };
+    let cfg = Config { channel_order: true, hide_empty: true, hide_other_locals: true, ..(*app.cfg).clone() };
     let (locals, problem) = app.locals.get(&cfg).await;
     let mut channels = app.order.preview(&cfg, locals.as_ref(), &rows);
     channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
@@ -389,6 +389,13 @@ async fn channels_page(app: &App) -> Response {
         "Empty channels are hidden from Jellyfin.",
         "Empty channels aren't hidden. To hide the ones listed at the bottom, set <code>HIDE_EMPTY</code> to <code>true</code>.",
     );
+    if !app.cfg.local_zip.is_empty() {
+        body += &state(
+            app.cfg.hide_other_locals,
+            "Stations from other cities are hidden from Jellyfin.",
+            "Stations from other cities aren't hidden. To hide the ones listed at the bottom, set <code>HIDE_OTHER_LOCALS</code> to <code>true</code>.",
+        );
+    }
     let list = |title: &str, note: &str, wanted: &dyn Fn(&Channel) -> bool| {
         let found: Vec<&Channel> = channels.iter().filter(|c| wanted(c)).collect();
         if found.is_empty() {
@@ -437,7 +444,9 @@ async fn channels_page(app: &App) -> Response {
         body += &list(section.name, note, &|c| !c.hidden && c.section == Some(i));
     }
     body += &list("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
-    body += &list("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden);
+    body += &list("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden && !c.away);
+    let note = "<p>Event channels can still use these.</p>";
+    body += &list("Stations From Other Cities", note, &|c| c.away);
     Html(page("Channels", &body)).into_response()
 }
 

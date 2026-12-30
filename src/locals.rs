@@ -42,12 +42,53 @@ pub struct Locals {
 /// The broadcast network in a channel's name, like "nbc" for "NBC (Springfield)".
 pub fn network_of(channel: &str) -> Option<String> {
     static NETWORK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*(?:us\s*[:|-]\s*)?(?:the\s+)?(abc|cbs|nbc|fox|cw|pbs)\s*(?:[(\[]|$)").unwrap()
+        Regex::new(r"(?i)^\s*(?:us\s*[:|-]\s*)?(?:the\s+)?(abc|cbs|nbc|fox|cw|pbs)(?:\s*\d{1,2})?\s*(?:[(\[]|$)")
+            .unwrap()
     });
     NETWORK.captures(channel).map(|c| c[1].to_lowercase())
 }
 
+/// True for one city's station, like "NBC (Springfield)", "ABC 7 (WXYZ) Springfield", or
+/// "SPRINGFIELD, IL WXYZ NBC 20".
+pub fn is_station(channel: &str) -> bool {
+    static STATION: LazyLock<Regex> = LazyLock::new(|| {
+        let network = "(?:abc|cbs|nbc|fox|the cw|cw|pbs|ion|mynetworktv|mytv|my|telemundo|univision)";
+        let start = r"^\s*(?:us\s*[:|-]\s*)?";
+        let sign = r"[(\[]\s*[kw][a-z]{2,3}(?:-[a-z0-9]+)?\s*[)\]]";
+        Regex::new(&format!(
+            r"(?i){start}{network}\s*[(\[]|{start}{network}\s*\d{{1,2}}(?:$|[\s/(\[])|{start}(?:the )?cw\s+(?:pix|[a-z ]+$)|\b{network}\b.*{sign}|{sign}.*\b{network}\b"
+        ))
+        .unwrap()
+    });
+    static CALL_SIGN: LazyLock<Regex> = LazyLock::new(|| {
+        let (sign, network) = (r"([KW][A-Z]{2,3})(?:-(?:TV|DT|LD|CD))?", "(?:ABC|CBS|NBC|FOX|CW|PBS)");
+        Regex::new(&format!(r"\b{sign}[ -]+{network}\b|\b{network}(?: \d{{1,2}})? {sign}\b|[(\[]{sign}[)\]]")).unwrap()
+    });
+    const NOT_CALL_SIGNS: &[&str] =
+        &["WNBA", "WWE", "WBC", "WBA", "WBO", "WTA", "WNT", "KBO", "WEST", "WITH", "WEEK", "KIDS", "WLD"];
+    // These look like call signs in lowercase.
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)[(\[]\s*(?:west|kids|week|wnba)\s*[)\]]").unwrap());
+    let channel = &*WORD.replace_all(channel, " ");
+    let sign = CALL_SIGN.captures(channel).and_then(|c| c.iter().skip(1).flatten().next().map(|m| m.as_str()));
+    norm(channel) != "the cw network" && STATION.is_match(channel)
+        || sign.is_some_and(|word| !NOT_CALL_SIGNS.contains(&word))
+}
+
+/// News channels with a version for each area.
+pub fn is_regional_news(channel: &str) -> bool {
+    static NEWS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(spectrum (bay )?news|news 12)\b").unwrap());
+    NEWS.is_match(&norm(channel))
+}
+
 impl Locals {
+    /// True for any station in the viewer's market.
+    pub fn is_ours(&self, channel: &str) -> bool {
+        let name = format!(" {} ", norm(channel));
+        let has = |words: &str| name.contains(&format!(" {words} "));
+        self.cities.iter().any(|c| has(c)) || self.stations.iter().any(|s| has(&norm(&s.call_sign)))
+    }
+
     /// True if this channel is the station itself, not the same network from somewhere else.
     pub fn is_own(&self, channel: &str, station: &Station) -> bool {
         let network = network_of(channel);
@@ -229,5 +270,44 @@ pub mod tests {
         }
         assert_eq!(network_of("The CW [Springfield]").as_deref(), Some("cw"));
         assert_eq!(network_of("FOX Sports 1"), None);
+    }
+
+    #[test]
+    fn tells_stations_from_networks_and_shows() {
+        for name in [
+            "NBC (Springfield)",
+            "Cw 50[springfield]",
+            "ABC 7 (WQAB) Springfield",
+            "SPRINGFIELD, IL WQAB ABC 7 (A)",
+            "CBS SPRINGFIELD (WQCB)",
+            "FOX 33/40[springfield]",
+            "FOX 29",
+            "CW SPRINGFIELD",
+            "7 News Springfield (WQAB)",
+        ] {
+            assert!(is_station(name), "{name}");
+        }
+        for name in [
+            "NBC",
+            "PBS",
+            "NBC (West)",
+            "FOX Soccer Plus (West)",
+            "FOX News 2",
+            "FOX Sports 1",
+            "NBC NEWS NOW (A)",
+            "USA NETWORK (WEST)",
+            "PBS Kids",
+            "CBS Sports Network",
+            "FOX College Football",
+            "WNBA on ABC",
+            "ABC News Live",
+            "FS1",
+            "The CW Network",
+            "FOX Live Now",
+            "My Cooking Show",
+        ] {
+            assert!(!is_station(name), "{name}");
+        }
+        assert!(is_regional_news("SPECTRUM NEWS 1 - ALBANY") && !is_regional_news("News Nation"));
     }
 }

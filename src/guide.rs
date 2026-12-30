@@ -753,6 +753,7 @@ mod tests {
             old: old.into(),
             number: new.into(),
             hidden,
+            away: false,
             section: None,
         };
         let show = |id: &str| {

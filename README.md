@@ -18,7 +18,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Opens the channel you picked if a lookup fails
 - Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
 - Can add event channels to the top of the guide that list each live game once (off by default)
-- Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels (off by default)
+- Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 
 ## Example
 

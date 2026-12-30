@@ -53,6 +53,8 @@ pub struct Config {
     pub local_site: String,
     /// Leave out dividers, and game channels waiting for a game.
     pub hide_empty: bool,
+    /// Leave out stations from other cities, once `local_zip` says which ones are the viewer's.
+    pub hide_other_locals: bool,
 }
 
 impl Config {
@@ -136,6 +138,7 @@ impl Config {
             local_zip,
             local_site: text("LOCAL_SITE", SITE),
             hide_empty: yes("HIDE_EMPTY", "false"),
+            hide_other_locals: yes("HIDE_OTHER_LOCALS", "false"),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,

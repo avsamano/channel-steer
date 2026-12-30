@@ -38,11 +38,11 @@ To go back, set both to `false`, recreate the container, and run Refresh Guide a
 | 900 to 949 | Canadian, UK, and Spanish sports |
 | 950 to 999 | Channels it couldn't sort |
 
-It goes by the channel's name. The list of networks it knows is mostly American. If it doesn't know the name, a word like "sports" or "news" decides. Backup channels go at the end of their section.
+It goes by the channel's name, whatever number the channel has in Dispatcharr. The list of networks it knows is mostly American. If it doesn't know the name, a word like "sports" or "news" decides. Backup channels go at the end of their section.
 
-Channels numbered 1000 and up in Dispatcharr keep their numbers. That's a good place for groups that change every day, like one channel for each game.
+Channels numbered 1000 and up in Dispatcharr are sorted only if they're a network it knows, like HBO or CNN, or one of your local stations. Everything else up there keeps its number, including games, replays, and second copies of a network. So number the groups that change every day, like one channel for each game, from 1000 up.
 
-If a section is full, the extra channels go in 950 to 999, and then in 9000 and up.
+If a section is full, channels numbered 1000 and up keep their numbers. Others go in 950 to 999, and then in 9000 and up.
 
 ## Your Local Stations
 
@@ -54,6 +54,14 @@ In the US, set `LOCAL_ZIP` to your ZIP code. ABC, CBS, NBC, FOX, The CW, and PBS
 The `/channels` page lists your stations and which channel got each number. Two stations can't share a number, so the second one stays with the other locals.
 
 The numbers come from the station list on [Where's It On](https://wheresiton.com/local-channels), which is shared under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). channel-steer sends your ZIP code there, saves the answer, and checks again after 30 days. If the site can't be reached, it keeps using the last answer. channel-steer isn't affiliated with the site.
+
+### Stations From Other Cities
+
+Some lineups have hundreds of stations from all over the country. Set `HIDE_OTHER_LOCALS` to `true` to hide the ones that aren't yours, and other areas' versions of Spectrum News and News 12. A station standing in for one of yours stays.
+
+[Event channels](events.md) can still use the hidden ones, so a game that's only on another city's station is still listed.
+
+Nothing is hidden until your stations have been looked up.
 
 ## Choose Your Own Numbers
 
@@ -71,7 +79,7 @@ If another channel has that number, it moves to the next open one in its section
 
 - **A new channel** goes after the last one in its section. Nothing else moves.
 - **A renamed channel** keeps its number, even if the new name fits another section. To move it, use `CHANNEL_NUMBERS`.
-- **A channel that moves to another number in Dispatcharr** keeps the number it has here, unless it goes to 1000 or higher.
+- **A channel that moves to another number in Dispatcharr** keeps the number it has here, unless it goes to 1000 or higher and isn't a network or your local station.
 - **A removed channel** has its number held for 60 days, in case it comes back. That includes one made again in Dispatcharr with the same name.
 
 The numbers are saved in `channels.json` in the data folder. If you delete that file while the container is stopped, every channel gets sorted again from the start.
@@ -81,8 +89,8 @@ The numbers are saved in `channels.json` in the data folder. If you delete that 
 `HIDE_EMPTY` leaves out:
 
 - Dividers, like "### SPORTS ###"
-- Channels whose name says nothing is on, like "NBA 07: No Game Today"
-- Numbered event channels with no event, like "PPV EVENT 02" and "UFC 03:"
+- Channels whose name says nothing is on, like "NBA 07: No Game Today" and "No Event Scheduled"
+- Numbered event channels with no event, like "PPV EVENT 02", "UFC 03:", and ":Golf 03"
 
 It checks each time Jellyfin refreshes its guide, so a channel comes back once its name has a game. If your provider adds games during the day, have Jellyfin refresh its guide every few hours.
 

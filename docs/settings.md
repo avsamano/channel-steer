@@ -23,6 +23,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `LOCAL_ZIP` | None | Your US ZIP code, to give [your local stations](channels.md#your-local-stations) their usual numbers. Needs `CHANNEL_ORDER` |
 | `CHANNEL_NUMBERS` | None | Numbers you choose, like `4=NBC (Springfield),11=PBS`. Needs `CHANNEL_ORDER` |
 | `HIDE_EMPTY` | `false` | `true` hides dividers, and game channels with no game |
+| `HIDE_OTHER_LOCALS` | `false` | `true` hides [stations from other cities](channels.md#stations-from-other-cities). Needs `CHANNEL_ORDER` and `LOCAL_ZIP` |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
 | `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
