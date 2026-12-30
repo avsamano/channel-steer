@@ -4,19 +4,21 @@
 //! of the fields Jellyfin reads. This adds the missing fields. Everything it doesn't
 //! understand passes through unchanged.
 
-use crate::events::{self, Candidate};
+use crate::events::{self, Candidate, Event};
 use crate::listing::{Listing, norm, say_once, split_title, take_labels};
-use crate::matcher::{matchup, nothing_on};
+use crate::matcher::{matchup, nothing_on, sides};
 use crate::order::{Change, Renumber};
 use crate::teams;
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 /// The rows and filters Jellyfin has for live TV.
 pub const ROWS: [&str; 4] = ["Movies", "Sports", "Kids", "News"];
+const MOVIES: usize = 0;
 const SPORTS: usize = 1;
 
 /// The default category names behind each row, from Jellyfin's ListingsProviderInfo.cs.
@@ -347,6 +349,70 @@ impl Summary {
     }
 }
 
+/// Finds listings of a program that's already in Jellyfin's rows from another channel.
+struct Once {
+    /// The event channels list these games.
+    events: Vec<Event>,
+    games: HashMap<String, Vec<DateTime<Utc>>>,
+    seen: HashSet<u64>,
+}
+
+impl Once {
+    fn is_repeat(&mut self, listing: &str, after: &[bool; 4]) -> bool {
+        const SAME_GAME: i64 = 75;
+        let Some(start) = time(attribute(listing, "start")) else { return false };
+        let text = |name: &str| element(listing, name).map(|(r, _)| decode(&listing[r])).unwrap_or_default();
+        let (title, sub_title, description) = (text("title"), text("sub-title"), text("desc"));
+        if after[SPORTS] {
+            let item = Listing {
+                title: title.clone(),
+                sub_title: sub_title.clone(),
+                description: description.clone(),
+                ..Default::default()
+            };
+            if let Some(sides) = sides(&item) {
+                let key = sides.key();
+                let near = |t: &DateTime<Utc>| (*t - start).num_minutes().abs() <= SAME_GAME;
+                if self.events.iter().any(|e| e.key == key && near(&e.start)) {
+                    return true;
+                }
+                let starts = self.games.entry(key).or_default();
+                let repeat = starts.iter().any(near);
+                if !repeat {
+                    starts.push(start);
+                }
+                return repeat;
+            }
+        }
+        // "Local News" and "College Basketball" can be something else on every channel, so what
+        // it's about has to match too. A movie's title is enough.
+        let about = if after[MOVIES] {
+            ""
+        } else if sub_title.is_empty() {
+            &description
+        } else {
+            &sub_title
+        };
+        let mut hash = DefaultHasher::new();
+        (norm(&title), norm(about), start.timestamp()).hash(&mut hash);
+        !self.seen.insert(hash.finish())
+    }
+}
+
+/// Takes out what puts a listing in Jellyfin's rows: the row's category, the episode number, which
+/// the Shows row needs, and the live mark, which moves it to the front of On Now.
+fn out_of_rows(xml: &str) -> String {
+    static MARKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\s*(?:<category(?: [^>]*)?>([^<]*)</category>|<episode-num(?: [^>]*)?>.*?</episode-num>|<live\s*/>|<live>.*?</live>)").unwrap()
+    });
+    MARKS
+        .replace_all(xml, |c: &regex::Captures| match c.get(1) {
+            Some(name) if !rows_for([decode(name.as_str()).trim()]).contains(&true) => c[0].to_string(),
+            _ => String::new(),
+        })
+        .into_owned()
+}
+
 /// The end of a repaired guide, with room to add to it.
 pub struct Finished {
     pub before_end: Vec<u8>,
@@ -367,6 +433,7 @@ pub struct Repairer {
     address: Option<(String, String)>,
     /// New channel numbers, if the lineup has them too.
     numbers: Option<Renumber>,
+    once: Option<Once>,
     summary: Summary,
 }
 
@@ -380,12 +447,19 @@ impl Repairer {
             candidates: want_events.then(Vec::new),
             address: (internal != public).then(|| (format!("{internal}/"), format!("{public}/"))),
             numbers: None,
+            once: None,
             summary: Summary { at: Some(Utc::now()), ..Default::default() },
         }
     }
 
     pub fn renumber(mut self, numbers: Option<Renumber>) -> Self {
         self.numbers = numbers;
+        self
+    }
+
+    /// Puts each program in Jellyfin's rows once. Games on the event channels are listed there.
+    pub fn once(mut self, events: Option<Vec<Event>>) -> Self {
+        self.once = events.map(|events| Once { events, games: HashMap::new(), seen: HashSet::new() });
         self
     }
 
@@ -484,9 +558,14 @@ impl Repairer {
             return;
         }
         self.summary.listings += 1;
-        let Some(fixed) = fixed else {
+        let Some(mut fixed) = fixed else {
             return self.text(&renumbered(listing), out);
         };
+        let shown = fixed.after.contains(&true) || fixed.xml.contains("<episode-num") || fixed.xml.contains("<live");
+        if shown && self.once.as_mut().is_some_and(|o| o.is_repeat(&fixed.xml, &fixed.after)) {
+            fixed.xml = out_of_rows(&fixed.xml);
+            fixed.after = [false; 4];
+        }
         for i in 0..4 {
             self.summary.before[i] += fixed.before[i] as usize;
             self.summary.after[i] += fixed.after[i] as usize;
@@ -783,5 +862,71 @@ mod tests {
             }
             assert_eq!((out.matches("<channel ").count(), out.matches("<programme ").count()), (4, 4), "{out}");
         }
+    }
+
+    #[test]
+    fn a_program_is_in_the_rows_once() {
+        let show = |ch: u32, hour: u32, title: &str, desc: &str, extra: &str| {
+            format!(
+                "<programme start=\"202701050{hour}0000 +0000\" stop=\"202701050{}0000 +0000\" channel=\"{ch}\"><title>{title}</title><desc>{desc}</desc>{extra}</programme>\n",
+                hour + 2
+            )
+        };
+        let game = "NHL Hockey - Boston Bruins at Ottawa Senators";
+        let guide = [
+            show(1, 1, "Harbor Lights", "Two rivals. (movie) - 2001", ""),
+            show(2, 1, "Harbor Lights", "Old foes meet. (movie) - 2001", ""),
+            // The same film later is worth listing again.
+            show(3, 4, "Harbor Lights", "Two rivals. (movie) - 2001", ""),
+            // One name, but two different games.
+            show(4, 1, "College Basketball", "Harbor hosts Lakeside. (Basketball)", ""),
+            show(5, 1, "College Basketball", "Hilltop visits Riverside. (Basketball)", ""),
+            show(6, 1, "Fix It", "A leak. (Reality)", "<episode-num system=\"onscreen\">S1E2</episode-num>"),
+            show(7, 1, "Fix It", "A leak. (Reality)", "<episode-num system=\"onscreen\">S1E2</episode-num>"),
+            // On an event channel, and on two others under different names.
+            show(8, 1, game, "A game. (sports)", "<live />"),
+            show(9, 1, "Boston Bruins @ Ottawa Senators", "Puck drop soon. (Hockey)", "<live />"),
+            // Not on an event channel.
+            show(10, 1, "Dallas Stars at Utah Mammoth", "A game. (Hockey)", "<live />"),
+            show(11, 1, "NHL Hockey - Dallas Stars at Utah Mammoth", "Tonight. (sports)", "<live />"),
+        ]
+        .concat();
+        let run = |events: Option<Vec<Event>>| {
+            let mut r = Repairer::new(false, false, "http://a", "http://a").once(events);
+            let mut out = r.push(format!("<tv>\n{guide}</tv>").as_bytes()).unwrap();
+            let end = r.finish().unwrap();
+            out.extend(end.before_end);
+            let out = String::from_utf8(out).unwrap();
+            // Which channels have something that puts them in a row.
+            let marked: Vec<u32> = (1..=11)
+                .filter(|ch| {
+                    let at = out.find(&format!("channel=\"{ch}\"")).unwrap();
+                    let one = &out[at..at + out[at..].find("</programme>").unwrap()];
+                    ["Movie<", ">Sports<", "<episode-num", "<live"].iter().any(|m| one.contains(m))
+                })
+                .collect();
+            (marked, out, end.summary.after)
+        };
+        let event = |start: &str| Event {
+            slot: 0,
+            start: start.parse().unwrap(),
+            stop: start.parse().unwrap(),
+            title: String::new(),
+            label: String::new(),
+            sport: String::new(),
+            symbol: String::new(),
+            about: String::new(),
+            icon: None,
+            key: sides(&Listing { title: game.into(), ..Default::default() }).unwrap().key(),
+            channels: vec![],
+        };
+        let (marked, out, after) = run(Some(vec![event("2027-01-05T01:00:00Z")]));
+        assert_eq!(marked, [1, 3, 4, 5, 6, 10]);
+        assert_eq!(after[..2], [2, 3]);
+        // Everything is still in the guide, with its other genres.
+        assert_eq!(out.matches("<programme ").count(), 11);
+        assert_eq!(out.matches("<category>Reality</category>").count(), 2, "{out}");
+        assert_eq!(run(Some(vec![])).0, [1, 3, 4, 5, 6, 8, 10]);
+        assert_eq!(run(None).0.len(), 11);
     }
 }

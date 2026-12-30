@@ -15,6 +15,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `VERIFY_GAP_SECONDS` | `240` | Time between checks of the same two channels |
 | `PROVIDER_STREAMS` | Read from Dispatcharr | How many streams your provider allows at once |
 | `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched, and the `/guide` page reads the same profile |
+| `LIST_PROGRAMS_ONCE` | `false` | `true` shows a program [once in each of Jellyfin's rows](guide.md#listing-each-program-once), not once for every channel that has it |
 | `NEVER_STEER` | None | Parts of channel names to leave alone, separated by commas |
 | `EVENT_CHANNELS` | `0` | How many [event channels](events.md) to add to the top of the guide, up to 50 |
 | `FAVORITE_TEAMS` | None | Teams to put on the first event channels, separated by commas |

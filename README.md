@@ -17,6 +17,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Gives you the exact channel if you pick it a second time
 - Opens the channel you picked if a lookup fails
 - Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
+- Can show each program once in those rows, even if several channels have it (off by default)
 - Can add event channels to the top of the guide that list each live game once (off by default)
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 
@@ -72,6 +73,7 @@ cargo run
 | `order.rs` | Sorting and numbering the channels |
 | `locals.rs` | Looking up the local stations for a ZIP code |
 | `zones.rs` | Finding a station's time zone from its name |
+| `sport.rs` | Naming the sport or league of a game |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 

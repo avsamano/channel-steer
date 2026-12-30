@@ -41,6 +41,18 @@ Jellyfin refreshes its guide once a day by default. If your guide changes during
 
 Everything else passes through as it was. A field the guide already has is never replaced.
 
+## Listing Each Program Once
+
+When several channels have the same program, Jellyfin's rows show it once for each of them. Set `LIST_PROGRAMS_ONCE` to `true` to show it once, from the first channel in Dispatcharr's order that has it. If the game is on an [event channel](events.md), that's the one the row shows.
+
+Every program stays in the guide on all of its channels. The extra copies lose what puts them in a row:
+
+- Their Movies, Sports, Kids, or News category. Jellyfin's guide filters and colors use it too, so they skip these copies.
+- Their season and episode number, which the Shows row needs
+- Their Live badge, which moves a program to the front of the On Now row
+
+Two listings count as copies when they start at the same time with the same name and are about the same thing. A game only needs the same teams at about the same time. If channels describe a program differently, it can still show up twice. The On Now row lists everything that's playing, so ordinary programs can repeat there after the live ones.
+
 ## What It Leaves Alone
 
 - **Titles with a dash that might not be a show.** "Far Mission - Fallout" is only split when the guide says it's a kind of show.

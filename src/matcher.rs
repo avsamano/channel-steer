@@ -378,6 +378,12 @@ impl Sides {
         (same_name(&a.0, &b.0) && same_name(&a.1, &b.1)) || (same_name(&a.0, &b.1) && same_name(&a.1, &b.0))
     }
 
+    /// "nhl", if that's the only league both teams could be in.
+    pub fn league(&self) -> Option<&str> {
+        let (league, _) = self.pro.first()?;
+        self.pro.iter().all(|(l, _)| l == league).then_some(league)
+    }
+
     pub fn is_pro(&self) -> bool {
         !self.pro.is_empty()
     }

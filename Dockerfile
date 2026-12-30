@@ -38,6 +38,7 @@ ENV DISPATCHARR_URL="" \
     CHANNEL_ORDER="false" \
     HIDE_EMPTY="false" \
     HIDE_OTHER_LOCALS="false" \
+    LIST_PROGRAMS_ONCE="false" \
     LINEUP_PATH="/hdhr/lineup.json" \
     TZ="Etc/UTC" \
     PUID="1000" \

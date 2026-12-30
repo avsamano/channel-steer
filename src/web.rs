@@ -117,7 +117,7 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
     if look_only {
         return event.channels.first().map(|(id, _)| id.clone());
     }
-    let name = format!("{}: {}", events::channel_name(slot), event.title);
+    let name = format!("{}: {}", events::channel_name(slot), event.full_title());
     app.steerer.choose_for_event(picked, &name, &event.channels).await
 }
 
@@ -216,11 +216,13 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
             return (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response();
         }
     };
+    let once = listed_events(&app);
     // A few pieces at a time, so a slow reader doesn't fill memory.
     let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
-        let mut repairer =
-            Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public).renumber(numbers);
+        let mut repairer = Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public)
+            .renumber(numbers)
+            .once(once);
         let result = async {
             while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
                 let out = repairer.push(&piece)?;
@@ -268,6 +270,11 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
     ([(header::CONTENT_TYPE, "application/xml")], Body::from_stream(pieces)).into_response()
 }
 
+/// The games already on the event channels, if programs are only listed once.
+fn listed_events(app: &App) -> Option<Vec<Event>> {
+    app.cfg.list_once.then(|| if app.cfg.event_channels > 0 { app.schedule.events() } else { vec![] })
+}
+
 fn row_table(s: &Summary) -> String {
     let rows: String =
         (0..4).map(|i| format!("<tr><td>{}<td>{}<td>{}</tr>", ROWS[i], s.before[i], s.after[i])).collect();
@@ -277,7 +284,8 @@ fn row_table(s: &Summary) -> String {
 /// The whole repaired guide, without sending it anywhere.
 async fn read_guide(app: &App, titles: bool, want_events: bool) -> Result<Finished, String> {
     let mut from = app.api.guide(&guide::path_for(&app.cfg.lineup_path)).await?;
-    let mut repairer = Repairer::new(titles, want_events, &app.cfg.internal, &app.cfg.public);
+    let once = if titles { listed_events(app) } else { None };
+    let mut repairer = Repairer::new(titles, want_events, &app.cfg.internal, &app.cfg.public).once(once);
     while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
         repairer.push(&piece)?;
     }
@@ -317,9 +325,10 @@ async fn events_page(app: &App) -> Response {
         let more = if e.channels.len() > 3 { format!(" and {} more", e.channels.len() - 3) } else { String::new() };
         let _ = write!(
             rows,
-            "<tr{}><td><time datetime=\"{t}\">{t}</time><td>{}<td><b>{}</b><br><small>{}</small><td>{}{more}</tr>",
+            "<tr{}><td><time datetime=\"{t}\">{t}</time><td>{}<td>{}<td><b>{}</b><br><small>{}</small><td>{}{more}</tr>",
             if e.start <= now { " class=hit" } else { "" },
             events::channel_name(e.slot),
+            escape(format!("{} {}", e.symbol, e.sport).trim()),
             escape(&e.title),
             escape(&e.label),
             names.join(", "),
@@ -329,7 +338,7 @@ async fn events_page(app: &App) -> Response {
     let body = format!(
         "<p>{state} Highlighted games are on now.</p>\
          <p>{} games in the next 24 hours, and {} later.</p>\
-         <table><tr><th>Starts<th>Channel<th>Game<th>Shown on</tr>{rows}</table>\
+         <table><tr><th>Starts<th>Channel<th>Sport<th>Game<th>Shown on</tr>{rows}</table>\
          <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>",
         soon.len(),
         events.len() - soon.len()
@@ -354,6 +363,9 @@ async fn guide_page(app: &App) -> Response {
         escape(&path),
         row_table(&found)
     );
+    if app.cfg.list_once {
+        body += "<p>Each program is in these rows once, even if several channels have it. Games on the event channels are listed there instead.</p>";
+    }
     for (name, titles) in ROWS.iter().zip(&found.on_now) {
         let _ = write!(body, "<h2>{name} on Now</h2>");
         if titles.is_empty() {

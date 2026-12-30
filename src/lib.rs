@@ -15,6 +15,7 @@ pub mod matcher;
 pub mod order;
 pub mod quiet;
 pub mod scan;
+pub mod sport;
 pub mod steer;
 pub mod teams;
 pub mod verify;

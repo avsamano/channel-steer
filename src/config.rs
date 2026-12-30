@@ -55,6 +55,8 @@ pub struct Config {
     pub hide_empty: bool,
     /// Leave out stations from other cities, once `local_zip` says which ones are the viewer's.
     pub hide_other_locals: bool,
+    /// Put a program in Jellyfin's rows once, not once for each channel showing it.
+    pub list_once: bool,
 }
 
 impl Config {
@@ -139,6 +141,7 @@ impl Config {
             local_site: text("LOCAL_SITE", SITE),
             hide_empty: yes("HIDE_EMPTY", "false"),
             hide_other_locals: yes("HIDE_OTHER_LOCALS", "false"),
+            list_once: yes("LIST_PROGRAMS_ONCE", "false"),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,

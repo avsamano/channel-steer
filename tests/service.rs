@@ -402,7 +402,7 @@ async fn event_channels_from_lineup_to_video() {
     assert_eq!(r.open(0).await, None);
 
     let guide = r.text("/output/epg?games").await;
-    assert_eq!(guide.matches("<title>Buffalo Bills at New England Patriots</title>").count(), 1, "{guide}");
+    assert_eq!(guide.matches("<title>🏈 NFL: Buffalo Bills at New England Patriots</title>").count(), 1, "{guide}");
     assert!(
         guide.contains("channel=\"0.01\"") && guide.contains("On ESPN, SKY.") && guide.ends_with("</tv>\n"),
         "{guide}"
@@ -413,7 +413,9 @@ async fn event_channels_from_lineup_to_video() {
     // Nobody was watching, so the "Already playing" column stays empty.
     let home = r.text("/").await;
     assert!(
-        home.contains("Live Event 1: Buffalo Bills at New England Patriots<td><td>opened ESPN: the best channel"),
+        home.contains(
+            "Live Event 1: 🏈 NFL: Buffalo Bills at New England Patriots<td><td>opened ESPN: the best channel"
+        ),
         "{home}"
     );
 }

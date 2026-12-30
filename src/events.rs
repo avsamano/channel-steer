@@ -6,12 +6,14 @@
 use crate::config::Config;
 use crate::listing::{Freshness, Listing, norm};
 use crate::matcher::{Rules, Sides, Verdict, compare, is_backup, is_main_feed, is_uhd, sides};
+use crate::sport::sport_of;
 use chrono::{DateTime, Duration, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// Channels kept for one event. Nobody picks again this many times.
 const MAX_CHANNELS: usize = 30;
@@ -37,12 +39,27 @@ pub struct Event {
     pub title: String,
     /// What kind of game it is, like "NHL Hockey".
     pub label: String,
+    /// A short name and symbol for the sport, like "NHL". Schedules saved before this don't have it.
+    #[serde(default)]
+    pub sport: String,
+    #[serde(default)]
+    pub symbol: String,
     pub about: String,
     pub icon: Option<String>,
     /// The teams, for finding the same game after the guide changes.
     pub key: String,
     /// Channel IDs and names, best first.
     pub channels: Vec<(String, String)>,
+}
+
+impl Event {
+    /// The title with its sport, like "🏒 NHL: Rangers at Bruins". Jellyfin's TV guide shows nothing else.
+    pub fn full_title(&self) -> String {
+        let named =
+            self.sport.is_empty() || format!(" {} ", norm(&self.title)).contains(&format!(" {} ", norm(&self.sport)));
+        let title = if named { self.title.clone() } else { format!("{}: {}", self.sport, self.title) };
+        format!("{} {title}", self.symbol).trim().to_string()
+    }
 }
 
 /// A channel in the lineup: its number, ID, and name.
@@ -116,6 +133,9 @@ fn names(item: &Listing, sides: &Sides) -> (String, String) {
         (sides.to_string(), item.title.clone())
     }
 }
+
+/// "Live: College Basketball" and "🔴 LIVE: Basketball".
+static LIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*live\W+").unwrap());
 
 fn games(candidates: Vec<Candidate>, lineup: &[Row], rules: Rules) -> Vec<Game> {
     let by_number: HashMap<&str, usize> = lineup.iter().enumerate().map(|(i, r)| (r.0.as_str(), i)).collect();
@@ -199,6 +219,19 @@ pub fn plan(
             let carried = channels.len();
             channels.truncate(MAX_CHANNELS);
             let text = norm(&format!("{title} {}", g.sides));
+            // What the listings say it is, then their categories and descriptions.
+            let each = |text: fn(&Listing) -> String| {
+                g.members.iter().take(MAX_CHANNELS).map(|m| text(&m.item)).collect::<Vec<_>>().join(" | ")
+            };
+            let texts = [
+                label.clone(),
+                title.clone(),
+                each(|i| format!("{} {}", i.title, i.sub_title)),
+                each(|i| i.categories.join(" ")),
+                each(|i| i.description.clone()),
+            ];
+            let sport = sport_of(g.sides.league(), &texts);
+            let label = LIVE.replace(&label, "").into_owned();
             let favorite = favorites.iter().any(|f| format!(" {text} ").contains(&format!(" {f} ")));
             let event = Event {
                 slot: 0,
@@ -206,6 +239,8 @@ pub fn plan(
                 stop,
                 title,
                 label,
+                sport: sport.map_or("", |s| s.name).into(),
+                symbol: sport.map_or("", |s| s.symbol).into(),
                 about: g
                     .members
                     .iter()
@@ -311,7 +346,7 @@ pub fn xml(events: &[Event], numbers: &[Option<String>]) -> String {
             "  <programme start=\"{}\" stop=\"{}\" channel=\"{number}\">\n    <title>{}</title>\n    <desc>{}</desc>\n    <category>Sports</category>\n",
             time(e.start),
             time(e.stop),
-            encode(&e.title),
+            encode(&e.full_title()),
             encode(&about)
         );
         if let Some(icon) = &e.icon {
@@ -616,7 +651,10 @@ mod tests {
         let mut events = planned(evening(), &[], 1, &["Cavaliers"]);
         events[0].title = "Q&A <Live>".into();
         let out = xml(&events, &[Some("0.01".into())]);
-        assert!(out.contains("<title>Q&amp;A &lt;Live&gt;</title>") && out.contains("channel=\"0.01\""), "{out}");
+        assert!(
+            out.contains("<title>🏀 NBA: Q&amp;A &lt;Live&gt;</title>") && out.contains("channel=\"0.01\""),
+            "{out}"
+        );
         assert!(out.contains("NBA Basketball. A game. On Hoops."), "{out}");
     }
 }
