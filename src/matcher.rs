@@ -105,6 +105,7 @@ rx!(
     NOTHING_ON,
     r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|stream is live\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
 );
+rx!(NEXT_GAME, r"\bnext (mon|tue|wed|thu|fri|sat|sun)\w* (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d");
 // Shows that air more than one new episode a day, which stations schedule differently.
 rx!(
     SEVERAL_A_DAY,
@@ -211,7 +212,8 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
         }
     }
     let first_sentence: String = blurb.split(['.', ';']).next().unwrap_or("").chars().take(90).collect();
-    for text in [&item.title, &item.sub_title, &item.channel, &first_sentence] {
+    for (i, text) in [&item.title, &item.sub_title, &item.channel, &first_sentence].into_iter().enumerate() {
+        let prose = i == 3;
         let text: String =
             RANK.replace_all(&CLOCK.replace_all(text, " "), "").nfkd().collect::<String>().replace('@', " @ ");
         let Some(found) = SPLIT.captures(&text) else {
@@ -226,7 +228,8 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
         // "X at Y" is ordinary English ("Breakfast at Tiffany's"), so it needs a sign of sport.
         if matches!(found[1].to_lowercase().as_str(), "at" | "@")
             && !(known(&a) && known(&b))
-            && !SPORT.is_match(&context)
+            // A description has too many other uses for it, like "an inside look at the league".
+            && (prose || !SPORT.is_match(&context))
         {
             continue;
         }
@@ -633,7 +636,17 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
         if sa != sb {
             return no("different episode names");
         }
-        same("same episode name")
+        // Game shows give a whole week of episodes one name, so the dates have to agree too.
+        let undated = |i: &Listing| !i.is_new && i.first_aired.is_none();
+        match (a.first_aired, b.first_aired) {
+            (Some(x), Some(y)) if x != y && recent(a) && recent(b) => {
+                return no("same episode name, but first aired on different days");
+            }
+            _ if (a.is_new && undated(b)) || (b.is_new && undated(a)) => {
+                likely("same episode name, but only one is marked new")
+            }
+            _ => same("same episode name"),
+        }
     } else if new_on_network(a, b, &ta) {
         same("same new episode on one network")
     } else if let (Some(x), Some(y)) = (a.first_aired, b.first_aired) {
@@ -673,6 +686,10 @@ fn compare_shows(a: &Listing, b: &Listing, rules: Rules, gap: Option<i64>) -> Ma
 
 /// Stations of one network airing a new episode at the same moment. The descriptions
 /// have to match too, since stations also buy shows on their own.
+fn recent(item: &Listing) -> bool {
+    item.start.zip(item.first_aired).is_some_and(|(start, aired)| (start.date_naive() - aired).num_days() <= 30)
+}
+
 fn new_on_network(a: &Listing, b: &Listing, title: &str) -> bool {
     let network = |i: &Listing| AFFILIATE.captures(&i.channel).map(|c| c[1].to_lowercase());
     network(a).is_some() && network(a) == network(b) && same_new_description(a, b, title)
@@ -707,7 +724,8 @@ fn one_channel(a: &Listing, b: &Listing, gap: Option<i64>) -> bool {
 /// The channel's filler text, like "No Game Today", if that's all it has.
 pub fn nothing_on(item: &Listing) -> bool {
     let text = if item.title.is_empty() { item.channel.split_once(':').map_or("", |(_, t)| t) } else { &item.title };
-    NOTHING_ON.is_match(&norm(text))
+    // Team channels name their next game in the title: "Athletics - Next: Thu Mar 25, 4:12 PM".
+    NOTHING_ON.is_match(&norm(text)) || NEXT_GAME.is_match(&norm(&format!("{} {}", item.title, item.sub_title)))
 }
 
 fn is_movie(item: &Listing) -> bool {

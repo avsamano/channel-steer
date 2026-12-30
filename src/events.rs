@@ -8,7 +8,7 @@ use crate::listing::{Freshness, Listing, norm};
 use crate::matcher::{Rules, Sides, Verdict, compare, is_backup, is_main_feed, is_uhd, sides};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -181,6 +181,7 @@ pub fn plan(
     slots: usize,
     favorites: &[String],
     rules: Rules,
+    now: DateTime<Utc>,
 ) -> Vec<Event> {
     let mut found: Vec<(bool, bool, usize, Event)> = games(candidates, lineup, rules)
         .into_iter()
@@ -226,8 +227,13 @@ pub fn plan(
     let free = |placed: &[Event], slot: usize, e: &Event| {
         !placed.iter().any(|p| p.slot == slot && p.start < e.stop && e.start < p.stop)
     };
+    // Games that shouldn't lose their place to anything smaller.
+    let mut major = HashSet::new();
     let mut waiting = vec![];
-    for (_, _, _, event) in found {
+    for (favorite, pro, _, event) in found {
+        if favorite || pro {
+            major.insert((event.key.clone(), event.start));
+        }
         let gap = |b: &Event| (b.start - event.start).num_minutes().abs();
         let old = before
             .iter()
@@ -242,6 +248,23 @@ pub fn plan(
     }
     for event in waiting {
         if let Some(slot) = (0..slots).find(|s| free(&placed, *s, &event)) {
+            placed.push(Event { slot, ..event });
+            continue;
+        }
+        // Full. A big game takes the place of smaller ones, but not of one that already started
+        // unless there's no other way.
+        let is_major = |e: &Event| major.contains(&(e.key.clone(), e.start));
+        if !is_major(&event) {
+            continue;
+        }
+        let in_the_way = |slot: usize| {
+            placed.iter().filter(|p| p.slot == slot && p.start < event.stop && event.start < p.stop).collect::<Vec<_>>()
+        };
+        let slot = (0..slots)
+            .filter(|s| !in_the_way(*s).iter().any(|e| is_major(e)))
+            .min_by_key(|s| (in_the_way(*s).iter().any(|e| e.start <= now), in_the_way(*s).len(), *s));
+        if let Some(slot) = slot {
+            placed.retain(|p| p.slot != slot || p.start >= event.stop || event.start >= p.stop);
             placed.push(Event { slot, ..event });
         }
     }
@@ -369,7 +392,15 @@ mod tests {
         let names: Vec<String> = items.iter().map(|c| c.item.channel.clone()).collect();
         let items = items.into_iter().filter(|c| wanted(&c.item, at(0))).collect();
         let favorites: Vec<String> = favorites.iter().map(|f| norm(f)).collect();
-        plan(items, &lineup(&names.iter().map(String::as_str).collect::<Vec<_>>()), before, slots, &favorites, RULES)
+        plan(
+            items,
+            &lineup(&names.iter().map(String::as_str).collect::<Vec<_>>()),
+            before,
+            slots,
+            &favorites,
+            RULES,
+            at(0),
+        )
     }
 
     fn titles(events: &[Event]) -> Vec<(usize, &str)> {
@@ -509,6 +540,26 @@ mod tests {
         assert_eq!(on(155), Some("Toronto"));
         assert_eq!(on(350), Some("Toronto"));
         assert_eq!(on(400), None);
+    }
+
+    #[test]
+    fn a_big_game_takes_a_small_ones_place() {
+        let small = || {
+            vec![
+                listing("Campus 1", "College Basketball - Radford at Maryland", -30, true),
+                listing("Campus 2", "College Basketball - Maine at Brown", 60, true),
+                listing("Campus 3", "College Basketball - Samford at Alabama", 60, true),
+            ]
+        };
+        let before = planned(small(), &[], 3, &[]);
+        assert_eq!(before.len(), 3, "{before:?}");
+        let mut later = small();
+        later.push(listing("MSG", "NHL Hockey - Detroit Red Wings at New York Rangers", 60, true));
+        let after = planned(later, &before, 3, &[]);
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().any(|e| e.title.contains("Rangers")), "{after:?}");
+        // The game that's already on keeps its place.
+        assert!(after.iter().any(|e| e.title.contains("Radford")), "{after:?}");
     }
 
     #[test]

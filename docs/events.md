@@ -29,7 +29,7 @@ To remove them, set `EVENT_CHANNELS` to `0`, recreate the container, and run Ref
 2. NFL, NBA, NHL, and MLB games
 3. Everything else, starting with what's on the most channels
 
-The first ones get the lowest numbers. When there are more games than event channels, the last ones are left out. A game keeps its place when the guide changes, so a recording you set stays on the right game.
+The first ones get the lowest numbers. When there are more games than event channels, the last ones are left out. A game keeps its place when the guide changes, so a recording you set stays on the right game. The one exception is when they're all full. Then a favorite or big league game can replace a smaller one, starting with those that haven't begun.
 
 ## What Counts as a Live Game
 

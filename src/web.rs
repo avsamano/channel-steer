@@ -148,9 +148,11 @@ async fn plan(
     lineup.retain(|(_, _, name)| !app.cfg.never_steer(name));
     let (rows, before, favorites) = (lineup.clone(), app.schedule.events(), app.cfg.favorite_teams.clone());
     let rules = app.cfg.rules();
-    let events = tokio::task::spawn_blocking(move || events::plan(found, &rows, &before, slots, &favorites, rules))
-        .await
-        .map_err(|e| e.to_string())?;
+    let events = tokio::task::spawn_blocking(move || {
+        events::plan(found, &rows, &before, slots, &favorites, rules, chrono::Utc::now())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok((events, lineup))
 }
 

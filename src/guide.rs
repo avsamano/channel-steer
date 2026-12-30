@@ -5,7 +5,7 @@
 //! understand passes through unchanged.
 
 use crate::events::{self, Candidate};
-use crate::listing::{Listing, norm, split_title, take_labels};
+use crate::listing::{Listing, norm, say_once, split_title, take_labels};
 use crate::matcher::{matchup, nothing_on};
 use crate::teams;
 use chrono::{DateTime, Utc};
@@ -208,6 +208,7 @@ fn repair(xml: &str) -> Option<Repaired> {
     let (title_at, title_end) = element(xml, "title")?;
     let raw_title = decode(&xml[title_at.clone()]);
     let (title, labels) = take_labels(&raw_title);
+    let title = say_once(&title).to_string();
     if title.is_empty() {
         return None;
     }
@@ -289,7 +290,9 @@ fn repair(xml: &str) -> Option<Repaired> {
         }
     }
 
-    let (name, episode) = parts.unwrap_or((title.clone(), String::new()));
+    // "NHL Hockey : Stars at Senators" reads better without the space.
+    let whole = if sport { title.replace(" : ", ": ") } else { title.clone() };
+    let (name, episode) = parts.unwrap_or((whole, String::new()));
     let last = [Some(title_end), sub.map(|s| s.1), desc.map(|d| d.1)].into_iter().flatten().max()?;
     let close = xml.rfind("</programme>").filter(|c| *c >= last)?;
     let tail = xml[last..close].trim_end();
@@ -585,6 +588,10 @@ mod tests {
         assert_eq!(rows("Hockey: Kings vs Rangers (2027-01-06 20:00:05)", ""), [""; 0]);
         assert_eq!(rows("Dinner at Home", ""), [""; 0]);
         assert_eq!(rows("No Game Today", ""), [""; 0]);
+        assert_eq!(rows("[MLB] Athletics - Next: Thu Mar 25, 4:12 PM EDT", "No game today. (Baseball)"), [""; 0]);
+        let xml = fixed("NHL Hockey - Dallas Stars at Ottawa Senators - Dallas Stars at Ottawa Senators", "Hockey.");
+        assert!(xml.contains("<title>NHL Hockey - Dallas Stars at Ottawa Senators</title>"), "{xml}");
+        assert!(fixed("NHL Hockey : Dallas Stars at Ottawa Senators", "").contains("<title>NHL Hockey: Dallas"));
     }
 
     #[test]
