@@ -18,6 +18,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Opens the channel you picked if a lookup fails
 - Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
 - Can add event channels to the top of the guide that list each live game once (off by default)
+- Can sort your channels like a cable lineup, with numbers that stay put, and hide empty ones (off by default)
 
 ## Example
 
@@ -45,6 +46,7 @@ The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki).
 | [Settings](https://github.com/avsamano/channel-steer/wiki/Settings) | Every environment variable and its default |
 | [The Guide Repair](https://github.com/avsamano/channel-steer/wiki/The-Guide-Repair) | Filling in Jellyfin's Movies, Sports, Kids, and News rows |
 | [Event Channels](https://github.com/avsamano/channel-steer/wiki/Event-Channels) | Listing each live game once, at the top of the guide |
+| [Channel Order](https://github.com/avsamano/channel-steer/wiki/Channel-Order) | Sorting channels into sections, choosing numbers, and hiding empty channels |
 | [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
@@ -67,6 +69,7 @@ cargo run
 | `steer.rs` | Choosing the channel to open |
 | `guide.rs` | Repairing the guide on its way to Jellyfin |
 | `events.rs` | Planning the event channels |
+| `order.rs` | Sorting and numbering the channels |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `dispatcharr.rs` | Dispatcharr's API |
 

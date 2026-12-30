@@ -7,6 +7,7 @@
 use crate::events::{self, Candidate};
 use crate::listing::{Listing, norm, say_once, split_title, take_labels};
 use crate::matcher::{matchup, nothing_on};
+use crate::order::{Change, Renumber};
 use crate::teams;
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -144,6 +145,15 @@ fn attribute(xml: &str, name: &str) -> Option<String> {
     let tag = &xml[..xml.find('>')?];
     let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
     Some(decode(&tag[at..at + tag[at..].find('"')?]))
+}
+
+/// The element with one attribute of its first tag changed.
+fn set_attribute(xml: &str, name: &str, value: &str) -> String {
+    let tag = &xml[..xml.find('>').unwrap_or(xml.len())];
+    let key = format!(" {name}=\"");
+    let Some(from) = tag.find(&key).map(|at| at + key.len()) else { return xml.to_string() };
+    let Some(to) = tag[from..].find('"').map(|n| from + n) else { return xml.to_string() };
+    format!("{}{}{}", &xml[..from], encode(value), &xml[to..])
 }
 
 fn time(text: Option<String>) -> Option<DateTime<Utc>> {
@@ -355,6 +365,8 @@ pub struct Repairer {
     candidates: Option<Vec<Candidate>>,
     /// Dispatcharr's address in picture links, and the one Jellyfin can open.
     address: Option<(String, String)>,
+    /// New channel numbers, if the lineup has them too.
+    numbers: Option<Renumber>,
     summary: Summary,
 }
 
@@ -367,8 +379,37 @@ impl Repairer {
             keep_titles,
             candidates: want_events.then(Vec::new),
             address: (internal != public).then(|| (format!("{internal}/"), format!("{public}/"))),
+            numbers: None,
             summary: Summary { at: Some(Utc::now()), ..Default::default() },
         }
+    }
+
+    pub fn renumber(mut self, numbers: Option<Renumber>) -> Self {
+        self.numbers = numbers;
+        self
+    }
+
+    /// The part before a listing, with its channels renumbered and hidden ones left out.
+    fn head(&self, head: &str, out: &mut Vec<u8>) {
+        const END: &str = "</channel>";
+        let Some(numbers) = &self.numbers else { return self.text(head, out) };
+        let mut rest = head;
+        while let Some(at) = rest.find("<channel ") {
+            let Some(end) = rest[at..].find(END).map(|e| at + e + END.len()) else { break };
+            let channel = &rest[at..end];
+            let id = attribute(channel, "id").unwrap_or_default();
+            match numbers.of(&id) {
+                Change::Keep => self.text(&rest[..end], out),
+                Change::To(to) => {
+                    self.text(&rest[..at], out);
+                    self.text(&set_attribute(channel, "id", to), out);
+                }
+                // Its line break goes too.
+                Change::Drop => self.text(rest[..at].trim_end(), out),
+            }
+            rest = &rest[end..];
+        }
+        self.text(rest, out);
     }
 
     pub fn push(&mut self, piece: &[u8]) -> Result<Vec<u8>, String> {
@@ -401,7 +442,7 @@ impl Repairer {
         let rest = String::from_utf8_lossy(&std::mem::take(&mut self.held)).into_owned();
         let end = rest.rfind("</tv>").unwrap_or(0);
         let (mut before_end, mut end_tag) = (vec![], vec![]);
-        self.text(&rest[..end], &mut before_end);
+        self.head(&rest[..end], &mut before_end);
         self.text(&rest[end..], &mut end_tag);
         let candidates = self.candidates.take().unwrap_or_default();
         Ok(Finished { before_end, end_tag, candidates, summary: self.summary })
@@ -421,10 +462,30 @@ impl Repairer {
         if self.keep_titles || self.candidates.is_some() {
             self.learn_names(head);
         }
-        self.text(head, out);
+        self.head(head, out);
+        let (mut hidden, mut number) = (false, None);
+        if let Some(numbers) = &self.numbers {
+            match numbers.of(&attribute(listing, "channel").unwrap_or_default()) {
+                Change::Keep => {}
+                Change::To(to) => number = Some(to.to_string()),
+                Change::Drop => hidden = true,
+            }
+        }
+        let renumbered = |xml: &str| match &number {
+            Some(to) => set_attribute(xml, "channel", to),
+            None => xml.to_string(),
+        };
+        let fixed = repair(listing);
+        // A hidden channel may have a game its name doesn't mention yet, so look for events first.
+        if fixed.as_ref().is_some_and(|f| f.after[SPORTS]) {
+            self.note_if_event(listing);
+        }
+        if hidden {
+            return;
+        }
         self.summary.listings += 1;
-        let Some(fixed) = repair(listing) else {
-            return self.text(listing, out);
+        let Some(fixed) = fixed else {
+            return self.text(&renumbered(listing), out);
         };
         for i in 0..4 {
             self.summary.before[i] += fixed.before[i] as usize;
@@ -433,10 +494,7 @@ impl Repairer {
         if self.keep_titles && fixed.after.contains(&true) {
             self.note_if_on_now(listing, &fixed);
         }
-        if fixed.after[SPORTS] {
-            self.note_if_event(listing);
-        }
-        self.text(&fixed.xml, out);
+        self.text(&renumbered(&fixed.xml), out);
     }
 
     fn note_if_event(&mut self, listing: &str) {
@@ -684,6 +742,45 @@ mod tests {
             [("/output/epg", true), ("/output/epg/Family/", true), ("/output/epgx", false), ("/output/epg/a/b", false)]
         {
             assert_eq!(is_guide(path), ok, "{path}");
+        }
+    }
+
+    #[test]
+    fn channels_are_renumbered_in_pieces_of_any_size() {
+        let channel = |old: &str, new: &str, hidden: bool| crate::order::Channel {
+            id: old.into(),
+            name: old.into(),
+            old: old.into(),
+            number: new.into(),
+            hidden,
+            section: None,
+        };
+        let show = |id: &str| {
+            format!(
+                "<programme start=\"20270105010000 +0000\" stop=\"20270105030000 +0000\" channel=\"{id}\"><title>T{id}</title></programme>\n"
+            )
+        };
+        let station = |id: &str| format!("<channel id=\"{id}\"><display-name>C{id}</display-name></channel>\n");
+        // 1 and 2 trade places, 3 is hidden, 4 is only in the guide, and 5 is too, with 6's new number.
+        let ids = ["1", "2", "3", "4", "5", "6"];
+        let guide = format!("<tv>\n{}{}</tv>", ids.map(station).concat(), ids.map(show).concat());
+        let channels =
+            [channel("1", "2", false), channel("2", "1", false), channel("3", "3", true), channel("6", "5", false)];
+        for size in [1, 7, 100_000] {
+            let mut r = Repairer::new(false, false, "http://a", "http://a").renumber(Some(Renumber::new(&channels)));
+            let mut out = vec![];
+            for piece in guide.as_bytes().chunks(size) {
+                out.extend(r.push(piece).unwrap());
+            }
+            let end = r.finish().unwrap();
+            out.extend(end.before_end);
+            out.extend(end.end_tag);
+            let out = String::from_utf8(out).unwrap();
+            for (new, old) in [("2", "1"), ("1", "2"), ("4", "4"), ("5", "6")] {
+                assert!(out.contains(&format!("<channel id=\"{new}\"><display-name>C{old}<")), "{out}");
+                assert!(out.contains(&format!("channel=\"{new}\"><title>T{old}<")), "{out}");
+            }
+            assert_eq!((out.matches("<channel ").count(), out.matches("<programme ").count()), (4, 4), "{out}");
         }
     }
 }

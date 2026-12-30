@@ -1,0 +1,634 @@
+//! Puts channels in the order of a cable lineup, and gives each one a number that stays its own.
+//!
+//! A new channel goes on the next open number in its section, so adding, renaming, or
+//! removing one never moves the others. Jellyfin ties favorites and recordings to the number.
+
+use crate::config::Config;
+use crate::events::Row;
+use crate::listing::{Listing, norm};
+use crate::matcher::{COPY_WORDS, matchup, nothing_on};
+use crate::teams;
+use chrono::{Duration, NaiveDate, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
+/// Channels numbered this high keep the number they have in Dispatcharr.
+pub const KEPT_FROM: u32 = 1000;
+/// Where channels go once their section and "Not Sorted" are both full.
+const EXTRA: std::ops::RangeInclusive<u32> = 9000..=9999;
+/// How long a channel that's gone keeps its number.
+const HELD_DAYS: i64 = 60;
+
+pub struct Section {
+    pub name: &'static str,
+    pub first: u32,
+    pub last: u32,
+    /// Channels in order. A name covers everything that starts with it, unless it starts with "=".
+    channels: &'static str,
+}
+
+/// Below 60 is left for the viewer's own stations, which only they can name.
+pub const SECTIONS: &[Section] = &[
+    Section {
+        name: "Locals",
+        first: 60,
+        last: 99,
+        channels: "=nbc|=cbs|=abc|=fox|=cw|=the cw|=pbs|=mynetworktv|=telemundo|=univision",
+    },
+    Section {
+        name: "National Sports",
+        first: 100,
+        last: 199,
+        channels: "espn|espnews|espnu|espn8|fs1|fox sports 1|fs2|fox sports 2|cbs sports network|nbc sports now|=nbc sports|sec network|\
+            acc network|acc extra|big ten network|btn|big 12|pac 12|longhorn network|nfl network|nfl channel|nfl redzone|nfl|\
+            nba tv|nba|mlb network|mlb|nhl network|nhl|golf channel|golfpass|golf|tennis channel|nascar|racer|mav tv|\
+            motorsport|ufc|wwe|cbs sports golazo|fox soccer plus|fubo sports|fanduel tv|afn sports|pickleball|billiard|\
+            stadium|outdoor channel|pursuit channel|sportsman channel|world fishing network|spectrum sports",
+    },
+    Section {
+        name: "News and Weather",
+        first: 200,
+        last: 299,
+        channels: "fox news|cnn|ms now|msnbc|hln|cnbc|fox business|bloomberg|newsmax|news nation|newsnation|bbc news|\
+            nbc news|abc news|cbs news|fox live now|livenow|scripps news|one american news|oan|blaze tv|the first|\
+            spectrum news|news 12|c span|cspan|i24|sky news|al jazeera|the weather channel|fox weather|accuweather|weathernation",
+    },
+    Section {
+        name: "Entertainment",
+        first: 300,
+        last: 399,
+        channels: "tnt|tbs|trutv|tru tv|usa network|=usa|fx|fxx|amc|amc plus|a and e|=ae|bravo|syfy|paramount|comedy central|=e|\
+            e entertainment|oxygen|hallmark|lifetime|=own|oprah winfrey network|tv land|=pop|=pop tv|=bet|bet her|tv one|bounce|\
+            bbc america|=ion|ion television|ion plus|ion mystery|we tv|metv|me tv|antenna tv|cozi tv|rewind tv|heroes and icons|=ifc|sundance|\
+            reelz|court tv|crime and investigation|id investigation|investigation discovery|true crime|start tv|charge|comet|\
+            game show|buzzr|gsn|always funny|comedy tv|comedy dynamics|laff|family guy|=cops|dabl|catchy comedy|getv|get tv|\
+            grit|insp|great american family|up tv|uptv|adult swim|vice",
+    },
+    Section {
+        name: "Home and Learning",
+        first: 400,
+        last: 499,
+        channels: "hgtv|food network|cooking channel|magnolia|tlc|discovery channel|=discovery|discovery family|discovery life|\
+            discovery turbo|=history|history channel|national geographic|nat geo|animal planet|love nature|travel channel|\
+            destination america|=fyi|motortrend|motor trend|science channel|=science|american heroes|ahc|smithsonian|military history|\
+            tastemade|=create|qvc|hsn",
+    },
+    Section {
+        name: "Kids and Family",
+        first: 500,
+        last: 599,
+        channels: "disney channel|disney xd|disney jr|disney junior|=disney|bluey|freeform|cartoon network|nickelodeon|nick jr|\
+            teen nick|teennick|nick toons|nicktoons|=nick|pbs kids|boomerang|metv toons|baby first|baby tv|babyfirst|babytv|\
+            3abn kids|universal kids|sprout|qubo|kidoodle|kartoon",
+    },
+    Section {
+        name: "Movies and Premiums",
+        first: 600,
+        last: 699,
+        channels: "hbo|cinemax|showtime|shoxbet|sho x bet|starz|starz encore|encore|mgm plus|epix|=tcm|turner classic movies|fx movie|fxm|\
+            hallmark movies|hallmark mystery|lifetime movie|lmn|screenpix|amazon movies|the movies|movieplex|indieplex|retroplex|\
+            sony movie|the movie channel|=tmc|flix|hdnet movies|adam sandler|sports movies|pure flix|sky cinema",
+    },
+    Section {
+        name: "Music and Faith",
+        first: 700,
+        last: 799,
+        channels: "mtv|vh1|cmt|fuse|axs tv|revolt|bet jams|bet soul|vevo|stingray|bet gospel|the victory channel|tbn|ewtn|daystar|\
+            hillsong|god tv|3abn|the word network",
+    },
+    Section {
+        name: "Regional Sports",
+        first: 800,
+        last: 899,
+        channels: "sportsnet pittsburgh|nesn|chicago sports network|nbc sports boston|nbc sports|yes network|msg|sportsnet new york|sny|monumental|\
+            marquee|space city|masn|sportsnet la|spectrum sportsnet|altitude|fanduel sports|bally sports|root sports|rock entertainment|\
+            victory plus",
+    },
+    Section {
+        name: "Canadian, UK, and Spanish Sports",
+        first: 900,
+        last: 949,
+        channels: "tsn|rds|sportsnet|sky sports|tnt sports|bt sport|premier sports|viaplay|dazn|eurosport|willow|bein|\
+            espn deportes|fox deportes|tudn|universo",
+    },
+    Section { name: "Not Sorted", first: 950, last: 999, channels: "" },
+];
+pub const NOT_SORTED: usize = SECTIONS.len() - 1;
+const LOCALS: usize = 0;
+const REGIONAL: usize = 8;
+
+/// A name, whether it has to match completely, its section, and its place there.
+type Known = HashMap<&'static str, (bool, usize, usize)>;
+
+static KNOWN: LazyLock<Known> = LazyLock::new(|| {
+    let mut known = Known::new();
+    for (s, section) in SECTIONS.iter().enumerate() {
+        for (place, name) in section.channels.split('|').map(str::trim).filter(|n| !n.is_empty()).enumerate() {
+            let whole = name.starts_with('=');
+            known.insert(name.trim_start_matches('='), (whole, s, place));
+        }
+    }
+    known
+});
+
+/// Its place in the section, then the network's main channel before its West Coast feed and its others.
+type Spot = (usize, u8);
+const LAST: Spot = (usize::MAX, 0);
+
+/// The section a channel belongs in, and where it goes there.
+pub fn section_of(channel: &str) -> (usize, Spot) {
+    static STATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:us\s*[:|-]\s*)?(?:cbs|nbc|abc|fox|(?:the )?cw|pbs|ion|mynetworktv|mytv|telemundo|univision)\s*[(\[]").unwrap()
+    });
+    static FEED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(east|west|us|usa|uk|canada|hdr)\b").unwrap());
+    if STATION.is_match(channel) {
+        return (LOCALS, LAST);
+    }
+    // "AMC+" and "AMC" are two channels.
+    let full = norm(&channel.replace('+', " plus "));
+    let name = COPY_WORDS.replace_all(&full, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let plain = FEED.replace_all(&name, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    for name in [&name, &plain].map(String::as_str) {
+        let words: Vec<&str> = name.split(' ').collect();
+        for n in (1..=words.len()).rev() {
+            if let Some((whole, section, place)) = KNOWN.get(words[..n].join(" ").as_str())
+                && (!whole || n == words.len())
+            {
+                let feed = match () {
+                    () if name == words[..n].join(" ") => 0,
+                    () if plain != words[..n].join(" ") => 3,
+                    () if full.split(' ').any(|w| w == "west") => 1,
+                    () => 2,
+                };
+                return (*section, (*place, feed));
+            }
+        }
+    }
+    let item = Listing { title: channel.to_string(), ..Default::default() };
+    if teams::INDEX.contains_key(plain.as_str()) || matchup(&item).is_some() {
+        return (REGIONAL, LAST);
+    }
+    // A name it doesn't know may still say what it is.
+    let says = |list: &[&str]| plain.split(' ').any(|w| list.contains(&w));
+    let section = if says(&["sports", "sport", "racing", "football", "soccer"]) {
+        1
+    } else if says(&["news", "weather"]) {
+        2
+    } else if says(&["movie", "movies", "cinema", "film", "films"]) {
+        6
+    } else if says(&["kids", "cartoon", "cartoons", "toons", "baby", "junior"]) {
+        5
+    } else if says(&["music", "gospel", "church", "faith", "christian", "catholic"]) {
+        7
+    } else {
+        NOT_SORTED
+    };
+    (section, LAST)
+}
+
+/// Dividers like "### SPORTS ###", and game channels waiting for a game.
+pub fn is_empty(channel: &str) -> bool {
+    static DIVIDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\p{L}\p{N}]{2,}.*[^\p{L}\p{N}]{2,}$").unwrap());
+    static SLOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^((ppv|pay per view|live|special) )*events? \d+$").unwrap());
+    let name = channel.trim();
+    DIVIDER.is_match(name)
+        || name.ends_with(':')
+        || SLOT.is_match(&norm(name))
+        || nothing_on(&Listing { channel: name.to_string(), ..Default::default() })
+}
+
+fn is_backup(channel: &str) -> bool {
+    norm(channel).split(' ').any(|w| matches!(w, "backup" | "bkup"))
+}
+
+/// A number given to a channel. No two channels in the file share one, which limits its size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Place {
+    number: u32,
+    name: String,
+    pinned: bool,
+    seen: NaiveDate,
+}
+type Places = BTreeMap<String, Place>;
+
+/// One channel as Jellyfin gets it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub old: String,
+    pub number: String,
+    pub hidden: bool,
+    /// None for a channel that keeps its own number.
+    pub section: Option<usize>,
+}
+
+pub struct Order {
+    file: PathBuf,
+    places: Mutex<Places>,
+}
+
+impl Order {
+    pub fn load(cfg: &Config) -> Self {
+        let file = PathBuf::from(&cfg.data_dir).join("channels.json");
+        let places = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                log::error!("couldn't read the saved channel numbers, so they start over: {e}");
+                Places::new()
+            }),
+            Err(_) => Places::new(),
+        };
+        Self { file, places: Mutex::new(places) }
+    }
+
+    /// Numbers for every channel, remembered for next time.
+    pub fn apply(&self, cfg: &Config, lineup: &[Row]) -> Vec<Channel> {
+        let mut places = self.places.lock().unwrap();
+        let before = places.clone();
+        let channels = arrange(cfg, lineup, &mut places, Utc::now().date_naive());
+        if *places != before {
+            let part = self.file.with_extension("part");
+            let saved = serde_json::to_vec_pretty(&*places)
+                .map_err(std::io::Error::other)
+                .and_then(|b| std::fs::write(&part, b))
+                .and_then(|()| std::fs::rename(&part, &self.file));
+            if let Err(e) = saved {
+                log::error!("couldn't save the channel numbers, so they may change after a restart: {e}");
+            }
+        }
+        channels
+    }
+
+    /// The same, without remembering anything.
+    pub fn preview(&self, cfg: &Config, lineup: &[Row]) -> Vec<Channel> {
+        arrange(cfg, lineup, &mut self.places.lock().unwrap().clone(), Utc::now().date_naive())
+    }
+}
+
+/// Every channel as Dispatcharr has it.
+pub fn unchanged(lineup: &[Row]) -> Vec<Channel> {
+    let same = |(old, id, name): &Row| Channel {
+        id: id.clone(),
+        name: name.clone(),
+        old: old.clone(),
+        number: old.clone(),
+        hidden: false,
+        section: None,
+    };
+    lineup.iter().map(same).collect()
+}
+
+fn arrange(cfg: &Config, lineup: &[Row], places: &mut Places, today: NaiveDate) -> Vec<Channel> {
+    let hidden: Vec<bool> = lineup.iter().map(|(_, _, name)| cfg.hide_empty && is_empty(name)).collect();
+    if cfg.channel_order {
+        number_channels(cfg, lineup, &hidden, places, today);
+    }
+    lineup
+        .iter()
+        .zip(hidden)
+        .map(|((old, id, name), hidden)| {
+            let place = places.get(id).filter(|_| cfg.channel_order);
+            Channel {
+                id: id.clone(),
+                name: name.clone(),
+                old: old.clone(),
+                number: place.map_or_else(|| old.clone(), |p| p.number.to_string()),
+                hidden,
+                section: place.map(|p| {
+                    let own = SECTIONS.iter().position(|s| (s.first..=s.last).contains(&p.number));
+                    own.unwrap_or(if p.number < KEPT_FROM { LOCALS } else { NOT_SORTED })
+                }),
+            }
+        })
+        .collect()
+}
+
+fn number_channels(cfg: &Config, lineup: &[Row], hidden: &[bool], places: &mut Places, today: NaiveDate) {
+    let here: HashSet<&str> = lineup.iter().map(|(_, id, _)| id.as_str()).collect();
+
+    // The viewer's own choices come first. Whoever had that number gets another.
+    let mut pinned: HashSet<&str> = HashSet::new();
+    for (number, wanted) in &cfg.channel_numbers {
+        let found = lineup.iter().find(|(_, id, name)| norm(name) == *wanted && !pinned.contains(id.as_str()));
+        if let Some((_, id, name)) = found {
+            places.retain(|other, p| p.number != *number || other == id);
+            places.insert(id.clone(), Place { number: *number, name: name.clone(), pinned: true, seen: today });
+            pinned.insert(id);
+        } else if let Some((_, id, _)) =
+            lineup.iter().find(|(_, id, _)| places.get(id).is_some_and(|p| p.pinned && p.number == *number))
+        {
+            // The channel was renamed since the viewer chose its number.
+            pinned.insert(id);
+        }
+    }
+    places.retain(|id, p| !p.pinned || pinned.contains(id.as_str()) || !here.contains(id.as_str()));
+    places.retain(|_, p| today - p.seen <= Duration::days(HELD_DAYS));
+
+    let keeps =
+        |old: &str, id: &str| !pinned.contains(id) && old.parse::<f64>().is_ok_and(|n| n >= f64::from(KEPT_FROM));
+    let kept: HashSet<u32> =
+        lineup.iter().filter(|(old, id, _)| keeps(old, id)).filter_map(|(old, ..)| old.parse().ok()).collect();
+    places.retain(|_, p| !kept.contains(&p.number));
+
+    let mut gone: HashMap<String, String> = places
+        .iter()
+        .filter(|(id, p)| !p.pinned && !here.contains(id.as_str()))
+        .map(|(id, p)| (norm(&p.name), id.clone()))
+        .collect();
+
+    let mut new = vec![];
+    for (i, (old, id, name)) in lineup.iter().enumerate() {
+        if keeps(old, id) {
+            places.remove(id);
+            continue;
+        }
+        // Dispatcharr may have made the channel again, with the same name and a new ID.
+        if !places.contains_key(id)
+            && !hidden[i]
+            && let Some(place) = gone.remove(&norm(name)).and_then(|gone| places.remove(&gone))
+        {
+            places.insert(id.clone(), place);
+        }
+        match places.get_mut(id) {
+            Some(p) => {
+                p.name.clone_from(name);
+                p.seen = today;
+            }
+            None if hidden[i] => {}
+            None => {
+                let (section, place) = section_of(name);
+                new.push(((section, is_backup(name), place, i), id, name));
+            }
+        }
+    }
+    new.sort();
+
+    let events: HashSet<u32> = (0..cfg.event_channels).filter_map(|s| cfg.event_number(s).parse().ok()).collect();
+    for ((section, ..), id, name) in new {
+        let number = open_number(section, places, &events, &here)
+            .or_else(|| open_number(NOT_SORTED, places, &events, &here))
+            .or_else(|| {
+                let used: HashSet<u32> = places.values().map(|p| p.number).chain(events.iter().copied()).collect();
+                EXTRA.into_iter().find(|n| !used.contains(n) && !kept.contains(n))
+            });
+        let Some(number) = number else {
+            log::warn!("{name} keeps its own number, because there are none left to give");
+            continue;
+        };
+        places.insert(id.clone(), Place { number, name: name.clone(), pinned: false, seen: today });
+    }
+}
+
+/// The number after the last one in use, so a gap is only filled once the section is full.
+fn open_number(section: usize, places: &mut Places, events: &HashSet<u32>, here: &HashSet<&str>) -> Option<u32> {
+    let s = &SECTIONS[section];
+    let used: HashSet<u32> = places.values().map(|p| p.number).chain(events.iter().copied()).collect();
+    let next = (s.first..=s.last).filter(|n| used.contains(n)).max().map_or(s.first, |n| n + 1);
+    if let Some(n) = (next..=s.last).chain(s.first..=s.last).find(|n| !used.contains(n)) {
+        return Some(n);
+    }
+    // Full, so take the number of whichever missing channel has been gone longest.
+    let gone = places
+        .iter()
+        .filter(|(id, p)| (s.first..=s.last).contains(&p.number) && !here.contains(id.as_str()))
+        .min_by_key(|(_, p)| (p.seen, p.number))
+        .map(|(id, _)| id.clone())?;
+    places.remove(&gone).map(|p| p.number)
+}
+
+/// How the guide's channel numbers change, to match the lineup.
+#[derive(Debug, Default)]
+pub struct Renumber {
+    /// None for a hidden channel.
+    changes: HashMap<String, Option<String>>,
+    used: HashSet<String>,
+}
+
+pub enum Change<'a> {
+    Keep,
+    To(&'a str),
+    Drop,
+}
+
+impl Renumber {
+    pub fn new(channels: &[Channel]) -> Self {
+        let mut out = Self::default();
+        for c in channels {
+            let to = (!c.hidden).then(|| c.number.clone());
+            out.used.extend(to.clone());
+            out.changes.entry(c.old.clone()).or_insert(to);
+        }
+        out
+    }
+
+    pub fn of(&self, id: &str) -> Change<'_> {
+        match self.changes.get(id) {
+            Some(Some(to)) if to == id => Change::Keep,
+            Some(Some(to)) => Change::To(to),
+            Some(None) => Change::Drop,
+            // It isn't in the lineup, and another channel has this number now.
+            None if self.used.contains(id) => Change::Drop,
+            None => Change::Keep,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(vars: &[(&str, &str)]) -> Config {
+        Config::from_lookup(|n| {
+            let given = vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+            given.or(match n {
+                "DISPATCHARR_URL" => Some("http://tv".into()),
+                "CHANNEL_ORDER" | "HIDE_EMPTY" => Some("true".into()),
+                _ => None,
+            })
+        })
+        .unwrap()
+    }
+
+    fn day(n: i64) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + Duration::days(n)
+    }
+
+    /// Channels with an ID made from the name, unless one is given as "id|name".
+    fn rows(names: &[&str]) -> Vec<Row> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let (id, name) = n.split_once('|').unwrap_or((n, n));
+                ((i + 1).to_string(), id.to_string(), name.to_string())
+            })
+            .collect()
+    }
+
+    fn numbers(channels: &[Channel]) -> Vec<(&str, &str)> {
+        channels.iter().map(|c| (c.name.as_str(), if c.hidden { "hidden" } else { c.number.as_str() })).collect()
+    }
+
+    #[test]
+    fn channels_go_in_their_sections() {
+        let names = [
+            "### NETWORKS ###",
+            "HBO West",
+            "TBS",
+            "CNN",
+            "ESPN (Backup)",
+            "ESPN 2",
+            "TNT Sports 1",
+            "TNT",
+            "NBC [Springfield] 1080p",
+            "Something Odd",
+            "Bluey 24/7",
+            "AMC+",
+            "Sportsnet Pittsburgh",
+            "Sportsnet One",
+            "Hallmark Movies & Mysteries",
+            "Hallmark",
+            "Boston Bruins",
+        ];
+        let got = arrange(&cfg(&[]), &rows(&names), &mut Places::new(), day(0));
+        assert_eq!(
+            numbers(&got),
+            [
+                ("### NETWORKS ###", "hidden"),
+                ("HBO West", "600"),
+                ("TBS", "301"),
+                ("CNN", "200"),
+                ("ESPN (Backup)", "101"),
+                ("ESPN 2", "100"),
+                ("TNT Sports 1", "901"),
+                ("TNT", "300"),
+                ("NBC [Springfield] 1080p", "60"),
+                ("Something Odd", "950"),
+                ("Bluey 24/7", "500"),
+                ("AMC+", "302"),
+                ("Sportsnet Pittsburgh", "800"),
+                ("Sportsnet One", "900"),
+                ("Hallmark Movies & Mysteries", "601"),
+                ("Hallmark", "303"),
+                ("Boston Bruins", "801"),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_else_moves_when_channels_change() {
+        let (c, mut places) = (cfg(&[]), Places::new());
+        arrange(&c, &rows(&["TNT", "TBS", "FX"]), &mut places, day(0));
+        // One is added first in the list, one is gone, and one has a new name.
+        let got = arrange(&c, &rows(&["USA Network", "FX|FX HD (US)", "TNT"]), &mut places, day(1));
+        assert_eq!(numbers(&got), [("USA Network", "303"), ("FX HD (US)", "302"), ("TNT", "300")]);
+        // It comes back, made again with another ID.
+        let got = arrange(&c, &rows(&["new-id|TBS", "TNT"]), &mut places, day(30));
+        assert_eq!(numbers(&got), [("TBS", "301"), ("TNT", "300")]);
+        // A renamed channel stays put even if the name fits somewhere else.
+        let got = arrange(&c, &rows(&["TNT|CNN"]), &mut places, day(31));
+        assert_eq!(numbers(&got), [("CNN", "300")]);
+        // After long enough, a missing channel's number is let go.
+        arrange(&c, &rows(&["TNT"]), &mut places, day(200));
+        assert_eq!(places.len(), 1);
+    }
+
+    #[test]
+    fn chosen_numbers_win() {
+        let mut places = Places::new();
+        let names = ["TNT", "FOX (Springfield)", "TBS"];
+        arrange(&cfg(&[]), &rows(&names), &mut places, day(0));
+        let chosen = cfg(&[("CHANNEL_NUMBERS", "8=FOX (Springfield), 300 = tbs")]);
+        let got = arrange(&chosen, &rows(&names), &mut places, day(0));
+        assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield)", "8"), ("TBS", "300")]);
+        assert_eq!(got[1].section, Some(LOCALS));
+        // It keeps the number through a new name.
+        let renamed = ["TNT", "FOX (Springfield)|FOX (Springfield) FHD", "TBS"];
+        let got = arrange(&chosen, &rows(&renamed), &mut places, day(0));
+        assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield) FHD", "8"), ("TBS", "300")]);
+        // Without the setting, only those two move back.
+        let got = arrange(&cfg(&[]), &rows(&names), &mut places, day(0));
+        assert_eq!(numbers(&got), [("TNT", "301"), ("FOX (Springfield)", "60"), ("TBS", "302")]);
+    }
+
+    #[test]
+    fn high_numbers_are_kept() {
+        let lineup = vec![
+            ("1000".to_string(), "a".to_string(), "MLB Network".to_string()),
+            ("2019".to_string(), "b".to_string(), "FOX (Springfield)".to_string()),
+            ("1001".to_string(), "c".to_string(), "MLB 01: No Game Today".to_string()),
+        ];
+        let got = arrange(&cfg(&[("CHANNEL_NUMBERS", "8=FOX (Springfield)")]), &lineup, &mut Places::new(), day(0));
+        assert_eq!(numbers(&got).iter().map(|n| n.1).collect::<Vec<_>>(), ["1000", "8", "hidden"]);
+        assert_eq!(got[0].section, None);
+    }
+
+    #[test]
+    fn a_full_section_never_spills_into_another() {
+        let many = |id: &str, count: usize| -> Vec<Row> {
+            (0..count).map(|i| ("5".into(), format!("{id}{i}"), format!("Mystery {id} {i}"))).collect()
+        };
+        let mut lineup = many("a", 200);
+        lineup.push(("9000".into(), "kept".into(), "MLB 01: Boston Red Sox".into()));
+        let mut places = Places::new();
+        let got = arrange(&cfg(&[]), &lineup, &mut places, day(0));
+        assert_eq!((got[49].number.as_str(), got[50].number.as_str()), ("999", "9001"));
+        assert_eq!(got[50].section, Some(NOT_SORTED));
+        assert_eq!(got.iter().map(|c| &c.number).collect::<HashSet<_>>().len(), 201);
+        // New channels every day, each gone the next. The file still can't outgrow the numbers.
+        for n in 1..=30 {
+            arrange(&cfg(&[]), &many(&format!("b{n}-"), 200), &mut places, day(n));
+        }
+        let numbers: HashSet<u32> = places.values().map(|p| p.number).collect();
+        assert_eq!(numbers.len(), places.len());
+        assert!(places.len() <= 1050, "{}", places.len());
+    }
+
+    #[test]
+    fn event_channels_keep_their_numbers() {
+        let c = cfg(&[("EVENT_CHANNELS", "3"), ("EVENT_FIRST_NUMBER", "300")]);
+        let got = arrange(&c, &rows(&["TNT"]), &mut Places::new(), day(0));
+        assert_eq!(numbers(&got), [("TNT", "303")]);
+    }
+
+    #[test]
+    fn empty_channels() {
+        for name in [
+            "### LOCAL NETWORKS ###",
+            "###### PPV EVENT ⁽ᴮᴷ⁾ ######",
+            "MLB 01: No Game Today",
+            "NHL VIAPLAY 07: No Game Today",
+            "PPV EVENT 02",
+            "UFC 03:",
+        ] {
+            assert!(is_empty(name), "{name}");
+        }
+        for name in [
+            "🔥 Miami @ Utah",
+            "PPV EVENT 01: Tulsa Shootout (12.30 9:00 AM ET)",
+            "TSN 1",
+            "ESPN 8 The Ocho",
+            "NFL Replay 3",
+            "E!",
+            "MGM+",
+            "Sky Sports +",
+            "Sportsnet Event ᵁᴴᴰ",
+            "Celtics @ Bulls (Backup)",
+        ] {
+            assert!(!is_empty(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn off_changes_nothing() {
+        let c = cfg(&[("CHANNEL_ORDER", "false"), ("HIDE_EMPTY", "false")]);
+        let mut places = Places::new();
+        let got = arrange(&c, &rows(&["### A ###", "TNT"]), &mut places, day(0));
+        assert_eq!(numbers(&got), [("### A ###", "1"), ("TNT", "2")]);
+        assert!(places.is_empty());
+    }
+}

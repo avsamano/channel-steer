@@ -52,6 +52,6 @@ An event channel opens up to 30 minutes before the game, and for an hour after i
 
 ## Channel Numbers
 
-Event channels are numbered 0.01, 0.02, and so on, which puts them above channel 1 without using any of your numbers. To use others, set `EVENT_FIRST_NUMBER`. With `900`, they're 900, 901, and up. An event channel whose number a real channel already has is left out.
+Event channels are numbered 0.01, 0.02, and so on, which puts them above channel 1 without using any of your numbers. To use others, set `EVENT_FIRST_NUMBER`. [Channel Order](channels.md) never gives their numbers to a real channel. With `900`, they're 900, 901, and up. An event channel whose number a real channel already has is left out.
 
 Choose the numbers before anyone makes these channels favorites. Jellyfin treats a channel with a new number as a new channel.

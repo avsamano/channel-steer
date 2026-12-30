@@ -64,7 +64,7 @@ The container's log should show three lines starting with `check:` that end in `
 5. Open `http://my-server:9292/` to see its decisions as people watch. Highlighted rows are matches.
 6. When the matches look right, set `MODE` to `steer` and recreate the container.
 
-To fill in Jellyfin's Movies, Sports, Kids, and News rows, see [The Guide Repair](guide.md). To list each live game once at the top of the guide, see [Event Channels](events.md).
+To fill in Jellyfin's Movies, Sports, Kids, and News rows, see [The Guide Repair](guide.md). To list each live game once at the top of the guide, see [Event Channels](events.md). To sort the channels like a cable lineup, see [Channel Order](channels.md).
 
 If the tuner address includes a channel profile, like `/hdhr/Family`, set `LINEUP_PATH` to `/hdhr/Family/lineup.json`.
 
@@ -97,6 +97,7 @@ Most setups only need the first two settings above. [Settings](settings.md) list
 | --- | --- |
 | The decision log in `/data` | About 10 MB, in two files |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
+| The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Recordings for the video check | A few MB, deleted after each check |
 | The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
 

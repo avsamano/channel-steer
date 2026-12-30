@@ -45,9 +45,13 @@ RAW_GUIDE = [
     ("Channel 7", "Evening Report \u1d3a\u1d49\u02b7", "The day's headlines. (news) - 2027-01-03"),
     ("Home Channel", "House Hunters - A Cabin in the Woods", "They want a view. (Reality) - 2019-03-01"),
 ]
+# Names for the channel order picture. The cities are made up.
+ORDER = ["### NETWORKS ###", "TNT", "ESPN 2", "NBC (Springfield)", "CNN", "ESPN", "HGTV", "TBS", "PBS", "The Mystery Channel",
+         "Cartoon Network", "ABC (Springfield)", "HBO", "NBA 07: No Game Today", "HBO West", "MTV", "PPV EVENT 02"]
 IDS = [f"0000000a-0000-4000-8000-0000000000{i:02}" for i in range(len(GUIDE))]
 NOW = datetime.now(timezone.utc)
 playing = ["Sports One", "Comedy East"]
+showing_order = False
 
 
 def program(i):
@@ -83,6 +87,9 @@ class Fake(BaseHTTPRequestHandler):
         base = f"http://{self.headers['Host']}"
         if self.path == "/output/epg":
             self.answer_guide()
+        elif self.path == "/hdhr/lineup.json" and showing_order:
+            self.answer([{"GuideNumber": str(i + 1), "GuideName": name,
+                          "URL": f"{base}/proxy/ts/stream/0000000b-0000-4000-8000-0000000000{i:02}"} for i, name in enumerate(ORDER)])
         elif self.path == "/hdhr/lineup.json":
             self.answer([{"GuideName": g[0], "URL": f"{base}/proxy/ts/stream/{i}"} for g, i in zip(GUIDE, IDS)])
         elif self.path == "/proxy/ts/status":
@@ -99,12 +106,14 @@ class Fake(BaseHTTPRequestHandler):
 
 
 def main():
+    global showing_order
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     at = "http://127.0.0.1:9797"
     with tempfile.TemporaryDirectory() as data:
         env = {**os.environ, "DISPATCHARR_URL": f"http://127.0.0.1:{server.server_port}", "MODE": "steer",
-               "EVENT_CHANNELS": "10", "PORT": "9797", "DATA_DIR": data}
+               "EVENT_CHANNELS": "10", "PORT": "9797", "DATA_DIR": data,
+               "CHANNEL_ORDER": "true", "HIDE_EMPTY": "true", "CHANNEL_NUMBERS": "4=NBC (Springfield),7=ABC (Springfield),11=PBS"}
         app = subprocess.Popen([ROOT / "target/release/channel-steer"], env=env)
         try:
             for _ in range(50):
@@ -121,7 +130,9 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
                 page = browser.new_page(viewport={"width": 1000, "height": 400}, device_scale_factor=2)
-                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide"), ("/events", "events")):
+                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide"), ("/events", "events"),
+                                   ("/channels", "channels")):
+                    showing_order = name == "channels"
                     page.goto(at + path)
                     # The same times every run, so a picture only changes when the page does.
                     page.evaluate("""document.querySelectorAll('time').forEach(

@@ -167,6 +167,7 @@ impl Rig {
         let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
         let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker));
         let schedule = channel_steer::events::Schedule::load(&cfg);
+        let order = channel_steer::order::Order::load(&cfg);
         let at = serve(router(Arc::new(App {
             cfg,
             api,
@@ -174,6 +175,7 @@ impl Rig {
             scanning: Default::default(),
             repaired: Default::default(),
             schedule,
+            order,
         })))
         .await;
         Self { at, fake: fake_state, steerer }
@@ -428,4 +430,48 @@ async fn event_channels_are_off_unless_asked_for() {
     assert!(!r.text("/hdhr/lineup.json").await.contains("Live Event"));
     assert!(!r.text("/output/epg?games").await.contains("Live Event"));
     assert!(r.text("/events").await.contains("Event channels are off"));
+}
+
+#[tokio::test]
+async fn channels_in_order_with_a_guide_to_match() {
+    let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("CHANNEL_NUMBERS", "8=Sky"), ("EVENT_CHANNELS", "1")]).await;
+    let lineup: Vec<Value> = serde_json::from_str(&r.text("/hdhr/lineup.json").await).unwrap();
+    let got: Vec<(&str, &str)> =
+        lineup.iter().map(|c| (c["GuideNumber"].as_str().unwrap(), c["GuideName"].as_str().unwrap())).collect();
+    let want = [
+        ("0.01", "Live Event 1"),
+        ("8", "SKY"),
+        ("60", "CW"),
+        ("100", "ESPN"),
+        ("300", "TBS"),
+        ("400", "HGTV"),
+        ("900", "TSN"),
+        ("950", "NFLN"),
+    ];
+    assert_eq!(got, want);
+    let guide = r.text("/output/epg?games").await;
+    for (id, name) in [("100", "ESPN"), ("8", "SKY"), ("900", "TSN")] {
+        assert!(guide.contains(&format!("<channel id=\"{id}\"><display-name>{name}<")), "{guide}");
+        assert!(guide.contains(&format!("channel=\"{id}\"><title>")), "{guide}");
+    }
+    assert!(!["1", "2", "3"].iter().any(|n| guide.contains(&format!("channel=\"{n}\""))), "{guide}");
+    // Steering and the event channels work as before.
+    assert_eq!(r.open(0).await, Some("ESPN"));
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "ESPN");
+    let page = r.text("/channels").await;
+    assert!(page.contains("<td>8<td>SKY<td>2</tr>") && page.contains("<h2>Locals <small>(2)</small>"), "{page}");
+    // A guide with the old numbers would be wrong, so there's none.
+    r.fake.lock().unwrap().broken = true;
+    assert_eq!(reqwest::get(format!("{}/output/epg", r.at)).await.unwrap().status(), 502);
+}
+
+#[tokio::test]
+async fn the_channels_page_is_a_preview_until_turned_on() {
+    let r = Rig::new(&[("CHANNEL_NUMBERS", "9=Nowhere")]).await;
+    let page = r.text("/channels").await;
+    assert!(page.contains("The channel order is off") && page.contains("<td>100<td>ESPN<td>1</tr>"), "{page}");
+    assert!(page.contains("No channel has the name in <code>CHANNEL_NUMBERS</code> for 9 (nowhere)."), "{page}");
+    let lineup: Vec<Value> = serde_json::from_str(&r.text("/hdhr/lineup.json").await).unwrap();
+    assert_eq!((&lineup[0]["GuideName"], &lineup[0]["GuideNumber"]), (&json!("ESPN"), &json!("1")));
 }

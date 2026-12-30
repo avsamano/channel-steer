@@ -73,6 +73,7 @@ async fn main() -> ExitCode {
         }
     };
     let schedule = channel_steer::events::Schedule::load(&cfg);
+    let order = channel_steer::order::Order::load(&cfg);
     let app = router(Arc::new(App {
         cfg,
         api,
@@ -80,6 +81,7 @@ async fn main() -> ExitCode {
         scanning: Default::default(),
         repaired: Default::default(),
         schedule,
+        order,
     }));
     let stop = async {
         let mut term =

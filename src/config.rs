@@ -2,6 +2,7 @@
 
 use crate::listing::norm;
 use crate::matcher::Rules;
+use crate::order::KEPT_FROM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -41,9 +42,20 @@ pub struct Config {
     pub event_channels: usize,
     pub event_first_number: String,
     pub favorite_teams: Vec<String>,
+    /// Put channels in sections, each with a number of its own.
+    pub channel_order: bool,
+    /// Numbers the viewer chose, with the channels' names in `norm` form.
+    pub channel_numbers: Vec<(u32, String)>,
+    /// Leave out dividers, and game channels waiting for a game.
+    pub hide_empty: bool,
 }
 
 impl Config {
+    /// True if Jellyfin gets a different lineup than Dispatcharr's.
+    pub fn changes_lineup(&self) -> bool {
+        self.channel_order || self.hide_empty
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -83,6 +95,21 @@ impl Config {
         if event_first_number.starts_with('-') || event_first_number.parse::<f64>().is_err() {
             return Err(format!("EVENT_FIRST_NUMBER must be a number, not '{event_first_number}'"));
         }
+        let mut channel_numbers: Vec<(u32, String)> = vec![];
+        for pair in text("CHANNEL_NUMBERS", "").split(',').filter(|p| !p.trim().is_empty()) {
+            let bad = || {
+                format!(
+                    "CHANNEL_NUMBERS must look like 8=FOX (My City),25=PBS, with numbers from 1 to 999. It has '{}'",
+                    pair.trim()
+                )
+            };
+            let (number, name) = pair.split_once('=').ok_or_else(bad)?;
+            let number: u32 = number.trim().parse().ok().filter(|n| (1..KEPT_FROM).contains(n)).ok_or_else(bad)?;
+            if channel_numbers.iter().any(|(n, _)| *n == number) {
+                return Err(format!("CHANNEL_NUMBERS has {number} twice"));
+            }
+            channel_numbers.push((number, norm(name)));
+        }
         Ok(Self {
             public: text("DISPATCHARR_PUBLIC_URL", &internal).trim_end_matches('/').to_string(),
             internal,
@@ -94,6 +121,9 @@ impl Config {
             event_channels: number::<usize>("EVENT_CHANNELS", text("EVENT_CHANNELS", "0"))?.min(50),
             event_first_number,
             favorite_teams: list("FAVORITE_TEAMS"),
+            channel_order: yes("CHANNEL_ORDER", "false"),
+            channel_numbers,
+            hide_empty: yes("HIDE_EMPTY", "false"),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,
@@ -156,5 +186,9 @@ mod tests {
         let e = load(&[("DISPATCHARR_URL", "http://tv"), ("PORT", "abc")]).unwrap_err();
         assert_eq!(e, "PORT must be a number, not 'abc'");
         assert!(load(&[("DISPATCHARR_URL", "http://tv"), ("MODE", "on")]).is_err());
+        for bad in ["FOX", "0=FOX", "1000=FOX", "8=FOX,8=CBS"] {
+            let e = load(&[("DISPATCHARR_URL", "http://tv"), ("CHANNEL_NUMBERS", bad)]).unwrap_err();
+            assert!(e.starts_with("CHANNEL_NUMBERS"), "{e}");
+        }
     }
 }

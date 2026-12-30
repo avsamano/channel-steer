@@ -1,0 +1,78 @@
+# Channel Order
+
+A big lineup can be hard to get around in Jellyfin, which sorts it by channel number. channel-steer can renumber the channels so they're in sections, like a cable lineup, and hide the ones with nothing on. Both are off by default, and nothing changes in Dispatcharr.
+
+## See What It Would Do
+
+Open `http://my-server:9292/channels`. It shows the number each channel would get, which ones would be hidden, and which ones it couldn't sort. This works before you turn anything on.
+
+![The Channels page, with made-up stations and networks sorted into sections](images/channels.png)
+
+## Turn It On
+
+Decide on this before anyone makes favorites or sets recordings. Jellyfin treats a channel with a new number as a new channel, so existing ones are lost.
+
+1. Point Jellyfin's tuner at channel-steer, as in [Installing](installing.md).
+2. Point Jellyfin's guide at channel-steer, as in [The Guide Repair](guide.md).
+3. Set `CHANNEL_ORDER` to `true`. To hide empty channels too, set `HIDE_EMPTY` to `true`. Recreate the container.
+4. Run the **Refresh Guide** scheduled task.
+
+Both the tuner and the guide have to come from channel-steer. If the guide comes straight from Dispatcharr, it has the old numbers, and channels show the wrong listings.
+
+To go back, set both to `false`, recreate the container, and run Refresh Guide again.
+
+## The Sections
+
+| Numbers | Section |
+| --- | --- |
+| 1 to 59 | Left open for numbers you choose |
+| 60 to 99 | Local stations, like "NBC (Springfield)" |
+| 100 to 199 | National sports |
+| 200 to 299 | News and weather |
+| 300 to 399 | Entertainment |
+| 400 to 499 | Home and learning |
+| 500 to 599 | Kids and family |
+| 600 to 699 | Movies and premiums |
+| 700 to 799 | Music and faith |
+| 800 to 899 | Regional sports |
+| 900 to 949 | Canadian, UK, and Spanish sports |
+| 950 to 999 | Channels it couldn't sort |
+
+It goes by the channel's name. The list of networks it knows is mostly American. If it doesn't know the name, a word like "sports" or "news" decides. Backup channels go at the end of their section.
+
+Channels numbered 1000 and up in Dispatcharr keep their numbers. That's a good place for groups that change every day, like one channel for each game.
+
+If a section is full, the extra channels go in 950 to 999, and then in 9000 and up.
+
+## Choose Your Own Numbers
+
+Set `CHANNEL_NUMBERS` to give a channel the number you know it by:
+
+```
+CHANNEL_NUMBERS=4=NBC (Springfield),7=ABC (Springfield),11=PBS
+```
+
+Use each channel's full name from Dispatcharr, with numbers from 1 to 999. Capital letters and punctuation don't matter. A name with a comma in it won't work. If two channels have the same name, the first one gets the number. This also works for channels numbered 1000 and up, and for ones it couldn't sort.
+
+If another channel has that number, it moves to the next open one in its section. The `/channels` page says so if a name isn't found.
+
+## When Channels Change
+
+- **A new channel** goes after the last one in its section. Nothing else moves.
+- **A renamed channel** keeps its number, even if the new name fits another section. To move it, use `CHANNEL_NUMBERS`.
+- **A channel that moves to another number in Dispatcharr** keeps the number it has here, unless it goes to 1000 or higher.
+- **A removed channel** has its number held for 60 days, in case it comes back. That includes one made again in Dispatcharr with the same name.
+
+The numbers are saved in `channels.json` in the data folder. If you delete that file, every channel gets sorted again from the start.
+
+## Which Channels Are Hidden
+
+`HIDE_EMPTY` leaves out:
+
+- Dividers, like "### SPORTS ###"
+- Channels whose name says nothing is on, like "NBA 07: No Game Today"
+- Numbered event channels with no event, like "PPV EVENT 02" and "UFC 03:"
+
+It checks each time Jellyfin refreshes its guide, so a channel comes back once its name has a game. If your provider adds games during the day, have Jellyfin refresh its guide every few hours.
+
+[Event channels](events.md) can still use a hidden channel if the guide has a game on it.

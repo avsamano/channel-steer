@@ -1,11 +1,12 @@
 //! The HTTP side: Dispatcharr's tuner files, redirects, and two status pages.
 
 use crate::config::{Config, Mode};
-use crate::dispatcharr::{Dispatcharr, root, stream_channel};
+use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
 use crate::events::{self, Event, Schedule};
 use crate::guide::{self, Finished, ROWS, Repairer, Summary};
 use crate::listing::{Listing, norm};
 use crate::matcher::{Verdict, compare};
+use crate::order::{self, Channel, NOT_SORTED, Order, Renumber, SECTIONS};
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
@@ -22,7 +23,7 @@ const SOURCE: &str = "https://github.com/avsamano/channel-steer";
 
 const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:1000px;padding:0 1rem}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
-.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
+.even{table-layout:fixed}.even th:nth-child(2){width:60%}.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
 
 pub struct App {
     pub cfg: Arc<Config>,
@@ -32,6 +33,7 @@ pub struct App {
     /// What the last guide Jellyfin downloaded looked like.
     pub repaired: Mutex<Option<Summary>>,
     pub schedule: Schedule,
+    pub order: Order,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -70,6 +72,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             "/" => Html(home(&app)).into_response(),
             "/on-now" => on_now(&app).await,
             "/events" => events_page(&app).await,
+            "/channels" => channels_page(&app).await,
             "/guide" => guide_page(&app).await,
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
@@ -88,8 +91,8 @@ async fn device(app: &App, path: &str, host: &str) -> Response {
         Ok((text, kind)) => {
             let text =
                 ADDRESS.replace_all(&text, |c: &regex::Captures| format!("http://{host}/{}", &c[1])).into_owned();
-            let ours = app.cfg.event_channels > 0 && path.split('?').next() == Some(app.cfg.lineup_path.as_str());
-            let text = if ours { add_event_channels(app, &text, host).unwrap_or(text) } else { text };
+            let ours = path.split('?').next() == Some(app.cfg.lineup_path.as_str());
+            let text = if ours { lineup(app, &text, host).unwrap_or(text) } else { text };
             ([(header::CONTENT_TYPE, kind)], text).into_response()
         }
         Err(e) => {
@@ -113,13 +116,31 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
     app.steerer.choose_for_event(picked, &name, &event.channels).await
 }
 
-/// Puts the event channels at the top of the lineup.
-fn add_event_channels(app: &App, lineup: &str, host: &str) -> Option<String> {
-    let rows: Vec<serde_json::Value> = serde_json::from_str(lineup).ok()?;
-    let real: Vec<events::Row> = rows
-        .iter()
-        .map(|r| (r["GuideNumber"].as_str().unwrap_or("").to_string(), String::new(), String::new()))
-        .collect();
+/// The lineup as Jellyfin gets it: in order, without hidden channels, and with the event channels on top.
+fn lineup(app: &App, lineup: &str, host: &str) -> Option<String> {
+    if !app.cfg.changes_lineup() && app.cfg.event_channels == 0 {
+        return None;
+    }
+    let mut rows: Vec<serde_json::Value> = serde_json::from_str(lineup).ok()?;
+    if app.cfg.changes_lineup() {
+        let known: Vec<events::Row> = rows.iter().filter_map(row).collect();
+        let mut channels = app.order.apply(&app.cfg, &known).into_iter();
+        rows.retain_mut(|r| {
+            let Some(channel) = row(r).and_then(|_| channels.next()) else { return true };
+            if channel.number != channel.old {
+                for key in ["GuideNumber", "Guide_ID", "Station"] {
+                    if r.get(key).is_some() {
+                        r[key] = channel.number.clone().into();
+                    }
+                }
+            }
+            !channel.hidden
+        });
+        if app.cfg.channel_order {
+            rows.sort_by(|a, b| sort_number(&number_of(a)).total_cmp(&sort_number(&number_of(b))));
+        }
+    }
+    let real: Vec<events::Row> = rows.iter().map(|r| (number_of(r), String::new(), String::new())).collect();
     // Dispatcharr may ask for a video format in its links, so ask for the same one.
     let query =
         rows.first().and_then(|r| r["URL"].as_str()?.split_once('?')).map_or(String::new(), |(_, q)| format!("?{q}"));
@@ -138,26 +159,46 @@ fn add_event_channels(app: &App, lineup: &str, host: &str) -> Option<String> {
     serde_json::to_string(&out).ok()
 }
 
+fn number_of(entry: &serde_json::Value) -> String {
+    entry["GuideNumber"].as_str().unwrap_or("").to_string()
+}
+
+fn sort_number(number: &str) -> f64 {
+    number.parse().unwrap_or(f64::MAX)
+}
+
+/// The numbers Jellyfin sees on real channels.
+fn shown(channels: &[Channel]) -> Vec<events::Row> {
+    channels.iter().filter(|c| !c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone())).collect()
+}
+
 /// Works out the event channels from the games found in the guide.
-async fn plan(
-    app: &App,
-    found: Vec<events::Candidate>,
-    slots: usize,
-) -> Result<(Vec<Event>, Vec<events::Row>), String> {
+async fn plan(app: &App, found: Vec<events::Candidate>, slots: usize) -> Result<Vec<Event>, String> {
     let mut lineup = app.api.numbered().await?;
     lineup.retain(|(_, _, name)| !app.cfg.never_steer(name));
-    let (rows, before, favorites) = (lineup.clone(), app.schedule.events(), app.cfg.favorite_teams.clone());
+    let (before, favorites) = (app.schedule.events(), app.cfg.favorite_teams.clone());
     let rules = app.cfg.rules();
-    let events = tokio::task::spawn_blocking(move || {
-        events::plan(found, &rows, &before, slots, &favorites, rules, chrono::Utc::now())
+    tokio::task::spawn_blocking(move || {
+        events::plan(found, &lineup, &before, slots, &favorites, rules, chrono::Utc::now())
     })
     .await
-    .map_err(|e| e.to_string())?;
-    Ok((events, lineup))
+    .map_err(|e| e.to_string())
 }
 
 /// Pass the guide through, repairing it on the way.
 async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
+    let ours = path.trim_end_matches('/') == guide::path_for(&app.cfg.lineup_path);
+    // Read first, because a guide with the old numbers would put every listing on the wrong channel.
+    let channels = match app.api.numbered().await {
+        Ok(rows) if ours && app.cfg.changes_lineup() => app.order.apply(&app.cfg, &rows),
+        Ok(rows) => order::unchanged(&rows),
+        Err(_) if !app.cfg.changes_lineup() => vec![],
+        Err(e) => {
+            log::error!("Dispatcharr didn't answer {}: {e}", app.cfg.lineup_path);
+            return (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response();
+        }
+    };
+    let numbers = (ours && app.cfg.changes_lineup()).then(|| Renumber::new(&channels));
     let mut from = match app.api.guide(&format!("{path}{query}")).await {
         Ok(r) => r,
         Err(e) => {
@@ -168,7 +209,8 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
     // A few pieces at a time, so a slow reader doesn't fill memory.
     let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
-        let mut repairer = Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public);
+        let mut repairer =
+            Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public).renumber(numbers);
         let result = async {
             while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
                 let out = repairer.push(&piece)?;
@@ -181,8 +223,9 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
             if app.cfg.event_channels > 0 {
                 // Without them the guide is still worth having.
                 match plan(&app, candidates, app.cfg.event_channels).await {
-                    Ok((events, lineup)) => {
-                        before_end.extend(events::xml(&events, &events::numbers(&app.cfg, &lineup)).into_bytes());
+                    Ok(events) => {
+                        before_end
+                            .extend(events::xml(&events, &events::numbers(&app.cfg, &shown(&channels))).into_bytes());
                         planned = Some(events);
                     }
                     Err(e) => log::error!("the event channels are missing from this guide: {e}"),
@@ -240,7 +283,7 @@ async fn events_page(app: &App) -> Response {
         plan(app, found.candidates, slots).await
     };
     let events = match work.await {
-        Ok((events, _)) => events,
+        Ok(events) => events,
         Err(e) => {
             log::error!("couldn't plan the event channels: {e}");
             return (StatusCode::BAD_GATEWAY, format!("Couldn't plan the event channels: {e}")).into_response();
@@ -313,6 +356,74 @@ async fn guide_page(app: &App) -> Response {
     Html(page("Guide", &body)).into_response()
 }
 
+/// Every channel's section and number, as Jellyfin will get them.
+async fn channels_page(app: &App) -> Response {
+    let rows = match app.api.numbered().await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("couldn't read the lineup: {e}");
+            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the lineup: {e}")).into_response();
+        }
+    };
+    // When a setting is off, this shows what it would do.
+    let cfg = Config { channel_order: true, hide_empty: true, ..(*app.cfg).clone() };
+    let mut channels = app.order.preview(&cfg, &rows);
+    channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
+    let state = |on: bool, yes: &str, no: &str| format!("<p>{}</p>", if on { yes } else { no });
+    let mut body = state(
+        app.cfg.channel_order,
+        "The channel order is on. Jellyfin gets these numbers.",
+        "The channel order is off. This shows the numbers it would give. To turn it on, set <code>CHANNEL_ORDER</code> to <code>true</code>.",
+    );
+    body += &state(
+        app.cfg.hide_empty,
+        "Empty channels are hidden from Jellyfin.",
+        "Empty channels aren't hidden. To hide the ones listed at the bottom, set <code>HIDE_EMPTY</code> to <code>true</code>.",
+    );
+    let list = |title: &str, note: &str, wanted: &dyn Fn(&Channel) -> bool| {
+        let found: Vec<&Channel> = channels.iter().filter(|c| wanted(c)).collect();
+        if found.is_empty() {
+            return String::new();
+        }
+        let rows: String = found
+            .iter()
+            .map(|c| {
+                let number = if c.hidden { "" } else { &c.number };
+                format!("<tr><td>{}<td>{}<td>{}</tr>", escape(number), escape(&c.name), escape(&c.old))
+            })
+            .collect();
+        format!(
+            "<h2>{title} <small>({})</small></h2>{note}<table class=even><tr><th>Number<th>Channel<th>In Dispatcharr</tr>{rows}</table>",
+            found.len()
+        )
+    };
+    let missing: Vec<String> = app
+        .cfg
+        .channel_numbers
+        .iter()
+        .filter(|(_, name)| !rows.iter().any(|(_, _, n)| norm(n) == *name))
+        .map(|(number, name)| format!("{number} ({})", escape(name)))
+        .collect();
+    if !missing.is_empty() {
+        let _ = write!(
+            body,
+            "<p class=hit>No channel has the name in <code>CHANNEL_NUMBERS</code> for {}. If it was renamed, update the setting.</p>",
+            missing.join(", ")
+        );
+    }
+    for (i, section) in SECTIONS.iter().enumerate() {
+        let note = if i == NOT_SORTED {
+            "<p>Their names don't say where they belong. To place one, give it a number in <code>CHANNEL_NUMBERS</code>.</p>"
+        } else {
+            ""
+        };
+        body += &list(section.name, note, &|c| !c.hidden && c.section == Some(i));
+    }
+    body += &list("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
+    body += &list("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden);
+    Html(page("Channels", &body)).into_response()
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -381,6 +492,7 @@ fn home(app: &App) -> String {
         &format!(
             "<meta http-equiv=refresh content=30><p>{state}</p><p><a href=\"/on-now\">Scan the guide for matches on now</a></p>\
              <p>{sent} <a href=\"/guide\">See what the guide repair does</a>, or <a href=\"/events\">what the event channels would show</a></p>\
+             <p><a href=\"/channels\">Channel numbers and order</a></p>\
              <table><tr><th>Time<th>Picked<th>Already playing<th>Why</tr>{rows}</table>\
              <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
         ),

@@ -2,7 +2,7 @@
 //! channel showing the same broadcast as one already playing, it redirects them to
 //! the active channel. Video never passes through it.
 //! It can also repair the guide on its way to Jellyfin, and add channels
-//! that list each live game once.
+//! that list each live game once, and it can put the channels in order.
 
 pub mod config;
 pub mod dispatcharr;
@@ -11,6 +11,7 @@ pub mod fingerprint;
 pub mod guide;
 pub mod listing;
 pub mod matcher;
+pub mod order;
 pub mod quiet;
 pub mod scan;
 pub mod steer;

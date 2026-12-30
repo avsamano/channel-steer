@@ -54,6 +54,14 @@ pub struct Dispatcharr {
     details: Mutex<HashMap<i64, Value>>,
 }
 
+/// One lineup entry's number, ID, and name.
+pub fn row(entry: &Value) -> Option<(String, String, String)> {
+    let number = &entry["GuideNumber"];
+    let number = number.as_str().map_or_else(|| number.to_string(), str::to_string);
+    let id = stream_channel(path_of(entry["URL"].as_str()?))?;
+    Some((number, id, entry["GuideName"].as_str().unwrap_or("").to_string()))
+}
+
 impl Dispatcharr {
     pub fn new(cfg: Arc<Config>) -> Self {
         let http = reqwest::Client::builder()
@@ -105,16 +113,7 @@ impl Dispatcharr {
     /// Every channel's number, ID, and name, in lineup order.
     pub async fn numbered(&self) -> Result<Vec<(String, String, String)>, Error> {
         let rows = self.call(&self.cfg.lineup_path, None).await?;
-        let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
-        Ok(rows
-            .as_array()
-            .ok_or("the lineup isn't a list")?
-            .iter()
-            .filter_map(|c| {
-                let id = stream_channel(path_of(c["URL"].as_str()?))?;
-                Some((text(&c["GuideNumber"]), id, c["GuideName"].as_str().unwrap_or("").to_string()))
-            })
-            .collect())
+        Ok(rows.as_array().ok_or("the lineup isn't a list")?.iter().filter_map(row).collect())
     }
 
     /// Channel IDs and names in lineup order. Reloaded hourly, or for an unknown channel.
