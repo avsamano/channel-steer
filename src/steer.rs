@@ -120,14 +120,16 @@ impl Steerer {
         self.checker.make_way(&id);
         if reason != "retry" {
             state.last.insert(picked.to_string(), (now, id.clone()));
+            // Name a channel as already playing only when it was.
+            let reason = if joined { reason.to_string() } else { format!("opened {channel}: {reason}") };
             log::info!("event | {name} -> {channel} | {reason}");
             self.keep(Decision {
                 time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 mode: "event",
                 picked: name.to_string(),
                 matched: joined,
-                active_channel: Some(channel),
-                reason: reason.to_string(),
+                active_channel: joined.then_some(channel),
+                reason,
             });
         }
         state.pending.insert(id.clone(), now);

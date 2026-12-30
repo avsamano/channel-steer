@@ -393,7 +393,12 @@ async fn event_channels_from_lineup_to_video() {
     assert_eq!(r.open(0).await, Some("ESPN"));
     // The Bruins game isn't for hours.
     assert_eq!(r.open(1).await, None);
-    assert!(r.text("/").await.contains("Live Event 1: Buffalo Bills at New England Patriots"));
+    // Nobody was watching, so the "Already playing" column stays empty.
+    let home = r.text("/").await;
+    assert!(
+        home.contains("Live Event 1: Buffalo Bills at New England Patriots<td><td>opened ESPN: the best channel"),
+        "{home}"
+    );
 }
 
 #[tokio::test]
@@ -402,6 +407,7 @@ async fn an_event_joins_whoever_is_watching() {
     r.text("/output/epg?games").await;
     r.playing(&[("SKY", "active", 1, "Jellyfin")]);
     assert_eq!(r.open(0).await, Some("SKY"));
+    assert!(r.text("/").await.contains("<td>SKY<td>someone is already watching this event"));
     // A player retrying gets the same one, and picking it again later gets the next.
     assert_eq!(r.open(0).await, Some("SKY"));
     r.age(30).await;
