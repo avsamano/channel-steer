@@ -77,6 +77,14 @@ fn digits_date(s: &str) -> Option<NaiveDate> {
 }
 
 /// Takes labels like "ᴸᶦᵛᵉ", "ᴺᵉʷ", and "(New)" off a title, and returns them.
+/// "Stars at Senators - Stars at Senators" is only worth saying once.
+pub(crate) fn say_once(text: &str) -> &str {
+    match text.rsplit_once(" - ") {
+        Some((first, last)) if first == last || first.ends_with(&format!(" - {last}")) => first,
+        _ => text,
+    }
+}
+
 fn take_labels(title: &str) -> (String, Vec<String>) {
     static BRACKETED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)[(\[](live|new|premiere|repeat|rerun|replay)[)\]]").unwrap());
@@ -141,6 +149,7 @@ impl Listing {
         {
             (title, sub_title) = (name, rest);
         }
+        let sub_title = say_once(&sub_title).to_string();
         let labeled = |names: &[&str]| labels.iter().any(|l| names.contains(&l.as_str()));
         let mut item = Self {
             channel: channel.to_string(),

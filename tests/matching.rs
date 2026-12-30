@@ -464,3 +464,68 @@ fn notices_and_condensed_games() {
         check(&game, &live("Spectrum SportsNet", title, "Houston Rockets at Los Angeles Lakers"), Verdict::No);
     }
 }
+
+#[test]
+fn an_episode_name_used_all_week() {
+    // Game shows give a whole week of episodes one name.
+    let day = |channel, aired: &str| {
+        item(
+            channel,
+            "Wheel of Fortune - New Adventures",
+            "",
+            json!({"is_new": true, "description": format!("Contestants solve word puzzles for cash and prizes. (Game show) - {aired}")}),
+        )
+    };
+    let undated = item(
+        "CBS Buffalo",
+        "Wheel of Fortune - New Adventures",
+        "",
+        json!({"description": "Contestants solve word puzzles for cash and prizes. (Game Shows)"}),
+    );
+    check(&day("NBC Scranton", "2026-12-27"), &day("CBS Cleveland", "2026-12-27"), Verdict::Same);
+    check(&day("NBC Scranton", "2026-12-27"), &day("CBS Cleveland", "2026-12-24"), Verdict::No);
+    check(&day("NBC Scranton", "2026-12-27"), &undated, Verdict::Likely);
+}
+
+#[test]
+fn prose_about_looking_at_something_is_not_a_game() {
+    use channel_steer::matcher::matchup;
+    for (title, about) in [
+        ("The B1G Show", "Get an inside look at what's going on around the Big Ten. (Sports talk)"),
+        ("The Raptors Show", "An in-depth look at all things Raptors. (Basketball) - 2022-01-17"),
+    ] {
+        let show = item("Sports 360", title, "", json!({"is_live": true, "description": about}));
+        assert_eq!(matchup(&show), None, "{title}");
+    }
+    let game = json!({"is_live": true, "description": "The Boston Bruins at Ottawa Senators. (Hockey)"});
+    assert!(matchup(&item("Sports 360", "NHL on Ice", "", game)).is_some());
+}
+
+#[test]
+fn a_team_channel_waiting_for_its_next_game() {
+    let next = |channel| live(channel, "\u{26be} [MLB] Athletics - Next: Thu Mar 25, 4:12 PM EDT", "");
+    check(&next("Athletics"), &next("Athletics 2"), Verdict::No);
+}
+
+#[test]
+fn a_matchup_written_twice() {
+    let twice =
+        live("Dallas Stars", "NHL Hockey - Dallas Stars at Ottawa Senators - Dallas Stars at Ottawa Senators", "");
+    assert_eq!((twice.title.as_str(), twice.sub_title.as_str()), ("NHL Hockey", "Dallas Stars at Ottawa Senators"));
+}
+
+#[test]
+fn colleges_known_by_initials() {
+    let about = json!({"is_live": true, "description": "(College Basketball)"});
+    let game = |channel, title| item(channel, title, "", about.clone());
+    check(
+        &game("truTV", "College Basketball - FDU at Villanova"),
+        &game("Campus 7", "Fairleigh Dickinson Knights @ Villanova Wildcats"),
+        Verdict::Same,
+    );
+    check(
+        &game("SEC Network", "College Basketball - LIU at Florida"),
+        &game("Campus 8", "Long Island University Sharks @ No. 8 Florida Gators"),
+        Verdict::Same,
+    );
+}
