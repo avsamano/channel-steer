@@ -468,13 +468,9 @@ fn notices_and_condensed_games() {
 #[test]
 fn an_episode_name_used_all_week() {
     // Game shows give a whole week of episodes one name.
-    let day = |channel, aired: &str| {
-        item(
-            channel,
-            "Wheel of Fortune - New Adventures",
-            "",
-            json!({"is_new": true, "description": format!("Contestants solve word puzzles for cash and prizes. (Game show) - {aired}")}),
-        )
+    let day = |channel, new: bool, aired: &str| {
+        let about = format!("Contestants solve word puzzles for cash and prizes. (Game show) - {aired}");
+        item(channel, "Wheel of Fortune - New Adventures", "", json!({"is_new": new, "description": about}))
     };
     let undated = item(
         "CBS Buffalo",
@@ -482,9 +478,9 @@ fn an_episode_name_used_all_week() {
         "",
         json!({"description": "Contestants solve word puzzles for cash and prizes. (Game Shows)"}),
     );
-    check(&day("NBC Scranton", "2026-12-27"), &day("CBS Cleveland", "2026-12-27"), Verdict::Same);
-    check(&day("NBC Scranton", "2026-12-27"), &day("CBS Cleveland", "2026-12-24"), Verdict::No);
-    check(&day("NBC Scranton", "2026-12-27"), &undated, Verdict::Likely);
+    check(&day("NBC Scranton", true, "2026-12-27"), &day("CBS Cleveland", true, "2026-12-27"), Verdict::Same);
+    check(&day("NBC Scranton", true, "2026-12-27"), &day("CBS Cleveland", false, "2026-12-24"), Verdict::No);
+    check(&day("NBC Scranton", true, "2026-12-27"), &undated, Verdict::Likely);
 }
 
 #[test]
