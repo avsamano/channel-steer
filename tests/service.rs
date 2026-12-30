@@ -57,6 +57,43 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
     if path.starts_with("/proxy/ts/stream/") {
         return Json(json!({"opened": req.uri().to_string()})).into_response();
     }
+    if path.starts_with("/output/epg") {
+        if s.lock().unwrap().broken {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let at = |mins| (Utc::now() + Mins::minutes(mins)).format("%Y%m%d%H%M%S +0000").to_string();
+        let row = |title: &str, desc: &str| {
+            format!(
+                "  <programme start=\"{}\" stop=\"{}\" channel=\"7\">\n    <title>{title}</title>\n    <desc>{desc}</desc>\n  </programme>\n",
+                at(-20),
+                at(100)
+            )
+        };
+        if path.ends_with("/Games") || path == "/output/epg" && req.uri().query() == Some("games") {
+            let game = |channel: usize, title: &str, from: i64| {
+                format!(
+                    "<programme start=\"{}\" stop=\"{}\" channel=\"{channel}\"><title>{title}</title><desc>A game. (sports)</desc><live /></programme>\n",
+                    at(from),
+                    at(from + 150)
+                )
+            };
+            return format!(
+                "<tv>\n<channel id=\"1\"><display-name>ESPN</display-name></channel>\n<channel id=\"2\"><display-name>SKY</display-name></channel>\n<channel id=\"3\"><display-name>TSN</display-name></channel>\n{}{}{}</tv>\n",
+                game(1, "NFL Football - Buffalo Bills at New England Patriots", -20),
+                game(2, "NFL Football - Buffalo Bills at New England Patriots", -20),
+                game(3, "NHL Hockey - Boston Bruins at Ottawa Senators", 200)
+            )
+            .into_response();
+        }
+        let end = if path.ends_with("/Cut") { "" } else { "</tv>\n" };
+        return format!(
+            "<?xml version=\"1.0\"?>\n<tv asked=\"{}\">\n  <channel id=\"7\">\n    <display-name>Film One</display-name>\n    <icon src=\"{base}/logo/1\" />\n  </channel>\n{}{}{end}",
+            req.uri().to_string().replace('&', "+"),
+            row("Harbor Lights", "Two rivals. (movie) - 2001"),
+            row("Tiny Trains ᴺᵉʷ", "A friend. (Kids)")
+        )
+        .into_response();
+    }
     if path == "/hdhr/discover.json" {
         return Json(json!({"BaseURL": format!("{base}/hdhr"), "LineupURL": format!("{base}/hdhr/lineup.json"), "TunerCount": 4})).into_response();
     }
@@ -64,7 +101,8 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
         let rows: Vec<Value> = GUIDE
             .iter()
             .filter(|g| g.0 != "HIDDEN")
-            .map(|g| json!({"GuideName": g.0, "URL": format!("{base}/proxy/ts/stream/{}?output_format=mpegts", id(g.0))}))
+            .enumerate()
+            .map(|(i, g)| json!({"GuideNumber": format!("{}", i + 1), "GuideName": g.0, "URL": format!("{base}/proxy/ts/stream/{}?output_format=mpegts", id(g.0))}))
             .collect();
         return Json(rows).into_response();
     }
@@ -110,7 +148,11 @@ impl Rig {
     async fn new(vars: &[(&str, &str)]) -> Self {
         let fake_state = Shared::default();
         let up = serve(Router::new().fallback(fake).with_state(fake_state.clone())).await;
-        let dir = std::env::temp_dir().join("channel-steer-tests");
+        // Each test gets its own folder, so a saved schedule doesn't leak into another test.
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join("channel-steer-tests").join(n.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = Config::from_lookup(|n| match n {
             "DISPATCHARR_URL" => Some(up.clone()),
@@ -124,8 +166,16 @@ impl Rig {
         let api = Arc::new(Dispatcharr::new(cfg.clone()));
         let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
         let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker));
-        let at =
-            serve(router(Arc::new(App { cfg, api, steerer: steerer.clone(), scanning: Default::default() }))).await;
+        let schedule = channel_steer::events::Schedule::load(&cfg);
+        let at = serve(router(Arc::new(App {
+            cfg,
+            api,
+            steerer: steerer.clone(),
+            scanning: Default::default(),
+            repaired: Default::default(),
+            schedule,
+        })))
+        .await;
         Self { at, fake: fake_state, steerer }
     }
 
@@ -155,6 +205,18 @@ impl Rig {
         let opened = opened["opened"].as_str().unwrap();
         assert!(opened.ends_with("?output_format=mpegts"));
         GUIDE.iter().find(|g| opened.contains(&id(g.0))).unwrap().0
+    }
+
+    /// Open an event channel, and say which real channel answered.
+    async fn open(&self, slot: usize) -> Option<&'static str> {
+        let url = format!("{}/proxy/ts/stream/{}", self.at, channel_steer::events::channel_id(slot));
+        let res = reqwest::get(url).await.unwrap();
+        if res.status() == 404 {
+            return None;
+        }
+        let opened: Value = res.json().await.unwrap();
+        let opened = opened["opened"].as_str().unwrap().to_string();
+        Some(GUIDE.iter().find(|g| opened.contains(&id(g.0))).unwrap().0)
     }
 
     async fn age(&self, secs: u64) {
@@ -278,4 +340,92 @@ async fn why_page_explains_a_miss() {
     let page = r.text("/why?a=espn&b=NFLN").await;
     assert!(page.contains("<h2>Different</h2><p>same teams, but one is a replay</p>"), "{page}");
     assert!(r.text("/why?a=espn&b=%3Cb%3Enope").await.contains("No channel in the lineup is named &lt;b&gt;nope"));
+}
+
+#[tokio::test]
+async fn the_guide_is_repaired_on_its_way() {
+    let r = Rig::new(&[("DISPATCHARR_PUBLIC_URL", "http://tv.example")]).await;
+    let guide = r.text("/output/epg/Family?days=3&tvg_id_source=tvg_id").await;
+    // The profile and options reach Dispatcharr.
+    assert!(guide.contains("asked=\"/output/epg/Family?days=3+tvg_id_source=tvg_id\""), "{guide}");
+    assert!(guide.contains("<category>Movie</category>") && guide.contains("<date>2001</date>"), "{guide}");
+    assert!(guide.contains("<title>Tiny Trains</title>") && guide.contains("<new />"), "{guide}");
+    assert!(guide.contains("<icon src=\"http://tv.example/logo/1\" />") && guide.ends_with("</tv>\n"), "{guide}");
+    assert!(r.text("/").await.contains("Guide last sent"));
+}
+
+#[tokio::test]
+async fn half_a_guide_never_looks_whole() {
+    let r = Rig::new(&[]).await;
+    let half = reqwest::get(format!("{}/output/epg/Cut", r.at)).await.unwrap();
+    assert!(half.text().await.is_err());
+    assert!(r.text("/").await.contains("No guide sent"));
+    r.fake.lock().unwrap().broken = true;
+    assert_eq!(reqwest::get(format!("{}/output/epg", r.at)).await.unwrap().status(), 502);
+    assert_eq!(reqwest::get(format!("{}/output/m3u", r.at)).await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn guide_page_shows_each_row() {
+    let r = Rig::new(&[]).await;
+    let page = r.text("/guide").await;
+    assert!(page.contains("<td>Movies<td>0<td>1</tr>") && page.contains("<td>Kids<td>0<td>1</tr>"), "{page}");
+    assert!(page.contains("<b>Harbor Lights</b> <small>Film One</small>"), "{page}");
+}
+
+#[tokio::test]
+async fn event_channels_from_lineup_to_video() {
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    let lineup: Value = serde_json::from_str(&r.text("/hdhr/lineup.json").await).unwrap();
+    assert_eq!((&lineup[0]["GuideName"], &lineup[0]["GuideNumber"]), (&json!("Live Event 1"), &json!("0.01")));
+    assert_eq!(lineup[2]["GuideName"], "ESPN");
+    let link = lineup[0]["URL"].as_str().unwrap();
+    assert!(link.starts_with(&r.at) && link.ends_with("?output_format=mpegts"), "{link}");
+    // Nothing to open until Jellyfin has a guide.
+    assert_eq!(r.open(0).await, None);
+
+    let guide = r.text("/output/epg?games").await;
+    assert_eq!(guide.matches("<title>Buffalo Bills at New England Patriots</title>").count(), 1, "{guide}");
+    assert!(
+        guide.contains("channel=\"0.01\"") && guide.contains("On ESPN, SKY.") && guide.ends_with("</tv>\n"),
+        "{guide}"
+    );
+    assert_eq!(r.open(0).await, Some("ESPN"));
+    // The Bruins game isn't for hours.
+    assert_eq!(r.open(1).await, None);
+    // Nobody was watching, so the "Already playing" column stays empty.
+    let home = r.text("/").await;
+    assert!(
+        home.contains("Live Event 1: Buffalo Bills at New England Patriots<td><td>opened ESPN: the best channel"),
+        "{home}"
+    );
+}
+
+#[tokio::test]
+async fn an_event_joins_whoever_is_watching() {
+    let r = Rig::new(&[("EVENT_CHANNELS", "2"), ("MODE", "log")]).await;
+    r.text("/output/epg?games").await;
+    r.playing(&[("SKY", "active", 1, "Jellyfin")]);
+    assert_eq!(r.open(0).await, Some("SKY"));
+    assert!(r.text("/").await.contains("<td>SKY<td>someone is already watching this event"));
+    // A player retrying gets the same one, and picking it again later gets the next.
+    assert_eq!(r.open(0).await, Some("SKY"));
+    r.age(30).await;
+    assert_eq!(r.open(0).await, Some("ESPN"));
+}
+
+#[tokio::test]
+async fn events_open_even_when_the_status_fails() {
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    r.text("/output/epg?games").await;
+    r.fake.lock().unwrap().broken = true;
+    assert_eq!(r.open(0).await, Some("ESPN"));
+}
+
+#[tokio::test]
+async fn event_channels_are_off_unless_asked_for() {
+    let r = Rig::new(&[]).await;
+    assert!(!r.text("/hdhr/lineup.json").await.contains("Live Event"));
+    assert!(!r.text("/output/epg?games").await.contains("Live Event"));
+    assert!(r.text("/events").await.contains("Event channels are off"));
 }

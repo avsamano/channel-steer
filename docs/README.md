@@ -1,10 +1,12 @@
 # channel-steer Docs
 
-channel-steer sends people watching the same thing in Jellyfin on different channels to one shared Dispatcharr stream. Start with Installing.
+channel-steer sends people watching the same thing in Jellyfin on different channels to one shared Dispatcharr stream. It can also repair the guide on its way to Jellyfin, and list each live game once at the top of it. Start with Installing.
 
 | Page | What it covers |
 | --- | --- |
 | [Installing](installing.md) | Running the container, connecting Jellyfin, storage, and updating |
 | [Settings](settings.md) | Every environment variable and its default |
+| [The Guide Repair](guide.md) | Filling in Jellyfin's Movies, Sports, Kids, and News rows |
+| [Event Channels](events.md) | Listing each live game once, at the top of the guide |
 | [How Matching Works](matching.md) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](video-check.md) | Confirming uncertain matches by comparing the video and sound |

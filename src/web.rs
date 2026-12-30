@@ -1,18 +1,21 @@
 //! The HTTP side: Dispatcharr's tuner files, redirects, and two status pages.
 
 use crate::config::{Config, Mode};
-use crate::dispatcharr::{Dispatcharr, stream_channel};
+use crate::dispatcharr::{Dispatcharr, root, stream_channel};
+use crate::events::{self, Event, Schedule};
+use crate::guide::{self, Finished, ROWS, Repairer, Summary};
 use crate::listing::{Listing, norm};
 use crate::matcher::{Verdict, compare};
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use regex::Regex;
 use std::fmt::Write;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Anyone running a changed version for others must point this at their own source.
 const SOURCE: &str = "https://github.com/avsamano/channel-steer";
@@ -26,6 +29,9 @@ pub struct App {
     pub api: Arc<Dispatcharr>,
     pub steerer: Arc<Steerer>,
     pub scanning: tokio::sync::Mutex<()>,
+    /// What the last guide Jellyfin downloaded looked like.
+    pub repaired: Mutex<Option<Summary>>,
+    pub schedule: Schedule,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -40,16 +46,31 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let mut res = if let Some(wanted) = stream_channel(&path) {
         // HEAD only asks for the content type. Nobody is tuning in.
-        let target = if req.method() == Method::HEAD { wanted } else { app.steerer.choose(&wanted).await };
+        let target = match (events::slot_of(&wanted), *req.method() == Method::HEAD) {
+            (Some(slot), look_only) => match open_event(&app, slot, &wanted, look_only).await {
+                Some(id) => id,
+                None => return (StatusCode::NOT_FOUND, "Nothing is on this event channel right now").into_response(),
+            },
+            (None, true) => wanted,
+            (None, false) => app.steerer.choose(&wanted).await,
+        };
         let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
         (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
     } else if path.starts_with("/hdhr/") && (path.ends_with(".json") || path.ends_with(".xml")) {
         let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost").to_string();
         device(&app, &format!("{path}{query}"), &host).await
+    } else if guide::is_guide(&path) {
+        if req.method() == Method::HEAD {
+            ([(header::CONTENT_TYPE, "application/xml")], "").into_response()
+        } else {
+            send_guide(app.clone(), &path, &query).await
+        }
     } else {
         match path.as_str() {
             "/" => Html(home(&app)).into_response(),
             "/on-now" => on_now(&app).await,
+            "/events" => events_page(&app).await,
+            "/guide" => guide_page(&app).await,
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
             _ => StatusCode::NOT_FOUND.into_response(),
@@ -67,6 +88,8 @@ async fn device(app: &App, path: &str, host: &str) -> Response {
         Ok((text, kind)) => {
             let text =
                 ADDRESS.replace_all(&text, |c: &regex::Captures| format!("http://{host}/{}", &c[1])).into_owned();
+            let ours = app.cfg.event_channels > 0 && path.split('?').next() == Some(app.cfg.lineup_path.as_str());
+            let text = if ours { add_event_channels(app, &text, host).unwrap_or(text) } else { text };
             ([(header::CONTENT_TYPE, kind)], text).into_response()
         }
         Err(e) => {
@@ -74,6 +97,220 @@ async fn device(app: &App, path: &str, host: &str) -> Response {
             (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response()
         }
     }
+}
+
+/// The real channel to open for an event channel.
+async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Option<String> {
+    let all = app.schedule.events();
+    let Some(event) = events::current(&all, slot, chrono::Utc::now()) else {
+        log::info!("event | {} has nothing on", events::channel_name(slot));
+        return None;
+    };
+    if look_only {
+        return event.channels.first().map(|(id, _)| id.clone());
+    }
+    let name = format!("{}: {}", events::channel_name(slot), event.title);
+    app.steerer.choose_for_event(picked, &name, &event.channels).await
+}
+
+/// Puts the event channels at the top of the lineup.
+fn add_event_channels(app: &App, lineup: &str, host: &str) -> Option<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(lineup).ok()?;
+    let real: Vec<events::Row> = rows
+        .iter()
+        .map(|r| (r["GuideNumber"].as_str().unwrap_or("").to_string(), String::new(), String::new()))
+        .collect();
+    // Dispatcharr may ask for a video format in its links, so ask for the same one.
+    let query =
+        rows.first().and_then(|r| r["URL"].as_str()?.split_once('?')).map_or(String::new(), |(_, q)| format!("?{q}"));
+    let mut out = vec![];
+    for (slot, number) in events::numbers(&app.cfg, &real).into_iter().enumerate() {
+        let Some(number) = number else {
+            log::warn!("{} is left out, because a real channel has its number", events::channel_name(slot));
+            continue;
+        };
+        out.push(serde_json::json!({
+            "GuideNumber": number, "GuideName": events::channel_name(slot), "Guide_ID": number, "Station": number,
+            "URL": format!("http://{host}/proxy/ts/stream/{}{query}", events::channel_id(slot)),
+        }));
+    }
+    out.extend(rows);
+    serde_json::to_string(&out).ok()
+}
+
+/// Works out the event channels from the games found in the guide.
+async fn plan(
+    app: &App,
+    found: Vec<events::Candidate>,
+    slots: usize,
+) -> Result<(Vec<Event>, Vec<events::Row>), String> {
+    let mut lineup = app.api.numbered().await?;
+    lineup.retain(|(_, _, name)| !app.cfg.never_steer(name));
+    let (rows, before, favorites) = (lineup.clone(), app.schedule.events(), app.cfg.favorite_teams.clone());
+    let rules = app.cfg.rules();
+    let events = tokio::task::spawn_blocking(move || {
+        events::plan(found, &rows, &before, slots, &favorites, rules, chrono::Utc::now())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((events, lineup))
+}
+
+/// Pass the guide through, repairing it on the way.
+async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
+    let mut from = match app.api.guide(&format!("{path}{query}")).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("Dispatcharr didn't answer {path}: {e}");
+            return (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response();
+        }
+    };
+    // A few pieces at a time, so a slow reader doesn't fill memory.
+    let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let mut repairer = Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public);
+        let result = async {
+            while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
+                let out = repairer.push(&piece)?;
+                if !out.is_empty() && send.send(Ok(out)).await.is_err() {
+                    return Err("the download was canceled".to_string());
+                }
+            }
+            let Finished { mut before_end, end_tag, candidates, summary } = repairer.finish()?;
+            let mut planned = None;
+            if app.cfg.event_channels > 0 {
+                // Without them the guide is still worth having.
+                match plan(&app, candidates, app.cfg.event_channels).await {
+                    Ok((events, lineup)) => {
+                        before_end.extend(events::xml(&events, &events::numbers(&app.cfg, &lineup)).into_bytes());
+                        planned = Some(events);
+                    }
+                    Err(e) => log::error!("the event channels are missing from this guide: {e}"),
+                }
+            }
+            before_end.extend(end_tag);
+            if send.send(Ok(before_end)).await.is_err() {
+                return Err("the download was canceled".to_string());
+            }
+            if let Some(events) = planned {
+                log::info!("event channels: {} games planned", events.len());
+                app.schedule.save(events);
+            }
+            Ok(summary)
+        }
+        .await;
+        match result {
+            Ok(summary) => {
+                log::info!("guide sent: {}", summary.counts());
+                *app.repaired.lock().unwrap() = Some(summary);
+            }
+            Err(e) => {
+                log::error!("the guide wasn't sent completely: {e}");
+                // Breaks the connection, so half a guide can't pass for a whole one.
+                let _ = send.send(Err(std::io::Error::other(e))).await;
+            }
+        }
+    });
+    let pieces = futures_util::stream::unfold(receive, |mut r| async move { r.recv().await.map(|piece| (piece, r)) });
+    ([(header::CONTENT_TYPE, "application/xml")], Body::from_stream(pieces)).into_response()
+}
+
+fn row_table(s: &Summary) -> String {
+    let rows: String =
+        (0..4).map(|i| format!("<tr><td>{}<td>{}<td>{}</tr>", ROWS[i], s.before[i], s.after[i])).collect();
+    format!("<table><tr><th>Jellyfin's row<th>Listings before<th>Listings after</tr>{rows}</table>")
+}
+
+/// The whole repaired guide, without sending it anywhere.
+async fn read_guide(app: &App, titles: bool, want_events: bool) -> Result<Finished, String> {
+    let mut from = app.api.guide(&guide::path_for(&app.cfg.lineup_path)).await?;
+    let mut repairer = Repairer::new(titles, want_events, &app.cfg.internal, &app.cfg.public);
+    while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
+        repairer.push(&piece)?;
+    }
+    repairer.finish()
+}
+
+/// Shows the event channels for the next day, from the guide as it is now.
+async fn events_page(app: &App) -> Response {
+    let _one_at_a_time = app.scanning.lock().await;
+    let slots = if app.cfg.event_channels > 0 { app.cfg.event_channels } else { 10 };
+    let work = async {
+        let found = read_guide(app, false, true).await?;
+        plan(app, found.candidates, slots).await
+    };
+    let events = match work.await {
+        Ok((events, _)) => events,
+        Err(e) => {
+            log::error!("couldn't plan the event channels: {e}");
+            return (StatusCode::BAD_GATEWAY, format!("Couldn't plan the event channels: {e}")).into_response();
+        }
+    };
+    let state = if app.cfg.event_channels > 0 {
+        "These go to Jellyfin the next time it refreshes its guide."
+    } else {
+        "Event channels are off. This shows what ten of them would have. To add them, set <code>EVENT_CHANNELS</code>."
+    };
+    let now = chrono::Utc::now();
+    let soon: Vec<&Event> = events.iter().filter(|e| e.start < now + chrono::Duration::hours(24)).collect();
+    let mut rows = String::new();
+    for e in &soon {
+        let names: Vec<String> = e.channels.iter().take(3).map(|(_, n)| escape(n)).collect();
+        let more = if e.channels.len() > 3 { format!(" and {} more", e.channels.len() - 3) } else { String::new() };
+        let _ = write!(
+            rows,
+            "<tr{}><td><time datetime=\"{t}\">{t}</time><td>{}<td><b>{}</b><br><small>{}</small><td>{}{more}</tr>",
+            if e.start <= now { " class=hit" } else { "" },
+            events::channel_name(e.slot),
+            escape(&e.title),
+            escape(&e.label),
+            names.join(", "),
+            t = e.start.to_rfc3339(),
+        );
+    }
+    let body = format!(
+        "<p>{state} Highlighted games are on now. <a href=\"/\">Decisions</a></p>\
+         <p>{} games in the next 24 hours, and {} later.</p>\
+         <table><tr><th>Starts<th>Channel<th>Game<th>Shown on</tr>{rows}</table>\
+         <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>",
+        soon.len(),
+        events.len() - soon.len()
+    );
+    Html(page("Live Events", &body)).into_response()
+}
+
+/// Repairs the guide without sending it anywhere, to show what Jellyfin would get.
+async fn guide_page(app: &App) -> Response {
+    let _one_at_a_time = app.scanning.lock().await;
+    let path = guide::path_for(&app.cfg.lineup_path);
+    let found = match read_guide(app, true, false).await {
+        Ok(f) => f.summary,
+        Err(e) => {
+            log::error!("couldn't read the guide at {path}: {e}");
+            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the guide: {e}")).into_response();
+        }
+    };
+    let mut body = format!(
+        "<p>What Jellyfin gets if its guide comes from here. {} listings read from <code>{}</code>. <a href=\"/\">Decisions</a></p>{}",
+        found.listings,
+        escape(&path),
+        row_table(&found)
+    );
+    for (name, titles) in ROWS.iter().zip(&found.on_now) {
+        let _ = write!(body, "<h2>{name} on Now</h2>");
+        if titles.is_empty() {
+            body += "<p>None right now.</p>";
+            continue;
+        }
+        body += "<ul>";
+        for (title, channels) in titles {
+            let more = if channels.len() > 3 { format!(" and {} more", channels.len() - 3) } else { String::new() };
+            let first = channels.iter().take(3).map(|c| escape(c)).collect::<Vec<_>>().join(", ");
+            let _ = write!(body, "<li><b>{}</b> <small>{first}{more}</small>", escape(title));
+        }
+        body += "</ul>";
+    }
+    Html(page("Guide", &body)).into_response()
 }
 
 fn escape(text: &str) -> String {
@@ -133,10 +370,17 @@ fn home(app: &App) -> String {
             t = d.time,
         );
     }
+    let sent = match &*app.repaired.lock().unwrap() {
+        Some(s) => {
+            format!("Guide last sent <time datetime=\"{t}\">{t}</time>.", t = s.at.unwrap_or_default().to_rfc3339())
+        }
+        None => "No guide sent since this started.".to_string(),
+    };
     page(
         "channel-steer",
         &format!(
             "<meta http-equiv=refresh content=30><p>{state}</p><p><a href=\"/on-now\">Scan the guide for matches on now</a></p>\
+             <p>{sent} <a href=\"/guide\">See what the guide repair does</a>, or <a href=\"/events\">what the event channels would show</a></p>\
              <table><tr><th>Time<th>Picked<th>Already playing<th>Why</tr>{rows}</table>\
              <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
         ),

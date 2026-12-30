@@ -145,10 +145,11 @@ dependencies = [
 
 [[package]]
 name = "channel-steer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures-util",
  "log",
  "regex",
  "reqwest",
@@ -167,6 +168,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link 0.2.1",
 ]
 

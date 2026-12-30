@@ -33,6 +33,18 @@ GUIDE = [
     ("Channel 9", "Local News", "", 0, {"is_live": True}),
     ("Home Channel", "House Hunters", "A Cabin in the Woods", 0, {}),
 ]
+# Channel, title, and description, as a guide that keeps everything in the text.
+RAW_GUIDE = [
+    ("Sports One", f"NFL Football - {GAME} \u1d38\u1da6\u1d5b\u1d49", "The Bills visit the Patriots. (sports) - 2027-01-03"),
+    ("Channel 4 Boston", f"NFL Football - {GAME} \u1d38\u1da6\u1d5b\u1d49", "The Bills visit the Patriots. (sports) - 2027-01-03"),
+    ("Sports Two UK", "NHL Hockey - Boston Bruins at Ottawa Senators \u1d38\u1da6\u1d5b\u1d49", "The Bruins are in Ottawa. (sports) - 2027-01-03"),
+    ("Movie Channel", "The Lighthouse Letters", "A keeper finds a stack of old mail. (movie) - 2009"),
+    ("Movie Channel 2", "The Lighthouse Letters", "A keeper finds a stack of old mail. (movie) - 2009"),
+    ("Film Classics (UK)", "Midnight Ferry (1956)", "A crossing goes wrong. (Thriller) - 1956"),
+    ("Kids Club", "Tiny Trains - The New Whistle", "Pip gets a present. (Animated, Children) - 2024-05-02"),
+    ("Channel 7", "Evening Report \u1d3a\u1d49\u02b7", "The day's headlines. (news) - 2027-01-03"),
+    ("Home Channel", "House Hunters - A Cabin in the Woods", "They want a view. (Reality) - 2019-03-01"),
+]
 IDS = [f"0000000a-0000-4000-8000-0000000000{i:02}" for i in range(len(GUIDE))]
 NOW = datetime.now(timezone.utc)
 playing = ["Sports One", "Comedy East"]
@@ -57,9 +69,21 @@ class Fake(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def answer_guide(self):
+        clock = "%Y%m%d%H%M%S +0000"
+        start, stop = (NOW - timedelta(minutes=20)).strftime(clock), (NOW + timedelta(hours=2)).strftime(clock)
+        channels = "".join(f'<channel id="{i}"><display-name>{g[0]}</display-name></channel>' for i, g in enumerate(RAW_GUIDE))
+        listings = "".join(f'<programme start="{start}" stop="{stop}" channel="{i}"><title>{g[1]}</title><desc>{g[2]}</desc></programme>'
+                           for i, g in enumerate(RAW_GUIDE))
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(f"<tv>{channels}{listings}</tv>".encode())
+
     def do_GET(self):
         base = f"http://{self.headers['Host']}"
-        if self.path == "/hdhr/lineup.json":
+        if self.path == "/output/epg":
+            self.answer_guide()
+        elif self.path == "/hdhr/lineup.json":
             self.answer([{"GuideName": g[0], "URL": f"{base}/proxy/ts/stream/{i}"} for g, i in zip(GUIDE, IDS)])
         elif self.path == "/proxy/ts/status":
             self.answer({"channels": [{"channel_id": i, "state": "active", "client_count": 1, "clients": []}
@@ -80,7 +104,7 @@ def main():
     at = "http://127.0.0.1:9797"
     with tempfile.TemporaryDirectory() as data:
         env = {**os.environ, "DISPATCHARR_URL": f"http://127.0.0.1:{server.server_port}", "MODE": "steer",
-               "PORT": "9797", "DATA_DIR": data}
+               "EVENT_CHANNELS": "10", "PORT": "9797", "DATA_DIR": data}
         app = subprocess.Popen([ROOT / "target/release/channel-steer"], env=env)
         try:
             for _ in range(50):
@@ -97,7 +121,7 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
                 page = browser.new_page(viewport={"width": 1000, "height": 400}, device_scale_factor=2)
-                for path, name in (("/", "decisions"), ("/on-now", "on-now")):
+                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide"), ("/events", "events")):
                     page.goto(at + path)
                     # The same times every run, so a picture only changes when the page does.
                     page.evaluate("""document.querySelectorAll('time').forEach(

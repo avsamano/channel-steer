@@ -1,0 +1,58 @@
+# The Guide Repair
+
+Jellyfin's Movies, Sports, Kids, and News rows, and the filters in its guide, only work when each listing has a category Jellyfin knows. Some guides leave the category out and write it in the description instead, like "(Sitcom) - 2009-05-18". The information is there, but Jellyfin doesn't read it.
+
+channel-steer can pass the guide from Dispatcharr to Jellyfin and add the missing fields on the way. Dispatcharr's own guide isn't changed. This works separately from matching, so it runs whether `MODE` is `log` or `steer`.
+
+## See What It Would Do
+
+Open `http://my-server:9292/guide`. It reads your whole guide, counts the listings in each of Jellyfin's rows before and after, and lists what would be in each row right now. Nothing is sent to Jellyfin.
+
+![The Guide page, with a table of listings before and after for Movies, Sports, Kids, and News, then the titles on now in each row](images/guide.png)
+
+If a row was already full before the repair, your guide has its categories and you may not need this.
+
+## Turn It On
+
+1. In Jellyfin's dashboard, open the Live TV settings and note the address of your XMLTV guide provider, so you can go back to it.
+2. Change only the host and port. For example, `http://my-server:9191/output/epg` becomes `http://my-server:9292/output/epg`. Keep a profile name or anything after a `?` as it is.
+3. Run the **Refresh Guide** scheduled task.
+
+If the provider points at some other guide, use the address from Dispatcharr's **EPG** button with the port changed. Its channels need to match your tuner's.
+
+To turn it off, put the old address back and run Refresh Guide again.
+
+Jellyfin refreshes its guide once a day by default. If your guide changes during the day, as sports and event channels often do, set the Refresh Guide task to run every 4 to 6 hours.
+
+## What It Adds
+
+| In your guide | What Jellyfin gets |
+| --- | --- |
+| "(movie) - 2001" at the end of a description | The Movies row, and the year |
+| "(Comedy drama) - 2003" on a listing named "Calendar Days (2003)" that runs 70 minutes or more | The Movies row |
+| "(sports)", "(Basketball)", "(Sports event)", and similar | The Sports row |
+| Two NFL, NBA, NHL, or MLB teams, like "Miami Heat @ Dallas Mavericks" | The Sports row, unless the title names another day |
+| "(Kids)", "(Children)", or "(family)" | The Kids row |
+| "(news)", "(Weather)", or "(Newsmagazine)" | The News row |
+| Other kinds it knows, like "(Sitcom)" | A genre on the listing |
+| Raised or bracketed labels, like "ᴸᶦᵛᵉ" and "(New)" | Jellyfin's own Live and New badges, with a clean title |
+| "House Hunters - A Cabin in the Woods" | The show's name, with the episode's name in its own field |
+| "(S6, ep 4)" | The season and episode number |
+
+Everything else passes through as it was. A field the guide already has is never replaced.
+
+## What It Leaves Alone
+
+- **Titles with a dash that might not be a show.** "Far Mission - Fallout" is only split when the guide says it's a kind of show.
+- **Titles of games.** Jellyfin's guide only shows the title on a TV, so "NHL Hockey - Rangers at Bruins" stays whole.
+- **Channels with nothing on**, like "No Game Today".
+- **Documentaries.** Jellyfin counts the category "Documentary" as news. They're labeled "Documentaries" so they stay out of the News row.
+- **Films about sports.** They only go in the Movies row.
+
+Listings with no category and no known teams stay out of the rows, because the guide gives nothing to go on.
+
+## If Something Goes Wrong
+
+If Dispatcharr stops partway through, channel-steer breaks off the download instead of passing on half a guide. Current versions of Jellyfin then keep using the last one they downloaded. While the provider points at channel-steer, Jellyfin can't get a new guide if the container is stopped.
+
+The guide itself isn't saved. It's repaired a piece at a time as it passes through.

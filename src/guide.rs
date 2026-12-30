@@ -1,0 +1,689 @@
+//! Repairs Dispatcharr's XMLTV guide on its way to Jellyfin.
+//!
+//! Some guides write the category, year, and episode into the title and description instead
+//! of the fields Jellyfin reads. This adds the missing fields. Everything it doesn't
+//! understand passes through unchanged.
+
+use crate::events::{self, Candidate};
+use crate::listing::{Listing, norm, say_once, split_title, take_labels};
+use crate::matcher::{matchup, nothing_on};
+use crate::teams;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
+use std::sync::LazyLock;
+
+/// The rows and filters Jellyfin has for live TV.
+pub const ROWS: [&str; 4] = ["Movies", "Sports", "Kids", "News"];
+const SPORTS: usize = 1;
+
+/// The default category names behind each row, from Jellyfin's ListingsProviderInfo.cs.
+/// A category has to be exactly one of these, ignoring capitals.
+const JELLYFIN: [&[&str]; 4] = [
+    &["movie"],
+    &["sports", "basketball", "baseball", "football"],
+    &["kids", "family", "children", "childrens", "disney"],
+    &["news", "journalism", "documentary", "current affairs"],
+];
+
+/// More than any real listing or channel list needs.
+const MAX_BUFFER: usize = 64 << 20;
+const MAX_TITLES: usize = 500;
+const MAX_CANDIDATES: usize = 30_000;
+
+fn rows_for<'a>(categories: impl IntoIterator<Item = &'a str>) -> [bool; 4] {
+    let mut rows = [false; 4];
+    for c in categories {
+        for (row, names) in rows.iter_mut().zip(JELLYFIN) {
+            *row |= names.iter().any(|n| n.eq_ignore_ascii_case(c));
+        }
+    }
+    rows
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Movie,
+    Sport,
+    Kids,
+    News,
+    Show,
+}
+
+/// What guides call things, by kind. The names are in `norm` form.
+static KINDS: LazyLock<HashMap<&str, Kind>> = LazyLock::new(|| {
+    let lists = [
+        (Kind::Movie, "movie|movies|film|feature film|tv movie"),
+        (
+            Kind::Sport,
+            "sports|sport|sports event|sport event|sports non event|sports talk|classic sport event|playoff sports|\
+             multi sport event|action sports|football|american football|basketball|baseball|softball|hockey|field hockey|\
+             soccer|golf|tennis|table tennis|cricket|rugby|rugby union|rugby league|lacrosse|volleyball|boxing|wrestling|\
+             pro wrestling|mixed martial arts|mma|martial arts|ufc|auto racing|motorsports|motor sports|motorcycle racing|\
+             motorcycle|horse racing|rodeo|cycling|triathlon|gymnastics|figure skating|skiing|alpine skiing|snowboarding|\
+             bowling|billiards|snooker|darts|badminton|weightlifting|surfing",
+        ),
+        (Kind::Kids, "kids|kids and family|children|childrens|family"),
+        (Kind::News, "news|newsmagazine|news magazine|news and documentary|weather|current affairs"),
+        (
+            Kind::Show,
+            "reality|reality tv|competition reality|sitcom|comedy|comedy drama|dark comedy|romantic comedy|standup|game show|\
+             game shows|series|miniseries|drama|crime drama|historical drama|docudrama|documentary|docu series|biography|\
+             history|law|legal|crime|true crime|talk|talk show|talk shows|interview|entertainment|special|specials|\
+             animated|animation|anime|action|action and adventure|adventure|thriller|suspense|mystery|horror|paranormal|\
+             science fiction|sci fi|sci fi and fantasy|fantasy|romance|western|war|variety|cooking|food|music|concert|musical|\
+             performing arts|soap|soaps|holiday|medical|travel|classic tv|religious|house garden|home improvement|\
+             outdoors|hunting|fishing|science|technology|nature|animals|how to|public affairs|politics|educational|\
+             anthology|health|exercise|auto|automotive|fashion|collectibles|auction|shopping|consumer|community|\
+             lifestyle|awards|poker",
+        ),
+    ];
+    lists.iter().flat_map(|(kind, names)| names.split('|').map(|n| (n.trim(), *kind))).collect()
+});
+
+/// The name to write for a guide's own category.
+fn label(raw: &str) -> String {
+    let raw = raw.trim();
+    // Jellyfin counts "Documentary" as news, which would put nature films in the News row.
+    if norm(raw) == "documentary" {
+        return "Documentaries".into();
+    }
+    let mut chars = raw.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+fn decode(text: &str) -> String {
+    static CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos));").unwrap());
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    CODE.replace_all(text, |c: &regex::Captures| {
+        let number = c
+            .get(1)
+            .and_then(|d| d.as_str().parse().ok())
+            .or_else(|| c.get(2).and_then(|h| u32::from_str_radix(h.as_str(), 16).ok()));
+        match (number, c.get(3).map(|n| n.as_str())) {
+            (Some(n), _) => char::from_u32(n).map_or_else(|| c[0].to_string(), String::from),
+            (_, Some("amp")) => "&".into(),
+            (_, Some("lt")) => "<".into(),
+            (_, Some("gt")) => ">".into(),
+            (_, Some("quot")) => "\"".into(),
+            _ => "'".into(),
+        }
+    })
+    .into_owned()
+}
+
+fn encode(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The first `<name>text</name>` in a listing: where its text is, and where the element ends.
+fn element(xml: &str, name: &str) -> Option<(std::ops::Range<usize>, usize)> {
+    let mut from = 0;
+    loop {
+        let at = from + xml[from..].find(&format!("<{name}"))?;
+        let after = at + 1 + name.len();
+        match xml.as_bytes().get(after)? {
+            b'>' | b' ' => {
+                let open = after + xml[after..].find('>')? + 1;
+                if xml[..open].ends_with("/>") {
+                    return None;
+                }
+                let close = open + xml[open..].find(&format!("</{name}>"))?;
+                return Some((open..close, close + name.len() + 3));
+            }
+            _ => from = after,
+        }
+    }
+}
+
+fn attribute(xml: &str, name: &str) -> Option<String> {
+    let tag = &xml[..xml.find('>')?];
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    Some(decode(&tag[at..at + tag[at..].find('"')?]))
+}
+
+fn time(text: Option<String>) -> Option<DateTime<Utc>> {
+    let text = text?;
+    DateTime::parse_from_str(&text, "%Y%m%d%H%M%S %z").ok().map(|t| t.with_timezone(&Utc))
+}
+
+/// What the end of a description says: "(Sitcom) - 2009-05-18", "(movie) - 2001", "(S6, ep 4)".
+#[derive(Default)]
+struct Ending {
+    names: Vec<String>,
+    year: Option<String>,
+    /// The date is a year and nothing more.
+    year_only: bool,
+}
+
+fn ending(description: &str) -> Ending {
+    static TAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(([^()]{2,120})\)\s*(?:-\s*((?:19|20)\d\d)(-?\d\d-?\d\d)?)?\s*$").unwrap());
+    static BETWEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*,\s*|\s+/\s+").unwrap());
+    let Some(c) = TAIL.captures(description) else {
+        return Ending::default();
+    };
+    Ending {
+        // "Kids + Family" is one category, so a plus sign doesn't separate them.
+        names: BETWEEN.split(&c[1].replace(" + ", " & ")).map(str::to_string).collect(),
+        year: c.get(2).map(|y| y.as_str().to_string()),
+        year_only: c.get(2).is_some() && c.get(3).is_none(),
+    }
+}
+
+fn episode_number(text: &str) -> Option<(u32, u32)> {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,4})[ ,.]*E(?:p(?:isode)?)?\.? ?(\d{1,4})\b").unwrap());
+    let c = NUMBER.captures(text)?;
+    let (season, episode) = (c[1].parse().ok()?, c[2].parse().ok()?);
+    (season > 0 && episode > 0).then_some((season, episode))
+}
+
+/// Two teams it knows, like "Miami Heat @ Dallas Mavericks". Event channels often keep the
+/// name of a game from some other day, and that isn't a game to list now.
+fn is_game(item: &Listing) -> bool {
+    static VERSUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i) (?:at|@|vs?\.?) ").unwrap());
+    VERSUS.is_match(&item.title)
+        && !item.titled_for_another_day()
+        && matchup(item).is_some_and(|(a, b)| teams::INDEX.contains_key(&a) && teams::INDEX.contains_key(&b))
+}
+
+struct Repaired {
+    xml: String,
+    title: String,
+    before: [bool; 4],
+    after: [bool; 4],
+}
+
+/// One `<programme>` element. None means there's nothing here to work with.
+fn repair(xml: &str) -> Option<Repaired> {
+    static CATEGORY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<category(?: [^>]*)?>([^<]*)</category>").unwrap());
+    static YEAR_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(((?:19|20)\d\d)\)$").unwrap());
+
+    let (title_at, title_end) = element(xml, "title")?;
+    let raw_title = decode(&xml[title_at.clone()]);
+    let (title, labels) = take_labels(&raw_title);
+    let title = say_once(&title).to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let sub = element(xml, "sub-title");
+    let desc = element(xml, "desc");
+    let description = desc.as_ref().map(|(r, _)| decode(&xml[r.clone()])).unwrap_or_default();
+    let had: Vec<String> = CATEGORY.captures_iter(xml).map(|c| decode(&c[1]).trim().to_string()).collect();
+    let before = rows_for(had.iter().map(String::as_str));
+
+    let (start, stop) = (time(attribute(xml, "start")), time(attribute(xml, "stop")));
+    let item = Listing { title: title.clone(), description: description.clone(), start, ..Default::default() };
+    if nothing_on(&item) {
+        return Some(Repaired { xml: xml.to_string(), title, before, after: before });
+    }
+
+    let end = ending(&description);
+    let known: Vec<(String, Kind)> =
+        had.iter().chain(&end.names).filter_map(|n| KINDS.get(norm(n).as_str()).map(|k| (label(n), *k))).collect();
+    let is = |kind: Kind| known.iter().any(|(_, k)| *k == kind);
+    let length = stop.zip(start).map(|(e, s)| (e - s).num_minutes());
+    // Some film channels only give the genre, as in "Calendar Girls (2003)" and "(Comedy drama) - 2003".
+    let named_like_a_movie = end.year_only
+        && !known.is_empty()
+        && length.is_some_and(|m| m >= 70)
+        && YEAR_TITLE.captures(&title).is_some_and(|c| Some(&c[1]) == end.year.as_deref());
+    let movie = is(Kind::Movie) || (named_like_a_movie && !is(Kind::Sport));
+    // A film about football isn't football.
+    let sport = !movie && (before[SPORTS] || is(Kind::Sport) || is_game(&item));
+
+    let mut add: Vec<String> = vec![];
+    for (on, name) in [(movie, "Movie"), (sport, "Sports"), (is(Kind::Kids), "Kids"), (is(Kind::News), "News")] {
+        if on {
+            add.push(name.into());
+        }
+    }
+    let genres = known.iter().filter(|(_, k)| match k {
+        Kind::Movie => false,
+        Kind::Sport => !movie,
+        _ => true,
+    });
+    add.extend(genres.map(|(n, _)| n.clone()));
+    let mut categories = had;
+    let mut fields = String::new();
+    if movie
+        && !xml.contains("<date>")
+        && let Some(year) = &end.year
+    {
+        let _ = write!(fields, "\n    <date>{year}</date>");
+    }
+    for name in add {
+        if !categories.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+            let _ = write!(fields, "\n    <category>{}</category>", encode(&name));
+            categories.push(name);
+        }
+    }
+
+    // Only a show has episodes. "Mission: Impossible - Fallout" has to stay whole, and so does
+    // "NHL Hockey - Rangers at Bruins", because Jellyfin's TV guide only shows the title.
+    let show = !movie && !sport && !known.is_empty();
+    let parts = if show && sub.is_none() && !title.contains('|') { split_title(&title) } else { None };
+    if (show || sub.is_some())
+        && !sport
+        && !movie
+        && !xml.contains("<episode-num")
+        && let Some((s, e)) = episode_number(&raw_title).or_else(|| episode_number(&description))
+    {
+        let _ = write!(fields, "\n    <episode-num system=\"xmltv_ns\">{}.{}.</episode-num>", s - 1, e - 1);
+    }
+    let labeled = |names: &[&str]| labels.iter().any(|l| names.contains(&l.as_str()));
+    let mut flags = String::new();
+    for (on, tag) in [
+        (labeled(&["repeat", "rerun", "replay"]), "previously-shown"),
+        (labeled(&["premiere"]), "premiere"),
+        (labeled(&["new"]), "new"),
+        (labeled(&["live"]), "live"),
+    ] {
+        if on && !xml.contains(&format!("<{tag}")) {
+            let _ = write!(flags, "\n    <{tag} />");
+        }
+    }
+
+    // "NHL Hockey : Stars at Senators" reads better without the space.
+    let whole = if sport { title.replace(" : ", ": ") } else { title.clone() };
+    let (name, episode) = parts.unwrap_or((whole, String::new()));
+    let last = [Some(title_end), sub.map(|s| s.1), desc.map(|d| d.1)].into_iter().flatten().max()?;
+    let close = xml.rfind("</programme>").filter(|c| *c >= last)?;
+    let tail = xml[last..close].trim_end();
+    let mut out = String::with_capacity(xml.len() + fields.len() + flags.len() + 64);
+    out.push_str(&xml[..title_at.start]);
+    // Untouched text keeps its own encoding.
+    if name == raw_title {
+        out.push_str(&xml[title_at.clone()])
+    } else {
+        out.push_str(&encode(&name))
+    }
+    out.push_str(&xml[title_at.end..title_end]);
+    if !episode.is_empty() {
+        let _ = write!(out, "\n    <sub-title>{}</sub-title>", encode(&episode));
+    }
+    out.push_str(&xml[title_end..last]);
+    out.push_str(&fields);
+    out.push_str(tail);
+    out.push_str(&flags);
+    out.push_str("\n  </programme>");
+    let after = rows_for(categories.iter().map(String::as_str));
+    Some(Repaired { xml: out, title: name, before, after })
+}
+
+/// What a repair did, for the status pages.
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub at: Option<DateTime<Utc>>,
+    pub listings: usize,
+    /// How many listings each of Jellyfin's rows had, and has now.
+    pub before: [usize; 4],
+    pub after: [usize; 4],
+    /// Titles showing now in each row, with their channels.
+    pub on_now: [BTreeMap<String, Vec<String>>; 4],
+}
+
+impl Summary {
+    pub fn counts(&self) -> String {
+        let rows: Vec<String> =
+            (0..4).map(|i| format!("{} {} to {}", ROWS[i], self.before[i], self.after[i])).collect();
+        format!("{} listings. {}", self.listings, rows.join(", "))
+    }
+}
+
+/// The end of a repaired guide, with room to add to it.
+pub struct Finished {
+    pub before_end: Vec<u8>,
+    pub end_tag: Vec<u8>,
+    pub candidates: Vec<Candidate>,
+    pub summary: Summary,
+}
+
+/// Takes the guide in pieces of any size, and gives back the repaired guide.
+pub struct Repairer {
+    held: Vec<u8>,
+    searched: usize,
+    names: HashMap<String, String>,
+    keep_titles: bool,
+    /// Listings that may be live games, if event channels are on.
+    candidates: Option<Vec<Candidate>>,
+    /// Dispatcharr's address in picture links, and the one Jellyfin can open.
+    address: Option<(String, String)>,
+    summary: Summary,
+}
+
+impl Repairer {
+    pub fn new(keep_titles: bool, want_events: bool, internal: &str, public: &str) -> Self {
+        Self {
+            held: vec![],
+            searched: 0,
+            names: HashMap::new(),
+            keep_titles,
+            candidates: want_events.then(Vec::new),
+            address: (internal != public).then(|| (format!("{internal}/"), format!("{public}/"))),
+            summary: Summary { at: Some(Utc::now()), ..Default::default() },
+        }
+    }
+
+    pub fn push(&mut self, piece: &[u8]) -> Result<Vec<u8>, String> {
+        const END: &[u8] = b"</programme>";
+        self.held.extend_from_slice(piece);
+        let mut out = Vec::with_capacity(piece.len() * 5 / 4);
+        let mut done = 0;
+        let mut from = self.searched;
+        while let Some(at) = find(&self.held[from..], END) {
+            let end = from + at + END.len();
+            let block = self.held[done..end].to_vec();
+            self.block(&block, &mut out);
+            done = end;
+            from = end;
+        }
+        self.held.drain(..done);
+        // The end tag may be split between two pieces.
+        self.searched = self.held.len().saturating_sub(END.len());
+        if self.held.len() > MAX_BUFFER {
+            return Err("the guide has a listing that never ends".into());
+        }
+        Ok(out)
+    }
+
+    /// Whatever is left. A guide that stops early is an error, so Jellyfin keeps its old one.
+    pub fn finish(mut self) -> Result<Finished, String> {
+        if find(&self.held, b"</tv>").is_none() {
+            return Err("the guide was cut short".into());
+        }
+        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.held)).into_owned();
+        let end = rest.rfind("</tv>").unwrap_or(0);
+        let (mut before_end, mut end_tag) = (vec![], vec![]);
+        self.text(&rest[..end], &mut before_end);
+        self.text(&rest[end..], &mut end_tag);
+        let candidates = self.candidates.take().unwrap_or_default();
+        Ok(Finished { before_end, end_tag, candidates, summary: self.summary })
+    }
+
+    fn text(&self, text: &str, out: &mut Vec<u8>) {
+        match &self.address {
+            Some((from, to)) if text.contains(from) => out.extend_from_slice(text.replace(from, to).as_bytes()),
+            _ => out.extend_from_slice(text.as_bytes()),
+        }
+    }
+
+    fn block(&mut self, block: &[u8], out: &mut Vec<u8>) {
+        let text = String::from_utf8_lossy(block);
+        let start = text.find("<programme").unwrap_or(0);
+        let (head, listing) = text.split_at(start);
+        if self.keep_titles || self.candidates.is_some() {
+            self.learn_names(head);
+        }
+        self.text(head, out);
+        self.summary.listings += 1;
+        let Some(fixed) = repair(listing) else {
+            return self.text(listing, out);
+        };
+        for i in 0..4 {
+            self.summary.before[i] += fixed.before[i] as usize;
+            self.summary.after[i] += fixed.after[i] as usize;
+        }
+        if self.keep_titles && fixed.after.contains(&true) {
+            self.note_if_on_now(listing, &fixed);
+        }
+        if fixed.after[SPORTS] {
+            self.note_if_event(listing);
+        }
+        self.text(&fixed.xml, out);
+    }
+
+    fn note_if_event(&mut self, listing: &str) {
+        let now = self.summary.at.unwrap_or_default();
+        let Some(candidates) = self.candidates.as_mut().filter(|c| c.len() < MAX_CANDIDATES) else {
+            return;
+        };
+        let text = |name: &str| element(listing, name).map(|(r, _)| decode(&listing[r])).unwrap_or_default();
+        let when = |name: &str| time(attribute(listing, name)).map(|t| t.to_rfc3339());
+        let guide_id = attribute(listing, "channel").unwrap_or_default();
+        let channel = self.names.get(&guide_id).unwrap_or(&guide_id);
+        let program = serde_json::json!({
+            "title": text("title"), "sub_title": text("sub-title"), "description": text("desc"),
+            "start_time": when("start"), "end_time": when("stop"),
+            "is_live": listing.contains("<live"), "is_new": listing.contains("<new"),
+        });
+        let mut item = Listing::new(channel, &program);
+        item.previously_shown |= listing.contains("<previously-shown");
+        if events::wanted(&item, now) {
+            let icon = listing.find("<icon ").and_then(|at| attribute(&listing[at..], "src"));
+            candidates.push(Candidate { guide_id, item, icon });
+        }
+    }
+
+    fn learn_names(&mut self, head: &str) {
+        for channel in head.split("<channel ").skip(1) {
+            let channel = format!("<channel {channel}");
+            if let (Some(id), Some((name, _))) = (attribute(&channel, "id"), element(&channel, "display-name")) {
+                self.names.insert(id, decode(&channel[name]));
+            }
+        }
+    }
+
+    fn note_if_on_now(&mut self, listing: &str, fixed: &Repaired) {
+        let now = self.summary.at.unwrap_or_default();
+        let (Some(start), Some(stop)) = (time(attribute(listing, "start")), time(attribute(listing, "stop"))) else {
+            return;
+        };
+        if start > now || stop <= now {
+            return;
+        }
+        let id = attribute(listing, "channel").unwrap_or_default();
+        let channel = self.names.get(&id).cloned().unwrap_or(id);
+        for (row, titles) in fixed.after.iter().zip(&mut self.summary.on_now) {
+            if *row && (titles.len() < MAX_TITLES || titles.contains_key(&fixed.title)) {
+                titles.entry(fixed.title.clone()).or_default().push(channel.clone());
+            }
+        }
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = needle[0];
+    let mut from = 0;
+    while let Some(i) = hay[from..].iter().position(|b| *b == first) {
+        let at = from + i;
+        if hay[at..].starts_with(needle) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// The guide address that goes with a lineup, keeping its channel profile.
+pub fn path_for(lineup: &str) -> String {
+    let profile = lineup.trim_start_matches("/hdhr/").split('/').next().unwrap_or("");
+    match profile {
+        "" | "lineup.json" | "output_profile" => "/output/epg".into(),
+        name => format!("/output/epg/{name}"),
+    }
+}
+
+/// True for the addresses Dispatcharr serves its guide on.
+pub fn is_guide(path: &str) -> bool {
+    path.strip_prefix("/output/epg").is_some_and(|rest| {
+        rest.is_empty() || (rest.starts_with('/') && !rest[1..].trim_end_matches('/').contains('/'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(title: &str, desc: &str, extra: &str) -> String {
+        format!(
+            "<programme start=\"20270105010000 +0000\" stop=\"20270105030000 +0000\" channel=\"7\">\n    <title>{title}</title>\n    <desc>{desc}</desc>{extra}\n  </programme>"
+        )
+    }
+
+    fn fixed(title: &str, desc: &str) -> String {
+        repair(&listing(title, desc, "")).unwrap().xml
+    }
+
+    fn rows(title: &str, desc: &str) -> Vec<&'static str> {
+        let after = repair(&listing(title, desc, "")).unwrap().after;
+        ROWS.into_iter().zip(after).filter(|(_, on)| *on).map(|(r, _)| r).collect()
+    }
+
+    #[test]
+    fn categories_come_from_the_description() {
+        assert_eq!(rows("Harbor Lights", "Two rivals meet. (movie) - 2001"), ["Movies"]);
+        assert_eq!(rows("Evening Report", "Headlines. (news) - 2027-01-04"), ["News"]);
+        assert_eq!(rows("Tiny Trains", "A new friend. (Kids + Family) - 2022"), ["Kids"]);
+        assert_eq!(
+            rows("Hoops Tonight", "Talk. (Show, Sports non-event, Sports talk, Basketball) - 20131111"),
+            ["Sports"]
+        );
+        assert_eq!(rows("Coastal Kitchens", "Soup. (Cooking, House/garden)"), [""; 0]);
+        assert!(
+            fixed("Coastal Kitchens", "Soup. (Cooking, House/garden)").contains("<category>House/garden</category>")
+        );
+    }
+
+    #[test]
+    fn ordinary_words_in_brackets_are_not_categories() {
+        for desc in ["He returns (again).", "With the band (Part 2)", "(Semifinal)", ""] {
+            let xml = listing("Some Show", desc, "");
+            assert!(!repair(&xml).unwrap().xml.contains("<category>"), "{desc}");
+        }
+    }
+
+    #[test]
+    fn documentaries_are_not_news() {
+        assert_eq!(rows("Deep Rivers", "Fish. (Documentary, Nature) - 2020-02-01"), [""; 0]);
+        assert!(fixed("Deep Rivers", "Fish. (Documentary)").contains("<category>Documentaries</category>"));
+    }
+
+    #[test]
+    fn a_movie_about_a_sport_is_only_a_movie() {
+        assert_eq!(rows("The Long Season", "A team. (Movie, Football, Drama) - 1998"), ["Movies"]);
+        assert!(fixed("The Long Season", "A team. (Movie, Football) - 1998").contains("<date>1998</date>"));
+    }
+
+    #[test]
+    fn film_channels_that_only_give_a_genre() {
+        assert_eq!(rows("Paper Moons (2003)", "A calendar. (Comedy drama) - 2003"), ["Movies"]);
+        assert_eq!(rows("Paper Moons (2003)", "A calendar. (Comedy drama) - 2003-05-06"), [""; 0]);
+        assert_eq!(rows("Paper Moons (2003)", "A calendar."), [""; 0]);
+    }
+
+    #[test]
+    fn games_are_found_by_team() {
+        assert_eq!(rows("Miami Heat @ Dallas Mavericks", ""), ["Sports"]);
+        assert_eq!(rows("NHL: Dallas vs Ottawa @ Jan 4 8:00 PM", ""), ["Sports"]);
+        assert_eq!(rows("Hockey: Kings vs Rangers (2027-01-04 20:00:05)", ""), ["Sports"]);
+        // Event channels that still have another day's game.
+        assert_eq!(rows("Kings vs Rangers @ Nov 19 6:00 PM", ""), [""; 0]);
+        assert_eq!(rows("Hockey: Kings vs Rangers (2027-01-06 20:00:05)", ""), [""; 0]);
+        assert_eq!(rows("Dinner at Home", ""), [""; 0]);
+        assert_eq!(rows("No Game Today", ""), [""; 0]);
+        assert_eq!(rows("[MLB] Athletics - Next: Thu Mar 25, 4:12 PM EDT", "No game today. (Baseball)"), [""; 0]);
+        let xml = fixed("NHL Hockey - Dallas Stars at Ottawa Senators - Dallas Stars at Ottawa Senators", "Hockey.");
+        assert!(xml.contains("<title>NHL Hockey - Dallas Stars at Ottawa Senators</title>"), "{xml}");
+        assert!(fixed("NHL Hockey : Dallas Stars at Ottawa Senators", "").contains("<title>NHL Hockey: Dallas"));
+    }
+
+    #[test]
+    fn labels_become_flags() {
+        let xml = fixed("College Football - Old Bowl: SMU vs. UCLA ᴸᶦᵛᵉ", "Both teams. (sports) - 2027-01-04");
+        assert!(xml.contains("<title>College Football - Old Bowl: SMU vs. UCLA</title>"), "{xml}");
+        assert!(xml.contains("<live />") && !xml.contains("<sub-title>"), "{xml}");
+        let xml = repair(&listing("Quiz Hour ᴺᵉʷ", "", "\n    <new />")).unwrap().xml;
+        assert_eq!(xml.matches("<new").count(), 1);
+    }
+
+    #[test]
+    fn episode_names_move_only_for_shows() {
+        let xml = fixed("Cobalt Street - Money &amp; Nothing", "Bills. (Crime drama, Action) - 2004-03-01");
+        assert!(xml.contains("<title>Cobalt Street</title>\n    <sub-title>Money &amp; Nothing</sub-title>"), "{xml}");
+        for desc in ["Stunts. (movie) - 2018", "Stunts."] {
+            assert!(fixed("Far Mission - Fallout", desc).contains("<title>Far Mission - Fallout</title>"));
+        }
+    }
+
+    #[test]
+    fn episode_numbers() {
+        assert_eq!(episode_number("Join us! (S6, ep 4)"), Some((6, 4)));
+        assert_eq!(episode_number("(S2 Ep8/10)"), Some((2, 8)));
+        assert_eq!(episode_number("(S1, E12)"), Some((1, 12)));
+        assert_eq!(episode_number("The S5 engine"), None);
+        assert_eq!(episode_number("(S0, ep 3)"), None);
+    }
+
+    #[test]
+    fn fields_already_there_are_kept() {
+        let xml = listing(
+            "NFL Football",
+            "",
+            "\n    <category>Sports event</category>\n    <icon src=\"http://a/b?c=1&amp;d=2\" />",
+        );
+        let r = repair(&xml).unwrap();
+        assert!(!r.before[SPORTS] && r.after[SPORTS] && !r.after[0]);
+        assert!(r.xml.contains("<category>Sports event</category>") && r.xml.contains("c=1&amp;d=2"));
+        assert!(r.xml.contains("<category>Sports</category>"));
+    }
+
+    #[test]
+    fn same_result_however_the_guide_is_cut_up() {
+        let guide = format!(
+            "<?xml version=\"1.0\"?>\n<tv>\n  <channel id=\"7\">\n    <display-name>Éa &amp; B</display-name>\n  </channel>\n  {}\n  {}\n</tv>\n",
+            listing("Tiny Trains ᴺᵉʷ", "Été. (Kids) - 2022", ""),
+            listing("Harbor Lights", "(movie) - 2001", "")
+        );
+        let run = |size: usize| {
+            let mut r = Repairer::new(true, false, "http://a", "http://a");
+            let mut out = vec![];
+            for piece in guide.as_bytes().chunks(size) {
+                out.extend(r.push(piece).unwrap());
+            }
+            let Finished { before_end, end_tag, summary, .. } = r.finish().unwrap();
+            out.extend(before_end);
+            out.extend(end_tag);
+            (String::from_utf8(out).unwrap(), summary.after)
+        };
+        let whole = run(1 << 20);
+        assert_eq!(whole.1, [1, 0, 1, 0]);
+        assert!(whole.0.ends_with("</tv>\n") && whole.0.contains("<display-name>Éa &amp; B</display-name>"));
+        for size in [1, 7, 64] {
+            assert_eq!(run(size), whole);
+        }
+    }
+
+    #[test]
+    fn a_guide_cut_short_is_an_error() {
+        let mut r = Repairer::new(false, false, "http://a", "http://a");
+        r.push(format!("<tv>{}", listing("A", "", "")).as_bytes()).unwrap();
+        assert!(r.finish().is_err());
+    }
+
+    #[test]
+    fn memory_is_capped() {
+        let mut r = Repairer::new(false, false, "http://a", "http://a");
+        let piece = vec![b'x'; 8 << 20];
+        assert!((0..20).any(|_| r.push(&piece).is_err()));
+        assert!(r.held.len() <= MAX_BUFFER + piece.len());
+    }
+
+    #[test]
+    fn guide_addresses() {
+        assert_eq!(path_for("/hdhr/lineup.json"), "/output/epg");
+        assert_eq!(path_for("/hdhr/Family/lineup.json"), "/output/epg/Family");
+        assert_eq!(path_for("/hdhr/output_profile/2/lineup.json"), "/output/epg");
+        for (path, ok) in
+            [("/output/epg", true), ("/output/epg/Family/", true), ("/output/epgx", false), ("/output/epg/a/b", false)]
+        {
+            assert_eq!(is_guide(path), ok, "{path}");
+        }
+    }
+}

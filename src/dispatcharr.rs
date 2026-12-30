@@ -95,6 +95,28 @@ impl Dispatcharr {
         Ok((res.text().await.map_err(|e| root(&e))?, kind))
     }
 
+    /// Start downloading the guide. It can be large, and Dispatcharr may need a while to build it.
+    pub async fn guide(&self, path: &str) -> Result<reqwest::Response, Error> {
+        let request = self.http.get(format!("{}{path}", self.cfg.internal)).timeout(Duration::from_secs(900));
+        let res = request.send().await.map_err(|e| root(&e))?;
+        if res.status().is_success() { Ok(res) } else { Err(format!("error {}", res.status())) }
+    }
+
+    /// Every channel's number, ID, and name, in lineup order.
+    pub async fn numbered(&self) -> Result<Vec<(String, String, String)>, Error> {
+        let rows = self.call(&self.cfg.lineup_path, None).await?;
+        let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        Ok(rows
+            .as_array()
+            .ok_or("the lineup isn't a list")?
+            .iter()
+            .filter_map(|c| {
+                let id = stream_channel(path_of(c["URL"].as_str()?))?;
+                Some((text(&c["GuideNumber"]), id, c["GuideName"].as_str().unwrap_or("").to_string()))
+            })
+            .collect())
+    }
+
     /// Channel IDs and names in lineup order. Reloaded hourly, or for an unknown channel.
     pub async fn lineup(&self, wanted: Option<&str>) -> Result<Arc<Vec<(String, String)>>, Error> {
         {
@@ -210,7 +232,7 @@ impl Dispatcharr {
 }
 
 /// The innermost message, which is the useful one ("Connection refused").
-fn root(e: &dyn std::error::Error) -> String {
+pub fn root(e: &dyn std::error::Error) -> String {
     let mut e = e;
     while let Some(next) = e.source() {
         e = next;

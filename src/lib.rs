@@ -1,10 +1,14 @@
 //! Sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens a
 //! channel showing the same broadcast as one already playing, it redirects them to
 //! the active channel. Video never passes through it.
+//! It can also repair the guide on its way to Jellyfin, and add channels
+//! that list each live game once.
 
 pub mod config;
 pub mod dispatcharr;
+pub mod events;
 pub mod fingerprint;
+pub mod guide;
 pub mod listing;
 pub mod matcher;
 pub mod quiet;

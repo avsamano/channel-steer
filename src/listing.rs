@@ -85,7 +85,7 @@ pub(crate) fn say_once(text: &str) -> &str {
     }
 }
 
-fn take_labels(title: &str) -> (String, Vec<String>) {
+pub(crate) fn take_labels(title: &str) -> (String, Vec<String>) {
     static BRACKETED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)[(\[](live|new|premiere|repeat|rerun|replay)[)\]]").unwrap());
     let mut labels: Vec<String> = BRACKETED.captures_iter(title).map(|c| norm(&c[1])).collect();
@@ -123,7 +123,7 @@ fn split_description(text: &str) -> (String, Vec<String>, Option<NaiveDate>) {
 }
 
 /// Some guides put everything in the title: "Hot Bench - Trash and Dash".
-fn split_title(title: &str) -> Option<(String, String)> {
+pub(crate) fn split_title(title: &str) -> Option<(String, String)> {
     static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-:\u{2013}\u{2014}]\s+").unwrap());
     let found = GAP.find(title)?;
     let (name, rest) = (title[..found.start()].trim(), title[found.end()..].trim());
@@ -245,6 +245,21 @@ impl Listing {
             .is_some_and(|d| d > today || self.is_past(d))
     }
 
+    pub fn is_english(&self) -> bool {
+        crate::matcher::language(self) == "en"
+    }
+
+    /// True when the title names some other day, like "Kings vs Rangers @ Nov 19".
+    pub(crate) fn titled_for_another_day(&self) -> bool {
+        let named = Self { channel: self.title.clone(), start: self.start, ..Default::default() };
+        let dates = Self { title: self.title.clone(), ..Default::default() }.written_dates();
+        // Evenings in the Americas are already the next day in UTC.
+        let near = |d: &NaiveDate| {
+            self.start.is_none_or(|s| *d == s.date_naive() || *d == (s - chrono::Duration::hours(8)).date_naive())
+        };
+        named.named_for_another_day() || !dates.iter().all(near)
+    }
+
     /// Dates written out in the listing, like "12/27/2026" or "Dec 27, 2026".
     pub fn written_dates(&self) -> Vec<NaiveDate> {
         static NUM: LazyLock<Regex> =
@@ -272,12 +287,17 @@ impl Listing {
         out
     }
 
+    /// True when the listing itself says it's live, which a recent date alone doesn't.
+    pub fn says_live(&self) -> bool {
+        static LIVE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b(live|en vivo|en directo|en direct)\b").unwrap());
+        self.is_live || LIVE.is_match(&norm(&format!("{} {}", self.title, self.sub_title)))
+    }
+
     pub fn freshness(&self) -> Freshness {
         static REPLAY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"\b(replay|re air|reair|rerun|rewind|highlights?|classics|(?:nfl|nba|nhl|mlb|ncaa|game|espn) classic|classic (?:games?|match)|encore|condensed|recap|tape delay|delayed|best of the|greatest games?|from the archives?|flashback|throwback|playback|compacto|full match|full game|as live|in (?:30|60)(?: minutes)?)\b").unwrap()
         });
-        static LIVE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\b(live|en vivo|en directo|en direct)\b").unwrap());
         let head = norm(&format!("{} {}", self.title, self.sub_title));
         if self.previously_shown
             || REPLAY.is_match(&head)
@@ -288,7 +308,7 @@ impl Listing {
         {
             return Freshness::Replay;
         }
-        if self.is_live || self.is_new || LIVE.is_match(&head) || self.first_aired.is_some() {
+        if self.is_new || self.says_live() || self.first_aired.is_some() {
             return Freshness::Live;
         }
         Freshness::Unknown

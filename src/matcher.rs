@@ -94,6 +94,12 @@ rx!(
     r"\b(practice|qualifying|qualifiers?|sprint|race|prelims|early prelims|preliminary|main card|undercard|weigh in|semi ?finals?|quarter ?finals?|finals?|opening ceremony|closing ceremony|draft|shootout|heats?)\b"
 );
 
+// Big events with no two sides to look for.
+rx!(
+    BIG_EVENT,
+    r"\b(ufc|bellator|pfl|boxing|fight night|wwe|aew|nascar|cup series|formula 1|formula one|f1|grand prix|indycar|indy 500|daytona 500|motogp|supercross|motocross|pga|lpga|liv golf|the masters|(us|british|french|australian) open|open championship|wimbledon|roland garros|ryder cup|presidents cup|kentucky derby|preakness|belmont stakes|olympics?|x games|world series of|tour de france)\b"
+);
+
 // Filler that guides use when a channel has nothing on.
 rx!(
     NOTHING_ON,
@@ -134,7 +140,7 @@ const LANGUAGES: &[(&str, &str)] = &[
 static LANGUAGE_RX: LazyLock<Vec<(&str, Regex)>> =
     LazyLock::new(|| LANGUAGES.iter().map(|(code, p)| (*code, Regex::new(p).unwrap())).collect());
 
-fn language(item: &Listing) -> &'static str {
+pub(crate) fn language(item: &Listing) -> &'static str {
     let name = norm(&item.channel);
     rx!(ENGLISH, r"\b(eng|english)\b");
     if ENGLISH.is_match(&name) {
@@ -336,6 +342,99 @@ fn same_name(a: &str, b: &str) -> bool {
     }
     let (x, y): (BTreeSet<&str>, BTreeSet<&str>) = (a.split(' ').collect(), b.split(' ').collect());
     (x.is_subset(&y) || y.is_subset(&x)) && !x.symmetric_difference(&y).any(|w| DIFFERENT_TEAM.contains(w))
+}
+
+/// Who's playing, worked out once so many listings can be compared quickly.
+pub struct Sides {
+    names: (String, String),
+    pro: BTreeSet<Game>,
+    women: bool,
+    /// The title of an event that isn't one side against another.
+    titled: Option<String>,
+}
+
+pub fn sides(item: &Listing) -> Option<Sides> {
+    let women = WOMEN.is_match(&item.context());
+    let Some(names) = matchup(item) else {
+        let title = norm(&format!("{} {}", core_title(item), item.sub_title));
+        let big = BIG_EVENT.is_match(&title);
+        return big.then(|| Sides { names: Default::default(), pro: BTreeSet::new(), women, titled: Some(title) });
+    };
+    Some(Sides { pro: pro_games(item, &names), women, names, titled: None })
+}
+
+impl Sides {
+    pub fn same(&self, other: &Self) -> bool {
+        if self.titled.is_some() || other.titled.is_some() {
+            return self.titled == other.titled;
+        }
+        let (a, b) = (&self.names, &other.names);
+        if self.women != other.women || self.pro.is_empty() != other.pro.is_empty() {
+            return false;
+        }
+        if !self.pro.is_empty() {
+            return self.pro.intersection(&other.pro).next().is_some();
+        }
+        (same_name(&a.0, &b.0) && same_name(&a.1, &b.1)) || (same_name(&a.0, &b.1) && same_name(&a.1, &b.0))
+    }
+
+    pub fn is_pro(&self) -> bool {
+        !self.pro.is_empty()
+    }
+
+    /// Teams in these leagues never play each other twice in a day, so a later one is a repeat.
+    pub fn plays_once_a_day(&self) -> bool {
+        !self.pro.is_empty() && self.pro.iter().all(|(league, _)| league != "mlb")
+    }
+
+    /// An event with its own name, like a fight card or a race.
+    pub fn is_titled(&self) -> bool {
+        self.titled.is_some()
+    }
+
+    /// The same for every listing of a game, as far as the names allow.
+    pub fn key(&self) -> String {
+        if let Some(title) = &self.titled {
+            return title.clone();
+        }
+        if let (1, Some((_, teams))) = (self.pro.len(), self.pro.first()) {
+            return teams.iter().cloned().collect::<Vec<_>>().join(" / ");
+        }
+        let mut names = [self.names.0.as_str(), self.names.1.as_str()];
+        names.sort();
+        format!("{}{}", names.join(" / "), if self.women { " / women" } else { "" })
+    }
+
+    /// True when this text names a matchup, like "Rangers at Bruins".
+    pub fn named_in(&self, text: &str) -> bool {
+        SPLIT.is_match(text) || PROSE.is_match(&norm(text))
+    }
+}
+
+impl std::fmt::Display for Sides {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if let Some(title) = &self.titled {
+            return write!(f, "{}", capitalize(title));
+        }
+        write!(f, "{} vs. {}", capitalize(&self.names.0), capitalize(&self.names.1))
+    }
+}
+
+/// Not a pregame show, and not a version someone picks on purpose.
+pub fn is_main_feed(item: &Listing) -> bool {
+    let head = norm(&format!("{} {}", item.title, item.sub_title));
+    !nothing_on(item)
+        && !SHOULDER.is_match(&head)
+        && !ALTERNATE.is_match(&head)
+        && !ALTERNATE.is_match(&norm(&item.channel))
+}
+
+pub fn is_uhd(item: &Listing) -> bool {
+    UHD.is_match(&norm(&item.channel))
+}
+
+pub fn is_backup(item: &Listing) -> bool {
+    norm(&item.channel).split(' ').any(|w| matches!(w, "backup" | "bkup" | "alt"))
 }
 
 /// "Game 3" in one listing and "Game 5" in the other means different events.
