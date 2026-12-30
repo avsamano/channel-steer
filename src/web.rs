@@ -23,8 +23,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 const SOURCE: &str = "https://github.com/avsamano/channel-steer";
 
 const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;margin:2rem auto;max-width:1000px;padding:0 1rem}\
+nav{position:sticky;top:0;background:Canvas;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:.75rem 0;border-bottom:1px solid #8885}\
+nav a[aria-current]{color:inherit;font-weight:600;text-decoration:none}nav span{opacity:.7}nav span[hidden]{display:none}h1,h2{scroll-margin-top:4rem}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
-.even{table-layout:fixed}.even th:nth-child(2){width:60%}.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
+.jumps a{margin-right:.75rem;white-space:nowrap}.even{table-layout:fixed}.even th:nth-child(2){width:50%}@media(max-width:600px){.even{font-size:.85em}}.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
 
 pub struct App {
     pub cfg: Arc<Config>,
@@ -78,7 +80,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             "/guide" => guide_page(&app).await,
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
-            _ => StatusCode::NOT_FOUND.into_response(),
+            _ => problem("", "Not Found", StatusCode::NOT_FOUND, "There's no page here"),
         }
     };
     res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
@@ -294,7 +296,12 @@ async fn events_page(app: &App) -> Response {
         Ok(events) => events,
         Err(e) => {
             log::error!("couldn't plan the event channels: {e}");
-            return (StatusCode::BAD_GATEWAY, format!("Couldn't plan the event channels: {e}")).into_response();
+            return problem(
+                "/events",
+                "Live Events",
+                StatusCode::BAD_GATEWAY,
+                &format!("Couldn't plan the event channels: {e}"),
+            );
         }
     };
     let state = if app.cfg.event_channels > 0 {
@@ -320,14 +327,14 @@ async fn events_page(app: &App) -> Response {
         );
     }
     let body = format!(
-        "<p>{state} Highlighted games are on now. <a href=\"/\">Decisions</a></p>\
+        "<p>{state} Highlighted games are on now.</p>\
          <p>{} games in the next 24 hours, and {} later.</p>\
          <table><tr><th>Starts<th>Channel<th>Game<th>Shown on</tr>{rows}</table>\
          <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>",
         soon.len(),
         events.len() - soon.len()
     );
-    Html(page("Live Events", &body)).into_response()
+    Html(page("/events", "Live Events", &body)).into_response()
 }
 
 /// Repairs the guide without sending it anywhere, to show what Jellyfin would get.
@@ -338,11 +345,11 @@ async fn guide_page(app: &App) -> Response {
         Ok(f) => f.summary,
         Err(e) => {
             log::error!("couldn't read the guide at {path}: {e}");
-            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the guide: {e}")).into_response();
+            return problem("/guide", "Guide", StatusCode::BAD_GATEWAY, &format!("Couldn't read the guide: {e}"));
         }
     };
     let mut body = format!(
-        "<p>What Jellyfin gets if its guide comes from here. {} listings read from <code>{}</code>. <a href=\"/\">Decisions</a></p>{}",
+        "<p>What Jellyfin gets if its guide comes from here. {} listings read from <code>{}</code>.</p>{}",
         found.listings,
         escape(&path),
         row_table(&found)
@@ -361,7 +368,7 @@ async fn guide_page(app: &App) -> Response {
         }
         body += "</ul>";
     }
-    Html(page("Guide", &body)).into_response()
+    Html(page("/guide", "Guide", &body)).into_response()
 }
 
 /// Every channel's section and number, as Jellyfin will get them.
@@ -370,7 +377,12 @@ async fn channels_page(app: &App) -> Response {
         Ok(r) => r,
         Err(e) => {
             log::error!("couldn't read the lineup: {e}");
-            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the lineup: {e}")).into_response();
+            return problem(
+                "/channels",
+                "Channels",
+                StatusCode::BAD_GATEWAY,
+                &format!("Couldn't read the lineup: {e}"),
+            );
         }
     };
     // When a setting is off, this shows what it would do.
@@ -409,7 +421,8 @@ async fn channels_page(app: &App) -> Response {
             })
             .collect();
         format!(
-            "<h2>{title} <small>({})</small></h2>{note}<table class=even><tr><th>Number<th>Channel<th>In Dispatcharr</tr>{rows}</table>",
+            "<h2 id=\"{}\">{title} <small>({})</small></h2>{note}<table class=even><tr><th>Number<th>Channel<th>In Dispatcharr</tr>{rows}</table>",
+            norm(title).replace(' ', "-"),
             found.len()
         )
     };
@@ -435,19 +448,28 @@ async fn channels_page(app: &App) -> Response {
             if locals.is_some() { "The last ones it found are still used." } else { "It tries again every hour." };
         let _ = write!(body, "<p class=hit>Couldn't look up your local stations: {}. {after}</p>", escape(&e));
     }
+    let (mut jumps, mut lists) = (String::new(), String::new());
+    let mut add = |title: &str, note: &str, wanted: &dyn Fn(&Channel) -> bool| {
+        let table = list(title, note, wanted);
+        if !table.is_empty() {
+            let _ = write!(jumps, "<a href=\"#{}\">{title}</a> ", norm(title).replace(' ', "-"));
+            lists += &table;
+        }
+    };
     for (i, section) in SECTIONS.iter().enumerate() {
         let note = if i == NOT_SORTED {
             "<p>Their names don't say where they belong. To place one, give it a number in <code>CHANNEL_NUMBERS</code>.</p>"
         } else {
             ""
         };
-        body += &list(section.name, note, &|c| !c.hidden && c.section == Some(i));
+        add(section.name, note, &|c| !c.hidden && c.section == Some(i));
     }
-    body += &list("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
-    body += &list("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden && !c.away);
+    add("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
+    add("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden && !c.away);
     let note = "<p>Event channels can still use these.</p>";
-    body += &list("Stations From Other Cities", note, &|c| c.away);
-    Html(page("Channels", &body)).into_response()
+    add("Stations From Other Cities", note, &|c| c.away);
+    let _ = write!(body, "<p class=jumps>{jumps}</p>{lists}");
+    Html(page("/channels", "Channels", &body)).into_response()
 }
 
 /// Each local station, and the channel that has its number.
@@ -520,13 +542,40 @@ fn evidence(i: &Listing) -> String {
     parts.join(", ")
 }
 
-fn page(title: &str, body: &str) -> String {
+/// Every page, in the order of the menu.
+const PAGES: &[(&str, &str)] = &[
+    ("/", "Decisions"),
+    ("/on-now", "On Now"),
+    ("/events", "Live Events"),
+    ("/channels", "Channels"),
+    ("/guide", "Guide"),
+    ("/why", "Compare"),
+];
+
+fn page(path: &str, title: &str, body: &str) -> String {
+    let menu: String = PAGES
+        .iter()
+        .map(|(to, name)| {
+            let here = if *to == path { " aria-current=page" } else { "" };
+            format!("<a href=\"{to}\"{here}>{name}</a>")
+        })
+        .collect();
+    // Some pages read the whole guide first, so say that the click worked.
     format!(
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{title}</title>\
-         <style>{STYLE}</style><h1>{title}</h1>{body}<footer>channel-steer {} is free software under the GNU AGPL v3. \
-         <a href=\"{SOURCE}\">Source code</a></footer>",
+         <style>{STYLE}</style><nav>{menu}<span id=wait hidden>Loading...</span></nav><h1 id=top>{title}</h1>{body}\
+         <footer><a href=\"#top\">Back to top</a><br>channel-steer {} is free software under the GNU AGPL v3. \
+         <a href=\"{SOURCE}\">Source code</a></footer>\
+         <script>document.querySelector('nav').onclick=e=>{{if(e.target.href&&!e.ctrlKey&&!e.metaKey)wait.hidden=false}};\
+         onpageshow=()=>wait.hidden=true</script>",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// An error that still has the menu, so there's a way back.
+fn problem(path: &str, title: &str, status: StatusCode, what: &str) -> Response {
+    let again = if path.is_empty() { String::new() } else { format!(" <a href=\"{path}\">Try again</a>") };
+    (status, Html(page(path, title, &format!("<p class=hit>{}.{again}</p>", escape(what))))).into_response()
 }
 
 fn home(app: &App) -> String {
@@ -554,11 +603,10 @@ fn home(app: &App) -> String {
         None => "No guide sent since this started.".to_string(),
     };
     page(
+        "/",
         "channel-steer",
         &format!(
-            "<meta http-equiv=refresh content=30><p>{state}</p><p><a href=\"/on-now\">Scan the guide for matches on now</a></p>\
-             <p>{sent} <a href=\"/guide\">See what the guide repair does</a>, or <a href=\"/events\">what the event channels would show</a></p>\
-             <p><a href=\"/channels\">Channel numbers and order</a></p>\
+            "<meta http-equiv=refresh content=30><p>{state} {sent}</p>\
              <table><tr><th>Time<th>Picked<th>Already playing<th>Why</tr>{rows}</table>\
              <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
         ),
@@ -589,7 +637,7 @@ async fn why(app: &App, query: &str) -> Response {
         }
     }
     let mut body = format!(
-        "<p>Compare what two channels are showing now. <a href=\"/on-now\">On Now</a></p><form>\
+        "<p>Compare what two channels are showing now.</p><form>\
          <input name=a placeholder=\"First channel\" value=\"{}\"> \
          <input name=b placeholder=\"Second channel\" value=\"{}\"> <button>Compare</button></form>",
         escape(&names[0]),
@@ -598,7 +646,7 @@ async fn why(app: &App, query: &str) -> Response {
     if names.iter().all(|n| !n.is_empty()) {
         body += &compare_named(app, &names).await.unwrap_or_else(|e| format!("<p>{}</p>", escape(&e)));
     }
-    Html(page("Compare Two Channels", &body)).into_response()
+    Html(page("/why", "Compare Two Channels", &body)).into_response()
 }
 
 async fn compare_named(app: &App, names: &[String; 2]) -> Result<String, String> {
@@ -630,7 +678,7 @@ async fn on_now(app: &App) -> Response {
         Ok(f) => f,
         Err(e) => {
             log::error!("guide scan failed: {e}");
-            return (StatusCode::BAD_GATEWAY, format!("Couldn't read the guide: {e}")).into_response();
+            return problem("/on-now", "On Now", StatusCode::BAD_GATEWAY, &format!("Couldn't read the guide: {e}"));
         }
     };
     let list = |groups: &[Group]| {
@@ -649,7 +697,7 @@ async fn on_now(app: &App) -> Response {
     };
     let body = format!(
         "{changed}<p>{} channels, {} with guide data for this moment. Is a match missing? \
-         <a href=\"/why\">Compare two channels</a>. <a href=\"/\">Decision log</a></p>\
+         <a href=\"/why\">Compare two channels</a>.</p>\
          <h2>The Same</h2><p>Each group would share one stream.</p>{}\
          <h2>Probably the Same</h2><p>The guide can't prove these, so they're left alone unless the video check confirms them \
          or CONFIDENCE is set to likely.</p>{}",
@@ -658,5 +706,5 @@ async fn on_now(app: &App) -> Response {
         list(&found.same),
         list(&found.likely)
     );
-    Html(page("On Now", &body)).into_response()
+    Html(page("/on-now", "On Now", &body)).into_response()
 }

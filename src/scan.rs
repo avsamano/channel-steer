@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::dispatcharr::{Dispatcharr, Error};
 use crate::listing::Listing;
 use crate::matcher::{Outline, Rules, Verdict, compare, core_title, is_sport, matchup};
-use crate::order::is_empty;
+use crate::order::{is_empty, is_over};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,9 +53,14 @@ fn group(items: Vec<Listing>, rules: Rules, least: Verdict) -> Vec<Group> {
 }
 
 pub async fn scan(cfg: &Config, api: &Arc<Dispatcharr>) -> Result<Scan, Error> {
-    let rules = cfg.rules();
-    let lineup: Vec<_> =
-        api.lineup(None).await?.iter().filter(|(_, n)| !cfg.never_steer(n) && !is_empty(n)).cloned().collect();
+    let (rules, today) = (cfg.rules(), chrono::Utc::now().date_naive());
+    let lineup: Vec<_> = api
+        .lineup(None)
+        .await?
+        .iter()
+        .filter(|(_, n)| !cfg.never_steer(n) && !is_empty(n) && !is_over(n, today))
+        .cloned()
+        .collect();
     let items: Vec<Listing> = api.listings(&lineup).await?.into_iter().map(|(id, l)| Listing { id, ..l }).collect();
     let (channels, with_guide) = (items.len(), items.iter().filter(|l| l.program_id > 0).count());
 

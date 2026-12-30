@@ -106,6 +106,13 @@ pub fn zone_of(text: &str) -> Option<i8> {
     written.windows(2).filter(|w| w[0].len() > 2).find_map(|w| state(w[1]))
 }
 
+/// True if this is a city's name and nothing else, with or without its state.
+pub fn is_city(name: &str) -> bool {
+    let city = |n: &str| CITIES.contains_key(n) && !STATES.iter().any(|(_, s)| s.split('|').any(|s| s == n));
+    city(name)
+        || name.rsplit_once(' ').is_some_and(|(place, code)| city(place) && state(&code.to_uppercase()).is_some())
+}
+
 /// How well a station's clock fits the viewer's. Lower is better.
 pub fn mismatch(viewer: Option<i8>, station: &str) -> i8 {
     match (viewer, zone_of(station)) {

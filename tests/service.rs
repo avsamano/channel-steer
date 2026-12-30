@@ -475,7 +475,7 @@ async fn channels_in_order_with_a_guide_to_match() {
     r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
     assert_eq!(r.tune("SKY").await, "ESPN");
     let page = r.text("/channels").await;
-    assert!(page.contains("<td>8<td>SKY<td>2</tr>") && page.contains("<h2>Locals <small>(2)</small>"), "{page}");
+    assert!(page.contains("<td>8<td>SKY<td>2</tr>") && page.contains(">Locals <small>(2)</small>"), "{page}");
     // A guide with the old numbers would be wrong, so there's none.
     r.fake.lock().unwrap().broken = true;
     assert_eq!(reqwest::get(format!("{}/output/epg", r.at)).await.unwrap().status(), 502);
@@ -522,4 +522,24 @@ async fn a_guide_update_during_a_scan_only_costs_that_channel() {
     // It can't tell whether SKY has a replay, so nobody is moved.
     r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
     assert_eq!(r.tune("SKY").await, "SKY");
+}
+
+#[tokio::test]
+async fn every_page_has_a_way_to_the_others() {
+    let r = Rig::new(&[]).await;
+    let menu = |page: &str| {
+        for to in ["/", "/on-now", "/events", "/channels", "/guide", "/why"] {
+            assert!(page.contains(&format!("<a href=\"{to}\"")), "{to} is missing from {page}");
+        }
+    };
+    for path in ["/", "/on-now", "/events?games", "/channels", "/guide", "/why", "/nowhere"] {
+        menu(&r.text(path).await);
+    }
+    // Errors too, since that's where someone would be stuck.
+    r.fake.lock().unwrap().broken = true;
+    for path in ["/on-now", "/guide"] {
+        let page = r.text(path).await;
+        menu(&page);
+        assert!(page.contains("Try again"), "{page}");
+    }
 }

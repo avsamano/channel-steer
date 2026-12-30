@@ -7,7 +7,7 @@
 use crate::config::Config;
 use crate::dispatcharr::root;
 use crate::listing::norm;
-use crate::zones::zone_of;
+use crate::zones::{is_city, zone_of};
 use chrono::{Duration, NaiveDate, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,33 @@ pub fn is_station(channel: &str) -> bool {
     let channel = &*WORD.replace_all(channel, " ");
     let sign = CALL_SIGN.captures(channel).and_then(|c| c.iter().skip(1).flatten().next().map(|m| m.as_str()));
     norm(channel) != "the cw network" && STATION.is_match(channel)
+        || names_a_city(channel)
         || sign.is_some_and(|word| !NOT_CALL_SIGNS.contains(&word))
+}
+
+/// "NBC LOS ANGELES", "KABC Los Angeles", "BOSTON 25 NEWS", or "CBS Wlny".
+fn names_a_city(channel: &str) -> bool {
+    static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((?:A|D|F|H|S|PC)\)").unwrap());
+    static START: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:(abc|cbsn?|nbc|fox|cw)|([kw][a-z]{3})) ").unwrap());
+    static BARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:abc|cbs|nbc|fox|cw) ([kw][a-z]{3})\s*(?:[(\[]|$)|^cw \d\d[a-z]").unwrap()
+    });
+    if let Some(c) = BARE.captures(channel) {
+        return c
+            .get(1)
+            .is_none_or(|w| !matches!(&*w.as_str().to_lowercase(), "west" | "kids" | "week" | "wwii" | "wild"));
+    }
+    let name = norm(&SOURCE.replace_all(channel, " "));
+    let begins = START.is_match(&name);
+    let rest = START.replace(&name, "");
+    let words: Vec<&str> =
+        rest.split(' ').filter(|w| !w.chars().all(|c| c.is_ascii_digit()) && !matches!(*w, "raw" | "hd")).collect();
+    let (words, news) = match words.split_last() {
+        Some((&"news", words)) => (words, true),
+        _ => (&words[..], false),
+    };
+    (begins || news) && is_city(&words.join(" "))
 }
 
 /// News channels with a version for each area.
@@ -294,6 +320,14 @@ pub mod tests {
             "FOX 29",
             "CW SPRINGFIELD",
             "7 News Springfield (WQAB)",
+            "NBC LOS ANGELES",
+            "NBC NEW YORK NEWS (PC) ᴿᴬᵂ",
+            "CBSN Miami (D)",
+            "BOSTON 25 NEWS",
+            "Wqab Wheeling Wv 7",
+            "CBS Wqab",
+            "FOX wqab [springfield]",
+            "Cw 20Greensboro/high Point",
         ] {
             assert!(is_station(name), "{name}");
         }
@@ -315,6 +349,14 @@ pub mod tests {
             "The CW Network",
             "FOX Live Now",
             "My Cooking Show",
+            "NBC Sports Boston",
+            "NBC Sports Bay Area",
+            "ABC Good Morning America",
+            "FOX West",
+            "NBC",
+            "ALABAMA",
+            "Boston Celtics",
+            "Miami @ Utah",
         ] {
             assert!(!is_station(name), "{name}");
         }

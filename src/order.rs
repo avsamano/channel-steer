@@ -10,7 +10,7 @@ use crate::locals::{Locals, is_regional_news, is_station, network_of};
 use crate::matcher::{COPY_WORDS, matchup, nothing_on};
 use crate::teams;
 use crate::zones::mismatch;
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -92,7 +92,7 @@ pub const SECTIONS: &[Section] = &[
         first: 600,
         last: 699,
         channels: "hbo|cinemax|showtime|shoxbet|sho x bet|starz|starz encore|encore|mgm plus|epix|=tcm|turner classic movies|fx movie|fxm|\
-            hallmark movies|hallmark mystery|lifetime movie|lmn|screenpix|amazon movies|the movies|movieplex|indieplex|retroplex|\
+            hallmark movies|hallmark m and m|hallmark mystery|lifetime movie|lmn|screenpix|amazon movies|the movies|movieplex|indieplex|retroplex|\
             sony movie|the movie channel|=tmc|flix|hdnet movies|adam sandler|sports movies|outermax|action max|thrillermax|moremax|pure flix|sky cinema",
     },
     Section {
@@ -247,6 +247,26 @@ pub fn is_empty(channel: &str) -> bool {
         || nothing_on(&Listing { channel: name.to_string(), ..Default::default() })
 }
 
+/// True if the name has a date and it's gone by, like "Iowa vs. Drake @ Nov 19 19:00".
+pub fn is_over(channel: &str, today: NaiveDate) -> bool {
+    static SHORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)@\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* (\d{1,2}),? \d{1,2}:\d\d").unwrap()
+    });
+    static FULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b20\d\d-\d\d-\d\d\b").unwrap());
+    const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
+    let short = SHORT.captures(channel).and_then(|c| {
+        let month = MONTHS.find(&c[1].to_lowercase())? as u32 / 3 + 1;
+        let day = c[2].parse().ok()?;
+        // It has no year, so take the nearest one.
+        (-1..=1)
+            .filter_map(|n| NaiveDate::from_ymd_opt(today.year() + n, month, day))
+            .min_by_key(|d| (*d - today).num_days().abs())
+    });
+    let full = FULL.find_iter(channel).filter_map(|m| m.as_str().parse().ok());
+    // A day to spare, for late games and other time zones.
+    full.chain(short).max().is_some_and(|last| (today - last).num_days() > 1)
+}
+
 fn is_backup(channel: &str) -> bool {
     norm(channel).split(' ').any(|w| matches!(w, "backup" | "bkup"))
 }
@@ -338,7 +358,8 @@ fn arrange(
     places: &mut Places,
     today: NaiveDate,
 ) -> Vec<Channel> {
-    let mut hidden: Vec<bool> = lineup.iter().map(|(_, _, name)| cfg.hide_empty && is_empty(name)).collect();
+    let mut hidden: Vec<bool> =
+        lineup.iter().map(|(_, _, name)| cfg.hide_empty && (is_empty(name) || is_over(name, today))).collect();
     let empty = hidden.clone();
     if cfg.channel_order {
         number_channels(cfg, locals, lineup, &mut hidden, places, today);
@@ -726,7 +747,7 @@ mod tests {
             "CNN",
             "NBA Replay 3",
             "ESPN on ABC: Studio Show",
-            "CNN Today @ Nov 19 06:00",
+            "CNN Today @ Jan 2 06:00",
             "FOX 7 (WQAB)",
         ];
         let got = arrange(&cfg(&[]), None, &high(&names), &mut places, day(0));
@@ -823,6 +844,29 @@ mod tests {
             "Celtics @ Bulls (Backup)",
         ] {
             assert!(!is_empty(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn events_that_are_over() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        for name in [
+            "Iowa vs. Drake @ Nov 19 19:00 :FOX ONE  13",
+            "TBD vs TBD @ Dec 13 17:30 PM - Tennis",
+            "Final | 2026-12-30 | PPV 7",
+        ] {
+            assert!(is_over(name, today), "{name}");
+        }
+        for name in [
+            "Iowa vs. Drake @ Jan 2 19:00",
+            "Iowa vs. Drake @ Jan 1 23:00",
+            "Iowa vs. Drake @ Feb 3 19:00",
+            "Fight start:2026-12-30 16:25 stop:2027-01-01 02:30",
+            "Show @ 10AM",
+            "PPV EVENT 01: Race (12.30 9:00 AM ET)",
+            "Festival 2026",
+        ] {
+            assert!(!is_over(name, today), "{name}");
         }
     }
 
