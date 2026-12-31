@@ -107,7 +107,13 @@ fn is_zero(n: &u32) -> bool {
 
 impl Found {
     pub fn works(&self) -> bool {
-        self.start.is_some() && self.height > 0
+        self.start.is_some() && self.height > 0 && !self.offline()
+    }
+
+    /// The provider's "this channel is offline" screen: a black picture with no sound, which takes
+    /// almost no data. A dark scene in a film has sound, or moves.
+    pub fn offline(&self) -> bool {
+        self.black && self.silent && (self.still || self.rate < 1.0)
     }
 
     /// It should have worked. A team's channel with no game today, or no season, didn't fail.
@@ -131,10 +137,13 @@ impl Found {
         if self.height == 0 {
             return vec!["Couldn't read the video"];
         }
+        if self.offline() {
+            return vec!["Offline screen"];
+        }
         [
             (self.start.is_some_and(|s| s > 10.0), "Slow to start"),
             (self.speed.is_some_and(|s| s < 0.9), "Too slow to keep up"),
-            (self.black, "Black screen"),
+            (self.black && self.still, "Black screen"),
             (self.still && !self.black, "Picture doesn't move"),
             (self.silent, "No sound"),
         ]
@@ -472,8 +481,8 @@ impl Prober {
         let results = self.results.lock().unwrap();
         let now = Utc::now().timestamp();
         let checked = results.values().filter(|h| !h.found.is_empty()).count();
-        // A team's channel may only work during games, whatever its guide says.
-        let seasonal = |name: &str| matches!(section_of(name).0, SPORTS | REGIONAL);
+        // A team's channel, or one for a single game, may only work during games, whatever its guide says.
+        let seasonal = |name: &str| matches!(section_of(name).0, SPORTS | REGIONAL) || is_for_a_game(name);
         let dead: HashSet<String> =
             results.iter().filter(|(_, h)| h.is_dead(now) && !seasonal(&h.name)).map(|(id, _)| id.clone()).collect();
         // With this many, it's the provider that's down.
@@ -916,17 +925,21 @@ impl Prober {
     }
 }
 
+/// True for a channel named after a game, like "Hawks @ Bears" or "Vikings vs. Lions".
+fn is_for_a_game(name: &str) -> bool {
+    static GAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\S\s+(?:@|vs?\.?|at)\s+\S").unwrap());
+    GAME.is_match(name)
+}
+
 /// True for a real program, not a gap, "No game today", or the channel's own name all day.
 fn has_program(item: &Listing) -> bool {
     let title = norm(&item.title);
     !title.is_empty()
         && item.start.is_some()
         && title != norm(&item.channel)
-        && !matches!(
-            title.as_str(),
-            "off air" | "offline" | "to be announced" | "tba" | "no program" | "no information"
-        )
         && !nothing_on(item)
+        // "Hawks vs. Bears (2027-01-19 19:00)" is listed for weeks before it's on.
+        && !item.titled_for_another_day()
         && !is_empty(&item.title)
         && item.minutes().is_none_or(|m| m <= 8 * 60)
 }
@@ -1197,5 +1210,30 @@ mod tests {
         h.add(slow);
         assert_eq!(h.trouble(50), 1);
         assert_eq!(History::default().trouble(0), 0);
+    }
+
+    #[test]
+    fn an_offline_screen_is_not_a_picture() {
+        let f = |black, still, silent, rate| Found {
+            start: Some(2.8),
+            height: 1080,
+            aired: Some(true),
+            black,
+            still,
+            silent,
+            rate,
+            ..Default::default()
+        };
+        let screen = f(true, true, true, 0.3);
+        assert!(!screen.works() && screen.failed() && screen.problems() == ["Offline screen"]);
+        assert!(!f(true, false, true, 0.3).works());
+        // Waiting for a game isn't failing.
+        assert!(Found { aired: Some(false), ..screen }.off_air());
+        // A dark scene has sound, or moves.
+        for dark in [f(true, false, false, 4.2), f(true, false, true, 5.4), f(true, false, false, 0.5)] {
+            assert!(dark.works() && !dark.problems().contains(&"Black screen"), "{dark:?}");
+        }
+        assert!(["Hawks @ Bears", "Vikings vs. Lions (Backup)", "Lakers at Kings"].iter().all(|n| is_for_a_game(n)));
+        assert!(!["Nickelodeon", "HGTV", "Court TV", "V", "A&E"].iter().any(|n| is_for_a_game(n)));
     }
 }

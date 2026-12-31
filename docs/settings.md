@@ -4,7 +4,9 @@ Open `http://my-server:9292/settings` to change these. Saving puts them to use r
 
 When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guide refresh](guide.md#refreshing-by-itself) before it shows.
 
-![The top of the Settings page, with the addresses and keys for Dispatcharr and Jellyfin](images/settings.png)
+The first page has the biggest choices, and changing one saves it right away. Everything else is on a page of its own, in the same groups as below, with a Save button.
+
+![The Settings page, with a card each for steering, event channels, sorting, copies, channel checks, and abandoned streams](images/settings.png)
 
 ## Connections
 
@@ -18,7 +20,7 @@ When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guid
 | Lineup | `/hdhr/lineup.json` | Change it if Jellyfin uses a channel profile, like /hdhr/Family/lineup.json. | `LINEUP_PATH` |
 | Provider streams | From Dispatcharr | How many your provider allows at once. Leave it blank to use Dispatcharr's tuner count. | `PROVIDER_STREAMS` |
 
-## Sharing Streams
+## Steering
 
 | Setting | Default | What it does | Variable |
 | --- | --- | --- | --- |
@@ -41,6 +43,7 @@ When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guid
 | [List each program once](guide.md#listing-each-program-once) | Off | In Jellyfin's rows, instead of once for every channel that has it. | `LIST_PROGRAMS_ONCE` |
 | [Refresh Jellyfin's guide by itself](guide.md#refreshing-by-itself) | Off | When your channels or guide change. Needs Jellyfin's address and key. | `REFRESH_GUIDE` |
 | [Event channels](events.md) | `0` | Lists each live game once at the top of the guide. 0 is off. | `EVENT_CHANNELS` |
+| [Keep clutter out of Jellyfin's rows](guide.md#keeping-clutter-out) | On | Paid programming, listings with nothing on, other languages, and channels that keep failing. They stay in the guide. | `TIDY_ROWS` |
 | Favorite teams | None | Their games go on the first event channels. | `FAVORITE_TEAMS` |
 | First event channel's number | `0.01` | The rest are numbered up from it. | `EVENT_FIRST_NUMBER` |
 
@@ -51,14 +54,14 @@ When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guid
 | [Sort channels](channels.md) | Off | Into sections, like a cable lineup. | `CHANNEL_ORDER` |
 | [Your ZIP code](channels.md#your-local-stations) | None | Gives your local stations their usual numbers. It's sent to wheresiton.com to look them up. Needs sorting. | `LOCAL_ZIP` |
 | [Numbers you choose](channels.md#choose-your-own-numbers) | None | Needs sorting. You can also set one on a channel's own page. | `CHANNEL_NUMBERS` |
-| Hide empty channels | Off | Dividers, and game channels with no game. | `HIDE_EMPTY` |
+| Hide empty channels | Off | Dividers, game channels with no game, and events that are over. | `HIDE_EMPTY` |
 | [Hide stations from other cities](channels.md#stations-from-other-cities) | Off | Needs sorting and your ZIP code. | `HIDE_OTHER_LOCALS` |
 | [Combine copies](copies.md) | Off | Lists several copies of a channel once, and opens the best one. Needs channel checks. See what it would do on the Copies page. | `COMBINE_COPIES` |
 | Preferred groups | None | Channel groups with the best versions, best first. Used for copies and events. | `PREFERRED_GROUPS` |
 | [Hide dead channels](channels.md#hiding-dead-channels) | Off | Ones that have failed for 3 days while something was on. They come back when they work. Needs channel checks. | `HIDE_DEAD` |
 | Channels never to combine | None | Any channel with one of these in its name. | `KEEP_APART` |
 
-## Checks and Cleanup
+## Checks
 
 | Setting | Default | What it does | Variable |
 | --- | --- | --- | --- |
@@ -71,7 +74,7 @@ When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guid
 
 Every setting can also be an environment variable on the container, with the name in the last column. That's how they were set before version 0.6.0.
 
-The variables are used until you save the Settings page for the first time. They fill it in, so nothing changes when you save. After that the page is in charge, and the variables do nothing. The page lists the ones you can remove.
+The variables are used until you save a setting for the first time. They fill the pages in, so nothing else changes when you save. After that the pages are in charge, and the variables do nothing. The first page lists the ones you can remove.
 
 Switches are `true` or `false`. Lists are separated by commas. These have their own values:
 

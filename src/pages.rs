@@ -27,7 +27,7 @@ use std::time::Duration;
 /// A long table starts closed.
 const LONG: usize = 60;
 
-pub async fn get(host: &Host, app: &Arc<App>, path: &str, query: &str, look_only: bool) -> Response {
+pub async fn get(host: &Arc<Host>, app: &Arc<App>, path: &str, query: &str, look_only: bool) -> Response {
     if let Some((_, to)) = ui::MOVED.iter().find(|(from, _)| *from == path) {
         return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, format!("{to}{query}"))]).into_response();
     }
@@ -36,7 +36,8 @@ pub async fn get(host: &Host, app: &Arc<App>, path: &str, query: &str, look_only
     }
     match path {
         "/live/compare" => why(app, query).await,
-        "/settings" => settings_page(host, app, query).await,
+        "/settings/export/status" => axum::Json(host.export.status()).into_response(),
+        _ if is_settings(path) => settings_page(host, app, path, query).await,
         "/channels/names" => {
             let names: Vec<String> =
                 app.api.lineup(None).await.map_or(vec![], |l| l.iter().map(|(_, n)| n.clone()).collect());
@@ -61,17 +62,17 @@ pub async fn show(app: &App, path: &str) -> Option<Response> {
         "/activity" => decisions_page(app),
         "/activity/streams" => streams_page(app).await,
         "/activity/checks" => checks_page(app),
-        "/settings/guide" => guide_page(app).await,
+        "/live/rows" => guide_page(app).await,
         "/settings/export" => export_page(),
         _ => return None,
     })
 }
 
 /// Forms. They've already been checked to come from these pages.
-pub async fn post(host: &Host, path: &str, body: &str) -> Response {
+pub async fn post(host: &Arc<Host>, path: &str, body: &str) -> Response {
     let see = |to: String| (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response();
     let now = host.store.values();
-    if path == "/settings" {
+    if is_settings(path) {
         let done = match settings::read_form(body, &now) {
             Ok(values) => match host.change(values.clone()).await {
                 Ok(()) => Ok(values),
@@ -82,13 +83,13 @@ pub async fn post(host: &Host, path: &str, body: &str) -> Response {
         return match done {
             Ok(values) => {
                 let guide = settings::fields().any(|f| f.guide && now.get(f.name) != values.get(f.name));
-                see(format!("/settings?saved={}", if guide { "guide" } else { "yes" }))
+                see(format!("{path}?saved={}", if guide { "guide" } else { "yes" }))
             }
             Err((e, values)) => {
                 let groups = host.app().map_or(vec![], |a| group_names(&a));
                 let body = note("bad", &format!("Nothing was saved. {}.", escape(&settings::plain(&e))));
-                let body = body + &settings::form(&host.store, &values, &groups);
-                (StatusCode::UNPROCESSABLE_ENTITY, Html(page("/settings", "Settings", &body))).into_response()
+                let body = body + &settings_body(host, path, &values, &groups);
+                (StatusCode::UNPROCESSABLE_ENTITY, Html(page(path, settings_title(path), &body))).into_response()
             }
         };
     }
@@ -98,15 +99,37 @@ pub async fn post(host: &Host, path: &str, body: &str) -> Response {
             Err(e) => (StatusCode::BAD_GATEWAY, format!("{}.", settings::plain(&e))).into_response(),
         };
     }
+    if let ("/settings/export/start", Some(app)) = (path, host.app()) {
+        export::start(host.clone(), app);
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let sent = |key: &str| {
+        let url = reqwest::Url::parse(&format!("http://x/?{body}")).ok()?;
+        url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_string())
+    };
+    if let ("/channels/copies", Some(app)) = (path, host.app()) {
+        let known = |id: &Option<String>| id.as_ref().is_some_and(|i| app.api.name(i).is_some());
+        let (a, b) = (sent("a"), sent("b"));
+        let _ = app.api.lineup(None).await;
+        let (true, Some(a), Some(b)) = (known(&a) && known(&b) && a != b, &a, &b) else {
+            return problem(path, "Copies", StatusCode::NOT_FOUND, "Those channels aren't in the lineup");
+        };
+        let same = match sent("answer").as_deref() {
+            Some("same") => Some(true),
+            Some("different") => Some(false),
+            _ => None,
+        };
+        app.checker.pairs.say(a, b, same);
+        if let Err(e) = app.combined.update(&app).await {
+            log::warn!("couldn't combine copies: {e}");
+        }
+        return see(format!("/channels/copies#{b}"));
+    }
     if let Some((id, app)) = path.strip_prefix("/channel/").zip(host.app()) {
         // Names are only known once the lineup has been read.
         let lineup = app.api.lineup(Some(id)).await.unwrap_or_default();
         let Some(name) = lineup.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()) else {
             return problem("/channels", "Channel", StatusCode::NOT_FOUND, "That channel isn't in the lineup");
-        };
-        let sent = |key: &str| {
-            let url = reqwest::Url::parse(&format!("http://x/?{body}")).ok()?;
-            url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_string())
         };
         if sent("check").is_some() {
             app.prober.ask(id);
@@ -123,7 +146,7 @@ pub async fn post(host: &Host, path: &str, body: &str) -> Response {
 }
 
 /// Tries the addresses and keys in the form, without saving them.
-async fn test(host: &Host, what: &str, body: &str, now: &Values) -> Result<String, String> {
+async fn test(host: &Arc<Host>, what: &str, body: &str, now: &Values) -> Result<String, String> {
     let mut values = settings::read_form(body, now)?;
     // Only the connections matter here, so a mistake elsewhere doesn't get in the way.
     values.retain(|name, _| name.starts_with("DISPATCHARR_") || name.starts_with("JELLYFIN_") || name == "LINEUP_PATH");
@@ -157,8 +180,24 @@ fn count(n: usize, one: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
-/// A page for before there's an address to use.
-pub fn setup(host: &Host) -> Response {
+fn is_settings(path: &str) -> bool {
+    path == "/settings" || settings::SECTIONS.iter().any(|s| s.path == path)
+}
+
+fn settings_title(path: &str) -> &'static str {
+    settings::SECTIONS.iter().find(|s| s.path == path).map_or("Settings", |s| s.name)
+}
+
+fn settings_body(host: &Host, path: &str, values: &Values, groups: &[String]) -> String {
+    if path == "/settings" {
+        settings::cards(&host.store, values)
+    } else {
+        settings::form(&host.store, path, values, groups)
+    }
+}
+
+/// What there is before channel-steer can run: the settings, starting with the ones in the way.
+pub fn setup(host: &Host, path: &str) -> Response {
     let why = host.problem().unwrap_or_default();
     let first = host.store.values().get("DISPATCHARR_URL").is_none_or(String::is_empty);
     let top = if first {
@@ -169,7 +208,9 @@ pub fn setup(host: &Host) -> Response {
     } else {
         note("bad", &format!("Nothing is running, because of a setting. {}.", escape(&settings::plain(&why))))
     };
-    ok("/settings", "Settings", &(top + &settings::form(&host.store, &host.store.values(), &[])))
+    let cause = settings::page_of(&why).unwrap_or("/settings/connections");
+    let path = if is_settings(path) && path != "/settings" { path } else { cause };
+    ok(path, settings_title(path), &(top + &settings_body(host, path, &host.store.values(), &[])))
 }
 
 fn group_names(app: &App) -> Vec<String> {
@@ -179,7 +220,7 @@ fn group_names(app: &App) -> Vec<String> {
     names
 }
 
-async fn settings_page(host: &Host, app: &App, query: &str) -> Response {
+async fn settings_page(host: &Host, app: &App, path: &str, query: &str) -> Response {
     let mut body = String::new();
     if query.contains("saved=") {
         body += &note("good", "Saved. The new settings are in use.");
@@ -200,8 +241,8 @@ async fn settings_page(host: &Host, app: &App, query: &str) -> Response {
     if app.api.known_groups().is_empty() {
         let _ = tokio::time::timeout(Duration::from_secs(5), app.api.groups()).await;
     }
-    body += &settings::form(&host.store, &host.store.values(), &group_names(app));
-    ok("/settings", "Settings", &body)
+    body += &settings_body(host, path, &host.store.values(), &group_names(app));
+    ok(path, settings_title(path), &body)
 }
 
 fn decision_rows<'a>(of: impl Iterator<Item = &'a crate::steer::Decision>) -> String {
@@ -275,7 +316,10 @@ async fn home(app: &App) -> Response {
             card("Dispatcharr", "bad", "Not answering", String::new());
             alerts.push((
                 "bad",
-                format!("Dispatcharr has a problem: {}. <a href=\"/settings\">Check its settings</a>", escape(e)),
+                format!(
+                    "Dispatcharr has a problem: {}. <a href=\"/settings/connections\">Check its settings</a>",
+                    escape(e)
+                ),
             ));
         }
     }
@@ -286,7 +330,7 @@ async fn home(app: &App) -> Response {
             card("Jellyfin", "bad", "Not answering", String::new());
             alerts.push((
                 "bad",
-                format!("{}. <a href=\"/settings\">Check its settings</a>", escape(&settings::plain(e))),
+                format!("{}. <a href=\"/settings/connections\">Check its settings</a>", escape(&settings::plain(e))),
             ));
         }
     }
@@ -335,7 +379,7 @@ async fn home(app: &App) -> Response {
         let what = if app.cfg.hide_dead {
             "They're hidden from Jellyfin."
         } else {
-            "They can be hidden in <a href=\"/settings#HIDE_DEAD\">Settings</a>."
+            "They can be hidden in <a href=\"/settings/channels#HIDE_DEAD\">Settings</a>."
         };
         alerts.push((
             "warn",
@@ -354,7 +398,7 @@ async fn home(app: &App) -> Response {
             alerts.push((
                 "warn",
                 format!(
-                    "No channel has the name you chose for {}. <a href=\"/settings#CHANNEL_NUMBERS\">Fix it</a>",
+                    "No channel has the name you chose for {}. <a href=\"/settings/channels#CHANNEL_NUMBERS\">Fix it</a>",
                     missing.join(", ")
                 ),
             ));
@@ -444,7 +488,7 @@ async fn events_page(app: &App) -> Response {
     let state = if app.cfg.event_channels > 0 {
         "These go to Jellyfin the next time it refreshes its guide."
     } else {
-        "Event channels are off. This shows what ten of them would have. <a href=\"/settings#EVENT_CHANNELS\">Add them in Settings</a>"
+        "Event channels are off. This shows what ten of them would have. <a href=\"/settings/events#EVENT_CHANNELS\">Add them in Settings</a>"
     };
     let now = chrono::Utc::now();
     let soon: Vec<&Event> = events.iter().filter(|e| e.start < now + chrono::Duration::hours(24)).collect();
@@ -483,12 +527,7 @@ async fn guide_page(app: &App) -> Response {
         Ok(f) => &f.summary,
         Err(e) => {
             log::error!("couldn't read the guide at {path}: {e}");
-            return problem(
-                "/settings/guide",
-                "Guide",
-                StatusCode::BAD_GATEWAY,
-                &format!("Couldn't read the guide: {e}"),
-            );
+            return problem("/live/rows", "Guide", StatusCode::BAD_GATEWAY, &format!("Couldn't read the guide: {e}"));
         }
     };
     let mut body = format!(
@@ -498,6 +537,13 @@ async fn guide_page(app: &App) -> Response {
         escape(&path),
         row_table(found)
     );
+    if app.cfg.tidy_rows {
+        let _ = write!(
+            body,
+            "<p>{} listings are kept out of the rows, because they're paid programming, have nothing on, aren't in English, or are on a channel that keeps failing. They're still in the guide. <a href=\"/settings/events#TIDY_ROWS\">Change this in Settings</a></p>",
+            found.tidied
+        );
+    }
     if app.cfg.list_once {
         body += "<p>Each program is in these rows once, even if several channels have it. Games on the event channels are listed there instead.</p>";
     }
@@ -515,7 +561,7 @@ async fn guide_page(app: &App) -> Response {
         }
         body += "</ul></details>";
     }
-    ok("/settings/guide", "Guide", &body)
+    ok("/live/rows", "Jellyfin's Rows", &body)
 }
 
 fn row_table(s: &Summary) -> String {
@@ -555,7 +601,7 @@ async fn streams_page(app: &App) -> Response {
     let state = match app.cfg.close_abandoned {
         Close::Off => {
             let how = "Closing abandoned streams is off. To see what it would close, choose <b>Only record what it would close</b> in \
-                <a href=\"/settings#CLOSE_ABANDONED\">Settings</a>.";
+                <a href=\"/settings/checks#CLOSE_ABANDONED\">Settings</a>.";
             return ok("/activity/streams", "Streams", &format!("<p>{how}</p>"));
         }
         Close::Log => "Log only. Nothing is being closed. This shows what it would have done.",
@@ -598,7 +644,7 @@ async fn streams_page(app: &App) -> Response {
         let _ = write!(
             body,
             "<h2>From Video to Playing</h2><p>A channel has {} seconds to start playing once its video arrives. If the longest time \
-             here is close to that, raise it in <a href=\"/settings#ABANDONED_SECONDS\">Settings</a>.</p>\
+             here is close to that, raise it in <a href=\"/settings/checks#ABANDONED_SECONDS\">Settings</a>.</p>\
              <table class=stack><tr><th>App<th>Channels started<th>Usual<th>Longest</tr>",
             app.cfg.abandoned_secs
         );
@@ -724,12 +770,37 @@ async fn copies_page(app: &App) -> Response {
                 Tie::Maybe => pill("", "Waiting for its picture"),
                 Tie::No => pill("", "Kept apart"),
             };
+            let said = compared.get(&pair_key(&m.id, first)).and_then(|c| c.said);
+            let why = match said {
+                _ if m.id == first => why,
+                Some(true) => "You said they're the same channel".into(),
+                Some(false) => "You said they aren't the same channel".into(),
+                None => why,
+            };
+            let button =
+                |answer: &str, text: &str| format!("<button class=plain name=answer value={answer}>{text}</button> ");
+            let buttons = match said {
+                _ if m.id == first => String::new(),
+                Some(_) => button("undo", "Undo"),
+                None => button("same", "Same channel") + &button("different", "Not the same"),
+            };
+            let ask = if buttons.is_empty() {
+                buttons
+            } else {
+                format!(
+                    "<form method=post action=\"/channels/copies\"><input type=hidden name=a value=\"{}\">\
+                     <input type=hidden name=b value=\"{}\">{buttons}</form>",
+                    escape(first),
+                    escape(&m.id)
+                )
+            };
             let (_, label, detail) = health(results.get(&m.id));
             let last = results.get(&m.id).and_then(|h| h.found.iter().find(|f| f.works()));
             let picture =
                 last.map_or(String::new(), |f| format!("<br><small>{}p, {:.1} Mbps</small>", f.height, f.rate));
             format!(
-                "<tr><td>{role}<td>{}<br><small>{}</small><td>{label} <small>{detail}</small>{picture}<td>{state} {why}</tr>",
+                "<tr id=\"{}\"><td>{role}<td>{}<br><small>{}</small><td>{label} <small>{detail}</small>{picture}<td>{state} {why}{ask}</tr>",
+                escape(&m.id),
                 link(&m.id, &m.name),
                 escape(of(&m.id))
             )
@@ -744,7 +815,11 @@ async fn copies_page(app: &App) -> Response {
         }
         if !others.is_empty() {
             let rows: String = others.iter().map(|(_, m)| line(m, "Not a copy")).collect();
-            let _ = write!(wrong, "<tbody>{}{rows}</tbody>", line(&group[0], ""));
+            let _ = write!(
+                wrong,
+                "<tbody>{}{rows}</tbody>",
+                line(group.iter().find(|m| m.id == first).unwrap_or(&group[0]), "")
+            );
             totals[2] += 1;
         }
     }
@@ -753,14 +828,14 @@ async fn copies_page(app: &App) -> Response {
     body += if app.cfg.combine_copies {
         "<p>Combining is on. Ones marked <b>Combined</b> are listed once in Jellyfin, and picking one opens the best copy.</p>"
     } else {
-        "<p>Combining is off, so this is only a list. Once it looks right, <a href=\"/settings#COMBINE_COPIES\">turn it on in Settings</a>.</p>"
+        "<p>Combining is off, so this is only a list. Once it looks right, <a href=\"/settings/channels#COMBINE_COPIES\">turn it on in Settings</a>.</p>"
     };
     let _ = write!(
         body,
-        "<p>Two copies are combined once they've matched for {DAYS} days and their pictures matched during two different programs.</p>"
+        "<p>Two copies are combined once they've matched for {DAYS} days and their pictures matched during two different programs. If you can tell, use the buttons, and it won't wait.</p>"
     );
     if app.cfg.preferred_groups.is_empty() {
-        body += "<p>To favor your best groups, <a href=\"/settings#PREFERRED_GROUPS\">list them in Settings</a>.</p>";
+        body += "<p>To favor your best groups, <a href=\"/settings/channels#PREFERRED_GROUPS\">list them in Settings</a>.</p>";
     }
     body += &search("#list", "copies", &[]);
     body += "<div id=list>";
@@ -771,7 +846,11 @@ async fn copies_page(app: &App) -> Response {
             "<p>These have different names, so they wait for their pictures to be compared. Channel checks do that.</p>",
             &unsure,
         ),
-        ("Not Copies After All", "<p>These may have the wrong guide in Dispatcharr.</p>", &wrong),
+        (
+            "Pictures Didn't Match",
+            "<p>These have the same guide. One may have the wrong guide in Dispatcharr, or they may be copies that run too far apart or have different ads. Watch both, and say which.</p>",
+            &wrong,
+        ),
     ];
     for ((title, note, rows), n) in sections.into_iter().zip(totals) {
         let _ = write!(body, "<h2>{title} <small>({n})</small></h2>");
@@ -794,7 +873,7 @@ fn checks_page(app: &App) -> Response {
         return ok(
             "/activity/checks",
             "Checks",
-            "<p>Channel checks are off. They try your channels with streams nobody is using. <a href=\"/settings#CHECK_CHANNELS\">Turn them on in Settings</a></p>",
+            "<p>Channel checks are off. They try your channels with streams nobody is using. <a href=\"/settings/checks#CHECK_CHANNELS\">Turn them on in Settings</a></p>",
         );
     }
     let (now, results) = (app.prober.progress(), app.prober.results());
@@ -1021,7 +1100,7 @@ async fn on_now(app: &App) -> Response {
          <a href=\"/live/compare\">Compare two channels</a>.</p>\
          <h2>The Same</h2><p>Each group would share one stream.</p>{}\
          <h2>Probably the Same</h2><p>The guide can't prove these, so they're left alone unless the video check confirms them \
-         or you allow probable matches in <a href=\"/settings#CONFIDENCE\">Settings</a>.</p>{}",
+         or you allow probable matches in <a href=\"/settings/steering#CONFIDENCE\">Settings</a>.</p>{}",
         found.channels,
         found.with_guide,
         list(&found.same),
@@ -1035,8 +1114,9 @@ fn export_page() -> Response {
         "/settings/export",
         "Export",
         "<p>Puts everything channel-steer knows into one ZIP file, so someone can look into a problem or review the results.</p>\
-         <p><a class=button href=\"/settings/export/download\" download>Download the Export</a></p>\
-         <p>It reads the whole guide first, so the download can take a minute or two to start.</p>\
+         <p><a class=button id=export href=\"/settings/export/download\" download>Download the Export</a></p>\
+         <div id=progress role=status hidden><progress></progress><span></span></div>\
+         <p>This can take a minute or two, because it reads the whole guide. The download starts by itself.</p>\
          <h2>What's in It</h2><ul><li>Every page in the menu\
          <li>Every channel, with its group, number, and guide source<li>Two days of the guide, as Dispatcharr sends it<li>All check results, decisions, and streams, not only the latest\
          <li>Your settings and the latest log lines</ul>\
@@ -1045,13 +1125,17 @@ fn export_page() -> Response {
     )
 }
 
-async fn download(host: &Host, app: &App) -> Response {
-    match export::make(host, app).await {
+async fn download(host: &Arc<Host>, app: &App) -> Response {
+    let made = match host.export.file() {
+        Some(file) => Ok(file),
+        // Someone without the script goes straight here.
+        None => export::make(host, app, &|_| {}).await.map(axum::body::Bytes::from),
+    };
+    match made {
         Ok(file) => {
-            let name =
-                chrono::Local::now().format("attachment; filename=\"channel-steer-%Y-%m-%d-%H%M.zip\"").to_string();
+            let name = chrono::Local::now().format("attachment; filename=\"channel-steer-%Y-%m-%d-%H%M.zip\"");
             let kind = "application/zip".to_string();
-            ([(header::CONTENT_TYPE, kind), (header::CONTENT_DISPOSITION, name)], file).into_response()
+            ([(header::CONTENT_TYPE, kind), (header::CONTENT_DISPOSITION, name.to_string())], file).into_response()
         }
         Err(e) => {
             log::error!("couldn't make the export: {e}");
@@ -1116,11 +1200,15 @@ async fn channels_page(app: &App) -> Response {
     let (locals, trouble) = app.locals.get(&cfg).await;
     let mut channels = app.order.preview(&cfg, locals.as_ref(), &rows);
     channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
+    let learned = app.guide.learned();
+    for c in &mut channels {
+        c.hidden |= learned.finished.contains(&c.id);
+    }
     let mut body = String::new();
     if !app.cfg.channel_order {
         body += &note(
             "",
-            "Sorting is off, so Jellyfin has Dispatcharr's numbers. This shows the ones it would get. <a href=\"/settings#CHANNEL_ORDER\">Turn it on in Settings</a>",
+            "Sorting is off, so Jellyfin has Dispatcharr's numbers. This shows the ones it would get. <a href=\"/settings/channels#CHANNEL_ORDER\">Turn it on in Settings</a>",
         );
     }
     if let Some(l) = &locals {
@@ -1156,6 +1244,7 @@ async fn channels_page(app: &App) -> Response {
         if c.hidden {
             let (on, why) = match c.away {
                 true => (app.cfg.hide_other_locals, "it's from another city"),
+                false if learned.finished.contains(&c.id) => (app.cfg.hide_empty, "its event is over"),
                 false => (app.cfg.hide_empty, "it's empty"),
             };
             gone |= on;
@@ -1200,7 +1289,7 @@ async fn channels_page(app: &App) -> Response {
         add(section.name, note, &|c| !c.hidden && c.section == Some(i));
     }
     add("Keeping Their Own Numbers", "", &|c| !c.hidden && c.section.is_none());
-    add("Empty", "<p>These come back when they have something on.</p>", &|c| c.hidden && !c.away);
+    add("Empty or Over", "<p>These come back when they have something on.</p>", &|c| c.hidden && !c.away);
     add("Stations From Other Cities", "<p>Event channels can still use these.</p>", &|c| c.away);
     let choices = [
         ("bad", "With problems"),
@@ -1251,6 +1340,7 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
         }
         _ if c.away => "It's from another city".into(),
         _ if app.cfg.hide_dead && app.prober.dead().contains(id) => "It has failed for days".into(),
+        _ if app.guide.learned().finished.contains(id) => "Its event is over".into(),
         _ => "It's empty".into(),
     };
     facts.push((
@@ -1302,7 +1392,7 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
     if app.cfg.channel_order {
         body += "<p class=dim>Leave it blank to go back to the usual number.</p>";
     } else {
-        body += "<p class=dim>Numbers need sorting, which is off. <a href=\"/settings#CHANNEL_ORDER\">Turn it on in Settings</a></p>";
+        body += "<p class=dim>Numbers need sorting, which is off. <a href=\"/settings/channels#CHANNEL_ORDER\">Turn it on in Settings</a></p>";
     }
     if app.cfg.check_channels {
         let _ = write!(

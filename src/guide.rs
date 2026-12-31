@@ -7,7 +7,7 @@
 use crate::events::{self, Candidate, Event};
 use crate::listing::{Listing, norm, say_once, split_title, take_labels};
 use crate::matcher::{matchup, nothing_on, sides};
-use crate::order::{Change, Renumber};
+use crate::order::{Change, Renumber, is_over};
 use crate::teams;
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -207,7 +207,21 @@ fn is_game(item: &Listing) -> bool {
         && matchup(item).is_some_and(|(a, b)| teams::INDEX.contains_key(&a) && teams::INDEX.contains_key(&b))
 }
 
+/// Paid programming and shopping, by its title or its kind.
+fn is_ad<'a>(title: &str, mut kinds: impl Iterator<Item = &'a String>) -> bool {
+    static AD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(paid program(s|me|mes|ming)?|programa pagado|infomercials?|teleshopping|home shopping)\b")
+            .unwrap()
+    });
+    let kind = |k: &String| {
+        matches!(norm(k).as_str(), "paid program" | "paid programming" | "infomercial" | "shopping" | "consumer")
+    };
+    AD.is_match(&norm(title)) || kinds.any(kind)
+}
+
 struct Repaired {
+    /// Paid programming, or nothing at all.
+    clutter: bool,
     xml: String,
     title: String,
     before: [bool; 4],
@@ -236,10 +250,12 @@ fn repair(xml: &str) -> Option<Repaired> {
     let (start, stop) = (time(attribute(xml, "start")), time(attribute(xml, "stop")));
     let item = Listing { title: title.clone(), description: description.clone(), start, ..Default::default() };
     if nothing_on(&item) {
-        return Some(Repaired { xml: xml.to_string(), title, before, after: before });
+        return Some(Repaired { clutter: true, xml: xml.to_string(), title, before, after: before });
     }
 
     let end = ending(&description);
+    let clutter =
+        is_ad(&title, had.iter().chain(&end.names)) || is_over(&title, start.unwrap_or_default().date_naive());
     let known: Vec<(String, Kind)> =
         had.iter().chain(&end.names).filter_map(|n| KINDS.get(norm(n).as_str()).map(|k| (label(n), *k))).collect();
     let is = |kind: Kind| known.iter().any(|(_, k)| *k == kind);
@@ -329,7 +345,7 @@ fn repair(xml: &str) -> Option<Repaired> {
     out.push_str(&flags);
     out.push_str("\n  </programme>");
     let after = rows_for(categories.iter().map(String::as_str));
-    Some(Repaired { xml: out, title: name, before, after })
+    Some(Repaired { clutter, xml: out, title: name, before, after })
 }
 
 /// What a repair did, for the status pages.
@@ -337,6 +353,8 @@ fn repair(xml: &str) -> Option<Repaired> {
 pub struct Summary {
     pub at: Option<DateTime<Utc>>,
     pub listings: usize,
+    /// How many were kept out of the rows as clutter.
+    pub tidied: usize,
     /// How many listings each of Jellyfin's rows had, and has now.
     pub before: [usize; 4],
     pub after: [usize; 4],
@@ -465,6 +483,8 @@ pub struct Repairer {
     /// New channel numbers, if the lineup has them too.
     numbers: Option<Renumber>,
     once: Option<Once>,
+    /// Channels whose programs stay out of the rows, by their ID in this guide.
+    tidy: Option<HashSet<String>>,
     summary: Summary,
 }
 
@@ -479,12 +499,19 @@ impl Repairer {
             address: (internal != public).then(|| (format!("{internal}/"), format!("{public}/"))),
             numbers: None,
             once: None,
+            tidy: None,
             summary: Summary { at: Some(Utc::now()), ..Default::default() },
         }
     }
 
     pub fn renumber(mut self, numbers: Option<Renumber>) -> Self {
         self.numbers = numbers;
+        self
+    }
+
+    /// Keeps clutter out of Jellyfin's rows, and everything on these channels.
+    pub fn tidy(mut self, channels: Option<HashSet<String>>) -> Self {
+        self.tidy = channels;
         self
     }
 
@@ -564,7 +591,7 @@ impl Repairer {
         let text = String::from_utf8_lossy(block);
         let start = text.find("<programme").unwrap_or(0);
         let (head, listing) = text.split_at(start);
-        if self.keep_titles || self.candidates.is_some() {
+        if self.keep_titles || self.candidates.is_some() || self.tidy.is_some() {
             self.learn_names(head);
         }
         self.head(head, out);
@@ -594,7 +621,17 @@ impl Repairer {
         };
         let marked = |tag: &str| fixed.xml.contains(tag);
         let shown = fixed.after.contains(&true) || marked("<sub-title") || marked("<episode-num") || marked("<live");
-        if shown && self.once.as_mut().is_some_and(|o| o.is_repeat(&fixed.xml, &fixed.after)) {
+        let unwanted = |t: &HashSet<String>| {
+            let id = attribute(listing, "channel").unwrap_or_default();
+            let channel = self.names.get(&id).cloned().unwrap_or_default();
+            let item = Listing { channel, title: fixed.title.clone(), ..Default::default() };
+            fixed.clutter || t.contains(&id) || !item.is_english()
+        };
+        if shown && self.tidy.as_ref().is_some_and(unwanted) {
+            self.summary.tidied += 1;
+            fixed.xml = out_of_rows(&fixed.xml);
+            fixed.after = [false; 4];
+        } else if shown && self.once.as_mut().is_some_and(|o| o.is_repeat(&fixed.xml, &fixed.after)) {
             fixed.xml = out_of_rows(&fixed.xml);
             fixed.after = [false; 4];
         }

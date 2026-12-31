@@ -38,6 +38,8 @@ pub struct Field {
 }
 
 pub struct Section {
+    /// Its page.
+    pub path: &'static str,
     pub name: &'static str,
     pub main: &'static [Field],
     /// Settings few people need, closed at first.
@@ -67,6 +69,7 @@ const fn guide(
 
 pub const SECTIONS: &[Section] = &[
     Section {
+        path: "/settings/connections",
         name: "Connections",
         main: &[
             field(
@@ -123,7 +126,8 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        name: "Sharing Streams",
+        path: "/settings/steering",
+        name: "Steering",
         main: &[
             field(
                 "MODE",
@@ -195,6 +199,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        path: "/settings/events",
         name: "Guide and Events",
         main: &[
             guide(
@@ -218,11 +223,19 @@ pub const SECTIONS: &[Section] = &[
                 "0",
                 "Lists each live game once at the top of the guide. 0 is off.",
             ),
+            guide(
+                "TIDY_ROWS",
+                "Keep clutter out of Jellyfin's rows",
+                Switch,
+                "true",
+                "Paid programming, listings with nothing on, other languages, and channels that keep failing. They stay in the guide.",
+            ),
             guide("FAVORITE_TEAMS", "Favorite teams", List, "", "Their games go on the first event channels."),
         ],
         more: &[guide("EVENT_FIRST_NUMBER", "First event channel's number", Text("0.01"), "0.01", "")],
     },
     Section {
+        path: "/settings/channels",
         name: "Channels",
         main: &[
             guide("CHANNEL_ORDER", "Sort channels", Switch, "false", "Into sections, like a cable lineup."),
@@ -240,7 +253,13 @@ pub const SECTIONS: &[Section] = &[
                 "",
                 "Needs sorting. You can also set one on a channel's own page.",
             ),
-            guide("HIDE_EMPTY", "Hide empty channels", Switch, "false", "Dividers, and game channels with no game."),
+            guide(
+                "HIDE_EMPTY",
+                "Hide empty channels",
+                Switch,
+                "false",
+                "Dividers, game channels with no game, and events that are over.",
+            ),
             guide(
                 "HIDE_OTHER_LOCALS",
                 "Hide stations from other cities",
@@ -279,7 +298,8 @@ pub const SECTIONS: &[Section] = &[
         )],
     },
     Section {
-        name: "Checks and Cleanup",
+        path: "/settings/checks",
+        name: "Checks",
         main: &[
             field(
                 "CHECK_CHANNELS",
@@ -308,6 +328,28 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
 ];
+
+/// The big decisions, which have cards on the main page: a setting, and what's good to know.
+const CARDS: &[(&str, &str)] = &[
+    ("MODE", "People watching the same thing share one stream."),
+    ("EVENT_CHANNELS", "Each live game is listed once, at the top of the guide."),
+    ("CHANNEL_ORDER", "Channels are in sections, like a cable lineup."),
+    ("COMBINE_COPIES", "Several copies of a channel are listed once, and the best one opens."),
+    ("CHECK_CHANNELS", "Idle streams learn which channels work. This uses a lot of data."),
+    ("CLOSE_ABANDONED", "Streams nobody is watching don't use up your provider's limit."),
+];
+
+/// The page with the setting an error is about.
+pub fn page_of(error: &str) -> Option<&'static str> {
+    let words: Vec<&str> = error.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+    SECTIONS.iter().find(|s| s.main.iter().chain(s.more).any(|f| words.contains(&f.name))).map(|s| s.path)
+}
+
+/// The page a setting is on, and its place there.
+pub fn at(name: &str) -> String {
+    let holds = |s: &&Section| s.main.iter().chain(s.more).any(|f| f.name == name);
+    format!("{}#{name}", SECTIONS.iter().find(holds).map_or("/settings", |s| s.path))
+}
 
 pub fn fields() -> impl Iterator<Item = &'static Field> {
     SECTIONS.iter().flat_map(|s| s.main.iter().chain(s.more))
@@ -389,8 +431,14 @@ pub fn read_form(body: &str, now: &Values) -> Result<Values, String> {
         sent.extend(url.query_pairs().map(|(k, v)| (k.into_owned(), v.trim().to_string())));
     }
     let old = |name: &str| now.get(name).cloned().unwrap_or_default();
+    // Each page has some of the settings, and says which.
+    let here: Vec<String> = sent.get("only").map_or(vec![], |o| o.split(',').map(str::to_string).collect());
     let mut out = Values::new();
     for f in fields() {
+        if !here.is_empty() && !here.iter().any(|h| h == f.name) {
+            out.insert(f.name.into(), old(f.name));
+            continue;
+        }
         let given = sent.get(f.name).cloned();
         let value = match &f.kind {
             // A form leaves out a switch that's off.
@@ -453,7 +501,7 @@ fn input(f: &Field, value: &str, groups: &[String]) -> String {
     };
     match &f.kind {
         Switch => {
-            let on = if matches!(value.to_lowercase().as_str(), "true" | "1" | "yes" | "on") { " checked" } else { "" };
+            let on = if is_on(f, value) { " checked" } else { "" };
             format!("<input type=checkbox id={name} name={name} value=true{on}>")
         }
         Choice(options) => {
@@ -503,20 +551,71 @@ fn input(f: &Field, value: &str, groups: &[String]) -> String {
     }
 }
 
-/// The form. `groups` has the names of the channel groups, if they're known.
-pub fn form(store: &Store, values: &Values, groups: &[String]) -> String {
-    let mut out = String::new();
+fn is_on(f: &Field, value: &str) -> bool {
+    let value = if value.is_empty() { f.default } else { value };
+    matches!(value.to_lowercase().as_str(), "true" | "1" | "yes" | "on")
+}
+
+/// What a setting is now, for its card: whether it's fully on, and a word or two.
+fn state(f: &Field, value: &str) -> (&'static str, String) {
+    let value = if value.is_empty() { f.default } else { value };
+    match &f.kind {
+        Switch if is_on(f, value) => ("good", "On".into()),
+        Number(..) if value.parse::<f64>().is_ok_and(|n| n > 0.0) => ("good", format!("On, {value}")),
+        Switch | Number(..) => ("", "Off".into()),
+        _ => match value.to_lowercase().as_str() {
+            "steer" | "close" => ("good", "On".into()),
+            "log" => ("warn", "Only recording".into()),
+            _ => ("", "Off".into()),
+        },
+    }
+}
+
+/// Where settings came from, if that needs explaining.
+fn source(store: &Store) -> String {
     let ignored = store.ignored();
     if !ignored.is_empty() {
         let names: Vec<String> = ignored.iter().map(|n| format!("<code>{n}</code>")).collect();
-        out += &format!(
-            "<details><summary>{} settings on the container aren't used anymore</summary><p>This page has them now, so you can remove these variables: {}.</p></details>",
+        return format!(
+            "<details><summary>{} settings on the container aren't used anymore</summary><p>These pages have them now, so you can remove these variables: {}.</p></details>",
             ignored.len(),
             names.join(", ")
         );
-    } else if !store.is_saved() {
-        out += &note("", "These come from the container's variables. Once you save this page, it's in charge of them.");
     }
+    if store.is_saved() {
+        return String::new();
+    }
+    note(
+        "",
+        "These come from the container's variables. Once you save something here, these pages are in charge of them.",
+    )
+}
+
+/// The main page: a card for each big decision, which saves as soon as it changes.
+pub fn cards(store: &Store, values: &Values) -> String {
+    let mut out = source(store) + "<div class=decisions>";
+    for (name, about) in CARDS {
+        let Some(f) = fields().find(|f| f.name == *name) else { continue };
+        let value = values.get(*name).map_or("", String::as_str);
+        let (kind, word) = state(f, value);
+        let _ = write!(
+            out,
+            "<form method=post action=\"/settings\" class=\"decision {kind}\"><input type=hidden name=only value={name}>\
+             <div><label for={name}>{}</label> {}</div><p>{about}</p><div class=control>{}<button class=plain>Save</button></div>\
+             <a href=\"{}\">More about this</a></form>",
+            f.label,
+            crate::ui::pill(kind, &word),
+            input(f, value, &[]),
+            at(name)
+        );
+    }
+    out + "</div><p class=dim>Everything else is on the other pages above. The port, data folder, time zone, and user IDs stay on \
+           the container. These pages have no password, so keep them on your home network.</p>"
+}
+
+/// One page of settings. `groups` has the names of the channel groups, if they're known.
+pub fn form(store: &Store, path: &str, values: &Values, groups: &[String]) -> String {
+    let Some(s) = SECTIONS.iter().find(|s| s.path == path) else { return String::new() };
     let row = |f: &Field| {
         let help = if f.help.is_empty() { String::new() } else { format!("<p>{}</p>", escape(f.help)) };
         format!(
@@ -526,18 +625,20 @@ pub fn form(store: &Store, values: &Values, groups: &[String]) -> String {
             input(f, values.get(f.name).map_or("", String::as_str), groups)
         )
     };
-    out += "<form id=settings method=post action=\"/settings\">";
-    for s in SECTIONS {
-        let _ = write!(out, "<h2>{}</h2>{}", s.name, s.main.iter().map(row).collect::<String>());
-        if s.name == "Connections" {
-            out += "<p><button type=button class=plain data-test=dispatcharr>Test Dispatcharr</button> <span></span></p>\
-                    <p><button type=button class=plain data-test=jellyfin>Test Jellyfin</button> <span></span></p>";
-        }
-        let _ = write!(out, "<details><summary>More</summary>{}</details>", s.more.iter().map(row).collect::<String>());
+    let names: Vec<&str> = s.main.iter().chain(s.more).map(|f| f.name).collect();
+    let mut out = source(store);
+    let _ = write!(
+        out,
+        "<form id=settings method=post action=\"{path}\"><input type=hidden name=only value=\"{}\">{}",
+        names.join(","),
+        s.main.iter().map(row).collect::<String>()
+    );
+    if s.name == "Connections" {
+        out += "<p><button type=button class=plain data-test=dispatcharr>Test Dispatcharr</button> <span></span></p>\
+                <p><button type=button class=plain data-test=jellyfin>Test Jellyfin</button> <span></span></p>";
     }
-    out + "<div class=save><button>Save</button><span id=unsaved hidden>You have unsaved changes.</span></div></form>\
-           <p class=dim>The port, data folder, time zone, and user IDs stay on the container. \
-           These pages have no password, so keep them on your home network.</p>"
+    let _ = write!(out, "<details><summary>More</summary>{}</details>", s.more.iter().map(row).collect::<String>());
+    out + "<div class=save><button>Save</button><span id=unsaved hidden>You have unsaved changes.</span></div></form>"
 }
 
 #[cfg(test)]
@@ -585,6 +686,21 @@ mod tests {
             "new"
         );
         assert_eq!(form("DISPATCHARR_API_KEY-remove=true").unwrap()["DISPATCHARR_API_KEY"], "");
+    }
+
+    #[test]
+    fn a_page_only_changes_its_own() {
+        let now = store(&[("DISPATCHARR_URL", "http://tv"), ("VERIFY", "true"), ("HIDE_EMPTY", "true")]).values();
+        let v = read_form("only=HIDE_EMPTY%2CEVENT_CHANNELS&EVENT_CHANNELS=9", &now).unwrap();
+        assert_eq!(
+            (v["VERIFY"].as_str(), v["HIDE_EMPTY"].as_str(), v["EVENT_CHANNELS"].as_str()),
+            ("true", "false", "9")
+        );
+        assert_eq!(
+            (at("HIDE_EMPTY").as_str(), at("MODE").as_str()),
+            ("/settings/channels#HIDE_EMPTY", "/settings/steering#MODE")
+        );
+        assert!(CARDS.iter().all(|(name, _)| fields().any(|f| f.name == *name)));
     }
 
     #[test]

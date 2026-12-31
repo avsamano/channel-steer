@@ -105,10 +105,12 @@ Change them at `http://my-server:9292/settings`. [Settings](settings.md) explain
 | Which copies are combined in `/data` | Under 1 MB. It only has channels in your lineup |
 | Your settings in `/data` | A few KB. Each save replaces it |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
+| What the guide says about your channels in `/data` | Under 1 MB. Each reading of the guide replaces it |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Your local stations in `/data` | A few KB. Each lookup replaces it |
 | Recordings for comparing pictures | A few MB, deleted after each comparison |
 | Recent log lines in memory, for the [export](export.md) | About 1 MB |
+| The latest export in memory | About 20 MB, for 10 minutes |
 | The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
 
 If you create the container in a Docker app, look for a log size setting there, or set a limit for all containers in Docker's own settings.

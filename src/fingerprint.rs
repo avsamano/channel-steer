@@ -36,6 +36,8 @@ const NEEDED_SECS: f64 = 8.0;
 pub struct Recording {
     sound: Vec<Option<u32>>,
     motion: Vec<Vec<f32>>,
+    /// Black and silent the whole time, like a provider's offline screen.
+    pub blank: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -53,7 +55,10 @@ impl Score {
 impl Recording {
     /// `audio` is mono 16-bit at AUDIO_RATE. `video` is gray WIDTH x HEIGHT at VIDEO_FPS.
     pub fn new(audio: &[i16], video: &[u8]) -> Self {
-        Self { sound: sound_bits(audio), motion: motion(video) }
+        let mean = |f: &[u8]| f.iter().map(|&p| u64::from(p)).sum::<u64>() / f.len().max(1) as u64;
+        let sound = sound_bits(audio);
+        let dark = video.chunks(WIDTH * HEIGHT).all(|f| mean(f) < 20);
+        Self { blank: dark && sound.iter().all(Option::is_none), sound, motion: motion(video) }
     }
 
     /// Seconds of usable sound and picture.

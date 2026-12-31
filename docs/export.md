@@ -2,7 +2,7 @@
 
 The page at `http://my-server:9292/settings/export` puts everything channel-steer knows into one ZIP file. Use it to share your results, or to get help with a problem.
 
-It reads the whole guide first, so the download can take a minute or two to start.
+It can take a minute or two, because it reads the whole guide. The page shows how far along it is, and the download starts by itself.
 
 ## What's in It
 
@@ -31,4 +31,4 @@ It still has your channel, group, and guide source names, your local stations, a
 
 The guide makes up most of the file. A lineup with a few thousand channels can take 10 to 15 MB, and it stops adding to the guide at 20 MB. `summary.json` says if that happened.
 
-The file is made while it downloads. No copy is kept in `/data`.
+The finished file is kept in memory for 10 minutes. No copy is kept in `/data`.

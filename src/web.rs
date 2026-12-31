@@ -60,7 +60,7 @@ impl App {
         Arc::new(Self {
             steerer: Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone())),
             scanned: Default::default(),
-            guide: Default::default(),
+            guide: Guide::load(&cfg),
             repaired: Mutex::new(before.and_then(|b| b.repaired.lock().unwrap().clone())),
             schedule: Schedule::load(&cfg),
             order: Order::load(&cfg),
@@ -118,6 +118,7 @@ pub struct Host {
     /// Why there's no app, if there isn't one.
     problem: Mutex<Option<String>>,
     pub store: Store,
+    pub export: crate::export::Progress,
     tasks: Mutex<Vec<AbortHandle>>,
     /// Off for tests, which do the background work themselves.
     background: bool,
@@ -133,6 +134,7 @@ impl Host {
             background,
             changing: Default::default(),
             store,
+            export: Default::default(),
         };
         match host.store.config(&host.store.values()) {
             Ok(cfg) => host.start(cfg),
@@ -223,7 +225,7 @@ async fn handle(State(host): State<Arc<Host>>, req: Request) -> Response {
     } else if path.starts_with("/hdhr/") || path.starts_with("/proxy/") || guide::is_guide(&path) {
         (StatusCode::SERVICE_UNAVAILABLE, "channel-steer isn't set up yet").into_response()
     } else {
-        pages::setup(&host)
+        pages::setup(&host, &path)
     };
     res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     res
@@ -237,7 +239,7 @@ struct Ask {
     jellyfin: bool,
 }
 
-async fn serve(host: &Host, app: &Arc<App>, ask: Ask, path: &str, query: &str) -> Response {
+async fn serve(host: &Arc<Host>, app: &Arc<App>, ask: Ask, path: &str, query: &str) -> Response {
     let Ask { look_only, host: here, jellyfin } = ask;
     if let Some(wanted) = stream_channel(path) {
         let Some(target) = choose(app, &wanted, look_only).await else {
@@ -324,13 +326,27 @@ pub async fn ordered(app: &App, rows: &[events::Row]) -> Vec<Channel> {
     }
 }
 
+/// Channels for one event that's over, if those are hidden. Often only the guide has the date.
+fn finished(app: &App) -> Arc<copies::Learned> {
+    if app.cfg.hide_empty { app.guide.learned() } else { Default::default() }
+}
+
+/// The channels that shouldn't put anything in Jellyfin's rows, by number. None if that's off.
+pub fn out_of_rows(app: &App, lineup: &[events::Row]) -> Option<HashSet<String>> {
+    let (learned, results) = (app.guide.learned(), app.prober.results());
+    let now = chrono::Utc::now().timestamp();
+    let bad = |id: &str| learned.foreign.contains(id) || results.get(id).is_some_and(|h| h.trouble(now) > 2);
+    app.cfg.tidy_rows.then(|| lineup.iter().filter(|(_, id, _)| bad(id)).map(|(n, ..)| n.clone()).collect())
+}
+
 /// Every channel as Jellyfin gets it, with the hidden ones marked.
 pub async fn arranged(app: &App, rows: &[events::Row]) -> Vec<Channel> {
     let mut channels = ordered(app, rows).await;
     let copies = app.combined.hidden();
     let dead = if app.cfg.hide_dead { app.prober.dead() } else { HashSet::new() };
+    let over = finished(app);
     for c in &mut channels {
-        c.hidden |= copies.contains_key(&c.id) || dead.contains(&c.id);
+        c.hidden |= copies.contains_key(&c.id) || dead.contains(&c.id) || over.finished.contains(&c.id);
     }
     channels
 }
@@ -432,7 +448,8 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
     let rows = app.api.numbered().await?;
     let cfg = &app.cfg;
     let channels = arranged(app, &rows).await;
-    let settings = (env!("CARGO_PKG_VERSION"), cfg.event_channels, &cfg.event_first_number, cfg.list_once);
+    let settings =
+        (env!("CARGO_PKG_VERSION"), cfg.event_channels, &cfg.event_first_number, cfg.list_once, cfg.tidy_rows);
     Ok(Some(Made {
         settings: refresh::hash((settings, &cfg.favorite_teams, &cfg.never, &cfg.public, &cfg.lineup_path)),
         guide,
@@ -443,12 +460,12 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
 /// The channels Jellyfin can see, without dividers and games that aren't on.
 pub async fn worth_checking(app: &App) -> Result<Vec<Target>, String> {
     let rows = app.api.numbered().await?;
-    let mut channels = ordered(app, &rows).await;
+    let (mut channels, over) = (ordered(app, &rows).await, finished(app));
     // In the guide's order, so the copy people see is the one with the best number.
     channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
     Ok(channels
         .into_iter()
-        .filter(|c| !c.hidden && !order::is_empty(&c.name))
+        .filter(|c| !c.hidden && !order::is_empty(&c.name) && !over.finished.contains(&c.id))
         .map(|c| Target { main: c.section.is_some() && sort_number(&c.number) < 1000.0, id: c.id, name: c.name })
         .collect())
 }
@@ -497,12 +514,15 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str, jellyfin: bool) -> R
     };
     let made = if ours && jellyfin { app.refresher.made(&app).await } else { None };
     let once = listed_events(&app);
+    let old: Vec<events::Row> = channels.iter().map(|c| (c.old.clone(), c.id.clone(), String::new())).collect();
+    let tidy = out_of_rows(&app, &old);
     // A few pieces at a time, so a slow reader doesn't fill memory.
     let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
         let mut repairer = Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public)
             .renumber(numbers)
-            .once(once);
+            .once(once)
+            .tidy(tidy);
         let result = async {
             while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
                 let out = repairer.push(&piece)?;

@@ -10,7 +10,7 @@ The pages are at `http://my-server:9292`:
 | Live | What's on several channels now, live events, and comparing two channels |
 | Channels | Every channel and how it's doing, and copies |
 | Activity | Steering decisions, streams, and channel checks |
-| Settings | Settings, the guide, and the export |
+| Settings | The biggest choices, a page for each group of settings, and the export |
 
 Each part has its own page in these docs.
 

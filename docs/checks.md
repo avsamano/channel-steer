@@ -45,7 +45,8 @@ The number of streams comes from Dispatcharr's tuner count. If your provider all
 | Couldn't read the video | Something arrived, but it wasn't playable video |
 | Slow to start | The first video took more than 10 seconds |
 | Too slow to keep up | Video arrives slower than it plays, so it stops to load |
-| Black screen | Every picture was black |
+| Offline screen | A black picture that never moves, with no sound. Many providers send this in place of a channel that's down |
+| Black screen | Every picture was black and the same, but there's sound |
 | Picture doesn't move | The same picture the whole time, like a "no event" card |
 | No sound | Silent, or no sound at all |
 
@@ -53,7 +54,7 @@ One failure doesn't mean much, since a login may have been busy. A channel that 
 
 ## Channels That Aren't Always On
 
-A team's channel can be blank, or have no signal at all, until its next game. That can last a whole off-season. When a channel shows nothing, channel-steer looks at what the guide has on. It only counts as a failure if a real program should have been on. With an empty guide, a title like No Game Today, only the channel's name, or one listing longer than 8 hours, it goes under Off the Air instead. It's tried again every hour, or every 15 minutes around a game.
+A team's channel can be blank, or have no signal at all, until its next game. That can last a whole off-season. When a channel shows nothing, or only an offline screen, channel-steer looks at what the guide has on. It only counts as a failure if a real program should have been on. With an empty guide, a title like No Game Today, only the channel's name, or one listing longer than 8 hours, it goes under Off the Air instead. It's tried again every hour, or every 15 minutes around a game.
 
 If the guide lists normal programs on a channel that's really off the air, it still counts as a failure. If Dispatcharr can't say what's on, the result is shown, but it isn't held against the channel when picking the main [copy](copies.md).
 

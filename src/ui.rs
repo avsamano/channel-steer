@@ -19,7 +19,15 @@ pub struct Part {
 /// Every page, in the order of the menu.
 pub const PARTS: &[Part] = &[
     Part { name: "Home", pages: &[("/", "Home")] },
-    Part { name: "Live", pages: &[("/live", "On Now"), ("/live/events", "Live Events"), ("/live/compare", "Compare")] },
+    Part {
+        name: "Live",
+        pages: &[
+            ("/live", "On Now"),
+            ("/live/events", "Live Events"),
+            ("/live/rows", "Jellyfin's Rows"),
+            ("/live/compare", "Compare"),
+        ],
+    },
     Part { name: "Channels", pages: &[("/channels", "All Channels"), ("/channels/copies", "Copies")] },
     Part {
         name: "Activity",
@@ -27,7 +35,15 @@ pub const PARTS: &[Part] = &[
     },
     Part {
         name: "Settings",
-        pages: &[("/settings", "Settings"), ("/settings/guide", "Guide"), ("/settings/export", "Export")],
+        pages: &[
+            ("/settings", "Main"),
+            ("/settings/connections", "Connections"),
+            ("/settings/steering", "Steering"),
+            ("/settings/events", "Guide and Events"),
+            ("/settings/channels", "Channels"),
+            ("/settings/checks", "Checks"),
+            ("/settings/export", "Export"),
+        ],
     },
 ];
 
@@ -36,7 +52,8 @@ pub const MOVED: &[(&str, &str)] = &[
     ("/on-now", "/live"),
     ("/events", "/live/events"),
     ("/why", "/live/compare"),
-    ("/guide", "/settings/guide"),
+    ("/guide", "/live/rows"),
+    ("/settings/guide", "/live/rows"),
     ("/streams", "/activity/streams"),
     ("/checks", "/activity/checks"),
     ("/copies", "/channels/copies"),

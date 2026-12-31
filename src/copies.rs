@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::guide::{attribute, decode, element, find, time};
 use crate::listing::{Listing, norm};
 use crate::locals::{is_station, network_of};
-use crate::order::{REGIONAL, SPORTS, copy_of, section_of};
+use crate::order::{REGIONAL, SPORTS, copy_of, is_over, section_of};
 use crate::pairs::{Compared, HITS, MISSES, pair_key};
 use crate::probe::History;
 use crate::web::App;
@@ -141,11 +141,45 @@ pub struct Reader {
     searched: usize,
     names: HashMap<String, String>,
     shows: HashMap<String, Schedule>,
+    /// How many of a channel's programs in the next day are dated in the past, and how many it has.
+    past: HashMap<String, (usize, usize)>,
+    /// How many of the words in its descriptions are English, are another language's, and there are.
+    words: HashMap<String, (usize, usize, usize)>,
+}
+
+/// Whether a word is a common one in another language, or in another alphabet. Leaves out the ones in
+/// American names, like "los" and "las".
+fn is_foreign(word: &str) -> bool {
+    const COMMON: &str = " de el la que y en un una uno del con por para su sus se es al lo como mas \
+        le les des du et est dans une pour qui sur avec au \
+        der und das ist den von mit ein eine auf zu dem sich im \
+        van het een op met voor zijn \
+        il di che per della sono nel gli \
+        o os um uma do da dos em com nao no na \
+        i og att som med och av pa til w z ";
+    COMMON.contains(&format!(" {word} ")) || word.chars().any(|c| c.is_alphabetic() && c > '\u{24f}')
+}
+
+/// What a guide says about its channels as a whole, by the channels' IDs in the lineup.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Learned {
+    /// Channels for one event that's over.
+    pub finished: HashSet<String>,
+    /// Channels whose guide isn't in English.
+    pub foreign: HashSet<String>,
 }
 
 impl Reader {
     pub fn new(now: i64) -> Self {
-        Self { from: now, held: vec![], searched: 0, names: HashMap::new(), shows: HashMap::new() }
+        Self {
+            from: now,
+            held: vec![],
+            searched: 0,
+            names: HashMap::new(),
+            shows: HashMap::new(),
+            past: HashMap::new(),
+            words: HashMap::new(),
+        }
     }
 
     pub fn push(&mut self, piece: &[u8]) {
@@ -172,6 +206,10 @@ impl Reader {
         }
         let show = &text[start..];
         let Some(at) = time(attribute(show, "start")).map(|t| t.timestamp()) else { return };
+        let soon = at < self.from + 24 * 3600;
+        if soon && time(attribute(show, "stop")).is_some_and(|t| t.timestamp() > self.from) {
+            self.learn(show);
+        }
         if at < self.from || at >= self.from + HOURS * 3600 {
             return;
         }
@@ -182,8 +220,44 @@ impl Reader {
         }
     }
 
-    /// Each lineup row's schedule. Several channels can have one name, so the number comes first.
-    pub fn schedules(mut self, lineup: &[(String, String, String)]) -> HashMap<String, Schedule> {
+    fn learn(&mut self, show: &str) {
+        let Some(id) = attribute(show, "channel") else { return };
+        let text = |name: &str| element(show, name).map(|(r, _)| decode(&show[r])).unwrap_or_default();
+        let today = chrono::DateTime::from_timestamp(self.from, 0).unwrap_or_default().date_naive();
+        let (past, all) = self.past.entry(id.clone()).or_default();
+        *past += usize::from(is_over(&text("title"), today));
+        *all += 1;
+        let (english, other, words) = self.words.entry(id).or_default();
+        if *words < 2000 {
+            for word in norm(&text("desc")).split(' ').filter(|w| w.chars().all(char::is_alphabetic) && !w.is_empty()) {
+                *words += 1;
+                *english += usize::from(matches!(
+                    word,
+                    "the"
+                        | "and"
+                        | "of"
+                        | "to"
+                        | "is"
+                        | "with"
+                        | "for"
+                        | "his"
+                        | "her"
+                        | "from"
+                        | "their"
+                        | "that"
+                        | "as"
+                        | "at"
+                        | "by"
+                        | "an"
+                ));
+                *other += usize::from(is_foreign(word));
+            }
+        }
+    }
+
+    /// Which lineup row each of the guide's channels is. Several can have one name, so the number
+    /// comes first.
+    fn rows<'a>(&self, lineup: &'a [(String, String, String)]) -> HashMap<String, &'a str> {
         let mut by_number: HashMap<&str, usize> = HashMap::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for (i, (number, _, name)) in lineup.iter().enumerate() {
@@ -191,15 +265,42 @@ impl Reader {
             by_name.entry(norm(name)).or_insert(i);
         }
         let mut out = HashMap::new();
-        for (guide_id, mut shows) in std::mem::take(&mut self.shows) {
-            let name = self.names.get(&guide_id).map(|n| norm(n)).unwrap_or_default();
+        for guide_id in self.shows.keys().chain(self.past.keys()) {
+            let name = self.names.get(guide_id).map(|n| norm(n)).unwrap_or_default();
             let number = by_number.get(guide_id.as_str()).filter(|i| name.is_empty() || norm(&lineup[**i].2) == name);
-            let Some(row) = number.or_else(|| by_name.get(&name)) else { continue };
+            if let Some(row) = number.or_else(|| by_name.get(&name)) {
+                out.insert(guide_id.clone(), lineup[*row].1.as_str());
+            }
+        }
+        out
+    }
+
+    /// Each lineup row's schedule, and what the guide says about it as a whole.
+    pub fn finish(self, lineup: &[(String, String, String)]) -> (HashMap<String, Schedule>, Learned) {
+        let rows = self.rows(lineup);
+        let named = |ids: Vec<&String>| ids.into_iter().filter_map(|id| Some(rows.get(id)?.to_string())).collect();
+        let finished = self.past.iter().filter(|(_, (past, all))| past == all).map(|(id, _)| id).collect();
+        // Ordinary English is about one of its common words in five. A guide of names and times has
+        // few of them, so it also takes signs of another language.
+        let foreign = |(english, other, words): &(usize, usize, usize)| {
+            *words >= 100 && english * 25 < *words && other * 12 > *words
+        };
+        let foreign = self.words.iter().filter(|(_, w)| foreign(w)).map(|(id, _)| id).collect();
+        let learned = Learned { finished: named(finished), foreign: named(foreign) };
+        (self.schedules(lineup), learned)
+    }
+
+    /// Each lineup row's schedule.
+    fn schedules(mut self, lineup: &[(String, String, String)]) -> HashMap<String, Schedule> {
+        let rows = self.rows(lineup);
+        let mut out = HashMap::new();
+        for (guide_id, mut shows) in std::mem::take(&mut self.shows) {
+            let Some(row) = rows.get(&guide_id) else { continue };
             shows.sort_unstable();
             shows.dedup();
             let titles: HashSet<u64> = shows.iter().map(|(_, t)| *t).collect();
             if shows.len() >= LISTINGS && titles.len() >= TITLES {
-                out.insert(lineup[*row].1.clone(), shows);
+                out.insert(row.to_string(), shows);
             }
         }
         out
@@ -256,6 +357,13 @@ pub enum Picture {
 
 pub fn picture(compared: Option<&Compared>) -> Picture {
     match compared {
+        Some(Compared { said: Some(same), .. }) => {
+            if *same {
+                Picture::Matches
+            } else {
+                Picture::Differs
+            }
+        }
         Some(c) if c.hits >= HITS => Picture::Matches,
         Some(c) if c.misses >= MISSES => Picture::Differs,
         _ => Picture::NotYet,
@@ -385,7 +493,7 @@ impl Finder {
 
     /// Reads the guide again whenever Dispatcharr has a new one.
     pub async fn run(self: Arc<Self>, app: Arc<App>) {
-        if !app.cfg.check_channels {
+        if !(app.cfg.check_channels || app.cfg.hide_empty || app.cfg.tidy_rows) {
             return;
         }
         let mut quiet = crate::quiet::Quiet::default();
@@ -558,5 +666,45 @@ mod tests {
         all.insert("y|z".into(), Together { since: -1, last: 110_000 });
         remember(&mut all, &pair, &here, 110_001);
         assert_eq!(all.len(), PAIRS);
+    }
+
+    #[test]
+    fn what_a_guide_says_about_a_channel() {
+        let now = 1_800_000_000;
+        let day = chrono::DateTime::from_timestamp(now, 0).unwrap();
+        let old = (day - chrono::Duration::days(40)).format("%b %-d");
+        let at = |h: i64| (day + chrono::Duration::hours(h)).format("%Y%m%d%H%M%S +0000").to_string();
+        let show = |id: &str, h: i64, title: &str, about: &str| {
+            format!(
+                "<programme start=\"{}\" stop=\"{}\" channel=\"{id}\"><title>{title}</title><desc>{about}</desc></programme>",
+                at(h),
+                at(h + 2)
+            )
+        };
+        let mut text = "<tv>".to_string();
+        for (id, name) in [("1", "Hawks vs Bears"), ("2", "Cine Uno"), ("3", "Harbor TV"), ("4", "Springfield Hawks")] {
+            text += &format!("<channel id=\"{id}\"><display-name>{name}</display-name></channel>");
+        }
+        for h in -1..20 {
+            text += &show("1", h, &format!("Hawks vs Bears @ {old} 7:00 PM"), "");
+            text += &show("2", h, "La casa", "Una familia busca un lugar para vivir cerca del puerto con sus hijos.");
+            text += &show("3", h, "The House", "A family looks for a place to live by the harbor with their children.");
+            // Names and times aren't another language.
+            text += &show(
+                "4",
+                h,
+                "Hawks",
+                "Hawks (21-16-3) at San Diego Bears. ESPN+, MSGSN. Thu Dec 31: 9:00 PM ET, 8:00 PM CT, 7:00 PM MT.",
+            );
+        }
+        let mut reader = Reader::new(now);
+        reader.push(text.as_bytes());
+        let lineup: Vec<_> =
+            [("1", "Hawks vs Bears"), ("2", "Cine Uno"), ("3", "Harbor TV"), ("4", "Springfield Hawks")]
+                .map(|(n, name)| (n.to_string(), format!("id{n}"), name.to_string()))
+                .into();
+        let (_, learned) = reader.finish(&lineup);
+        assert_eq!(learned.finished, HashSet::from(["id1".to_string()]));
+        assert_eq!(learned.foreign, HashSet::from(["id2".to_string()]));
     }
 }

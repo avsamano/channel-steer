@@ -100,6 +100,7 @@ The numbers are saved in `channels.json` in the data folder. If you delete that 
 - Dividers, like "### SPORTS ###"
 - Channels whose name says nothing is on, like "NBA 07: No Game Today" and "No Event Scheduled"
 - Channels named for something that's over, like "Iowa vs. Drake @ Nov 19 19:00"
+- Channels whose listings in the guide are all for a day that's over, like "Iowa vs. Drake @ Nov 19 7:00 PM"
 - Numbered event channels with no event, like "PPV EVENT 02", "UFC 03:", and ":Golf 03"
 
 It checks each time Jellyfin refreshes its guide, so a channel comes back once its name has a game. If your provider adds games during the day, have Jellyfin refresh its guide every few hours.

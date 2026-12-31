@@ -6,9 +6,9 @@ channel-steer can pass the guide from Dispatcharr to Jellyfin and add the missin
 
 ## See What It Would Do
 
-Open `http://my-server:9292/settings/guide`. It reads your whole guide, counts the listings in each of Jellyfin's rows before and after, and lists what would be in each row right now. Nothing is sent to Jellyfin.
+Open `http://my-server:9292/live/rows`. It reads your whole guide, counts the listings in each of Jellyfin's rows before and after, and lists what would be in each row right now. Nothing is sent to Jellyfin.
 
-![The Guide page, with a table of listings before and after for Movies, Sports, Kids, and News, then the titles on now in each row](images/guide.png)
+![The Jellyfin's Rows page, with a table of listings before and after for Movies, Sports, Kids, and News, then the titles on now in each row](images/guide.png)
 
 If a row was already full before the repair, your guide has its categories and you may not need this.
 
@@ -66,6 +66,21 @@ Every program stays in the guide on all of its channels. The extra copies lose w
 - Their Live badge, which moves a program to the front of the On Now row
 
 Two listings count as copies when they start at the same time with the same name and are about the same thing. A game only needs the same teams at about the same time. If channels describe a program differently, it can still show up twice. The On Now row lists everything that's playing, so ordinary programs can repeat there after the live ones.
+
+## Keeping Clutter Out
+
+Some listings fill the rows without being worth picking. These are kept out of them:
+
+| What | How it's recognized |
+| --- | --- |
+| Paid programming | The title, or a category like "Paid Program" or "Shopping" |
+| Listings with nothing on | Titles like "No Game Today" and "Off Air" |
+| Programs in another language | Most of the channel's guide is in one, or the channel's name says so |
+| Channels that keep failing | They failed most of their [channel checks](checks.md) |
+
+They all stay in the guide on their own channels, and you can still watch and record them. When a program is [listed once](#listing-each-program-once), a channel left out here isn't the one that's chosen. The page above says how many listings were left out.
+
+This is on unless you change it, and nothing is removed from the lineup. If you watch channels in other languages, you may want them in the rows. Turn off **Keep clutter out of Jellyfin's rows** on the [Settings page](settings.md#guide-and-events), under Guide and Events. Refresh Jellyfin's guide afterward.
 
 ## What It Leaves Alone
 

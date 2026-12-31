@@ -561,3 +561,12 @@ fn mens_and_womens_games_between_the_same_schools() {
         Verdict::No,
     );
 }
+
+#[test]
+fn saint_is_not_the_end_of_a_sentence() {
+    let a = live("Harbor Sports", "NHL Hockey - St. Louis Blues at Vegas Golden Knights", "");
+    let b = live("Blues @ Golden Knights", "St. Louis Blues @ Vegas Golden Knights", "");
+    let key = |i| channel_steer::matcher::sides(i).unwrap().key();
+    assert_eq!(key(&a), key(&b));
+    check(&a, &b, Verdict::Same);
+}

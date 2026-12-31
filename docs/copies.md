@@ -51,9 +51,22 @@ A channel needs at least 12 listings with 8 different titles to be compared. Tha
 
 ## Comparing the Pictures
 
-With [channel checks](checks.md) on, two idle streams record both channels at once and compare the picture and sound, the same way as [the video check](video-check.md). It only counts while the guide has a real program on both, since two channels that are off the air can show the same card. Matches during two different programs confirm a copy. After three tries without one, the page lists it under Not Copies After All. That usually means a channel has the wrong guide in Dispatcharr.
+With [channel checks](checks.md) on, two idle streams record both channels at once and compare the picture and sound, the same way as [the video check](video-check.md). It only counts while the guide has a real program on both, since two channels that are off the air can show the same card. Matches during two different programs confirm a copy. After three tries without one, the page lists it under Pictures Didn't Match. That usually means a channel has the wrong guide in Dispatcharr, or that one runs too far behind the other to line them up.
+
+A black screen with no sound isn't compared, because two channels that are both off the air would match, and one that's off the air would never match.
 
 Copies with the same name are compared last, to catch wrong guides there too.
+
+## Deciding Yourself
+
+Each copy has two buttons on the Copies page:
+
+| Button | What it does |
+| --- | --- |
+| Same channel | Combines them right away, without waiting 3 days or comparing the pictures |
+| Not the same | Keeps them apart, whatever the pictures say |
+
+**Undo** takes your answer back, and channel-steer decides again. Your answers last until you change them. Copies are only listed once if **Combine copies** is on.
 
 ## The Best One
 

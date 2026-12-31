@@ -193,6 +193,10 @@ impl Checker {
         let dir = Scratch::new(&format!("channel-steer-{}-{job}", self.cfg.port)).map_err(|e| e.to_string())?;
         let (a, b) = tokio::try_join!(self.record(a, &dir.0, "a"), self.record(b, &dir.0, "b"))?;
         drop(dir);
+        // It would match another blank one, and nothing else.
+        if a.blank || b.blank {
+            return Err("a channel is showing an offline screen".into());
+        }
         tokio::task::spawn_blocking(move || fingerprint::compare(&a, &b)).await.map_err(|e| e.to_string())
     }
 

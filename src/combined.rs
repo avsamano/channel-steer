@@ -36,9 +36,12 @@ pub enum Tie {
 
 pub fn tie(app: &App, a: (&str, &str), b: (&str, &str)) -> Tie {
     let apart = |name: &str| app.cfg.keep_apart.iter().any(|k| norm(name).contains(k.as_str()));
-    let picture = copies::picture(app.steerer.pairs().get(a.0, b.0).as_ref());
+    let compared = app.steerer.pairs().get(a.0, b.0);
+    let picture = copies::picture(compared.as_ref());
     match app.finder.matched(a.0, b.0) {
         _ if apart(a.1) || apart(b.1) || picture == Picture::Differs => Tie::No,
+        // Someone looked at them both, so there's nothing to wait for.
+        _ if compared.is_some_and(|c| c.said == Some(true)) => Tie::Sure,
         None => Tie::No,
         Some(days) if days >= DAYS && picture == Picture::Matches => Tie::Sure,
         Some(_) => Tie::Maybe,

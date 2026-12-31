@@ -5,6 +5,8 @@
     const a = e.target.closest('header a, .tabs a');
     if (a && !e.ctrlKey && !e.metaKey) wait.hidden = false;
   });
+  // On a phone, the menu's current page can be off to the side.
+  all('nav').forEach(n => { const on = n.querySelector('[aria-current]'); if (on) n.scrollLeft = on.offsetLeft - n.offsetLeft - 40; });
   addEventListener('pageshow', () => { wait.hidden = true; });
 
   // Times in the viewer's own time zone, and column names for the phone layout.
@@ -104,6 +106,43 @@
     field.type = 'hidden';
     all('[hidden]', box).forEach(el => { el.hidden = false; });
     draw();
+  });
+
+  // Cards on the main Settings page save by themselves, and a link to a setting shows it.
+  all('.decision').forEach(card => {
+    card.querySelector('button').hidden = true;
+    card.addEventListener('change', () => { wait.hidden = false; card.requestSubmit(); });
+  });
+  const reveal = () => {
+    const at = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    if (!at) return;
+    for (let el = at; el; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
+    at.scrollIntoView({block: 'center'});
+    (at.closest('.field') || at).classList.add('target');
+  };
+  addEventListener('hashchange', reveal);
+  reveal();
+
+  // The export takes a while, so show how far along it is.
+  const start = document.getElementById('export');
+  if (start) start.addEventListener('click', async e => {
+    e.preventDefault();
+    const box = document.getElementById('progress'), bar = box.querySelector('progress'), says = box.querySelector('span');
+    const done = text => { says.textContent = text; start.classList.remove('off'); start.textContent = 'Download Again'; };
+    if (start.classList.contains('off')) return;
+    start.classList.add('off'); start.textContent = 'Preparing...'; box.hidden = false; bar.removeAttribute('value'); says.textContent = 'Starting';
+    try {
+      const began = await fetch('/settings/export/start', {method: 'POST'});
+      if (!began.ok) throw 0;
+      for (;;) {
+        await new Promise(r => setTimeout(r, 500));
+        const now = await (await fetch('/settings/export/status')).json();
+        bar.max = now.of; bar.value = Math.max(0.3, now.done - 0.5); says.textContent = now.step;
+        if (now.error) { bar.value = 0; return done('It didn\'t work: ' + now.error + '.'); }
+        if (now.ready) { bar.value = bar.max; done('Done. Your download is starting.'); location.href = start.href; return; }
+        if (!now.running) return done('It stopped before it finished. Try again.');
+      }
+    } catch { done('channel-steer didn\'t answer. Try again.'); }
   });
 
   const form = document.getElementById('settings');

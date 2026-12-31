@@ -107,21 +107,28 @@ pub struct Compared {
     pub steer_hits: u32,
     #[serde(default)]
     pub steer_misses: u32,
-    /// 0 for results saved when one match during a steered game also counted as a copy.
+    /// What someone said on the Copies page. It settles the matter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<bool>,
+    /// 0 for results saved when one match during a steered game also counted as a copy, and 1 for
+    /// ones saved when an offline screen counted as a different picture.
     #[serde(default)]
     pub version: u8,
 }
 
 impl Compared {
     pub fn settled(&self) -> bool {
-        self.hits >= HITS || self.misses >= MISSES
+        self.said.is_some() || self.hits >= HITS || self.misses >= MISSES
     }
 
     fn upgrade(mut self) -> Self {
         if self.version == 0 && self.steered {
             (self.steer_hits, self.steer_misses, self.hits, self.misses) = (self.hits, self.misses, 0, 0);
         }
-        self.version = 1;
+        if self.version < 2 {
+            self.misses = 0;
+        }
+        self.version = 2;
         self
     }
 }
@@ -186,6 +193,22 @@ impl Pairs {
         }
     }
 
+    /// Keeps someone's answer about two channels, or forgets it.
+    pub fn say(&self, a: &str, b: &str, same: Option<bool>) {
+        let mut all = self.all.lock().unwrap();
+        let c = all.entry(pair_key(a, b)).or_default();
+        if c.a.is_empty() {
+            (c.a, c.b, c.version) = (a.into(), b.into(), 2);
+        }
+        c.said = same;
+        // It gets another look if there's no answer to go by.
+        if same.is_none() {
+            c.misses = 0;
+        }
+        drop(all);
+        self.save();
+    }
+
     /// Takes in one comparison, for both questions. None for one that couldn't finish.
     pub fn note(&self, a: (&str, &Listing), b: (&str, &Listing), matched: Option<bool>, purpose: Purpose, at: i64) {
         let pair = Pair::new(a, b);
@@ -198,7 +221,7 @@ impl Pairs {
         if c.a.is_empty() || purpose == Purpose::Steered {
             (c.a, c.b) = (a.0.into(), b.0.into());
         }
-        (c.at, c.version) = (at, 1);
+        (c.at, c.version) = (at, 2);
         if purpose == Purpose::Steered {
             c.steered = true;
             match matched {
@@ -223,7 +246,8 @@ impl Pairs {
             }
         }
         if all.len() > MOST {
-            let mut ages: Vec<(i64, String)> = all.iter().map(|(k, c)| (c.at, k.clone())).collect();
+            let old = all.iter().filter(|(_, c)| c.said.is_none());
+            let mut ages: Vec<(i64, String)> = old.map(|(k, c)| (c.at, k.clone())).collect();
             ages.sort();
             for (_, k) in ages.into_iter().take(MOST / 10) {
                 all.remove(&k);
@@ -311,9 +335,11 @@ mod tests {
     fn old_results_are_sorted_out() {
         let read = |text: &str| serde_json::from_str::<Compared>(text).unwrap().upgrade();
         let c = read(r#"{"a":"x","b":"y","steered":true,"hits":1,"misses":0,"at":5}"#);
-        assert_eq!((c.hits, c.steer_hits, c.version), (0, 1, 1));
+        assert_eq!((c.hits, c.steer_hits, c.version), (0, 1, 2));
         let c = read(r#"{"a":"x","b":"y","hits":1,"misses":0,"at":5}"#);
         assert_eq!((c.hits, c.steer_hits), (1, 0));
+        // Those tries may have been against an offline screen.
+        assert_eq!(read(r#"{"a":"x","b":"y","hits":0,"misses":3,"at":5,"version":1}"#).misses, 0);
         assert_eq!(c.clone().upgrade(), c);
     }
 }

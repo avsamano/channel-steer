@@ -8,12 +8,14 @@ use crate::order::{self, SECTIONS};
 use crate::settings::{self, Values};
 use crate::web::{self, App, Host};
 use crate::{pages, ui};
+use axum::body::Bytes;
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Write};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 
 /// Log lines kept in memory, and the most characters of each.
@@ -35,6 +37,7 @@ const SAVED: &[&str] = &[
     "compared.json",
     "copies.json",
     "combined.json",
+    "learned.json",
     "events.json",
     "channels.json",
     "locals.json",
@@ -209,22 +212,94 @@ async fn copies(app: &App) -> Result<Value, String> {
     Ok(groups.iter().map(row).collect())
 }
 
-/// The whole file, as a ZIP archive.
-pub async fn make(host: &Host, app: &App) -> Result<Vec<u8>, String> {
+/// An export on its way, so the page can show how far along it is.
+#[derive(Default)]
+pub struct Progress(Mutex<Making>);
+
+#[derive(Default)]
+struct Making {
+    running: bool,
+    step: String,
+    done: usize,
+    error: Option<String>,
+    /// The finished file, and when it was made. It's only kept in memory, and not for long.
+    file: Option<(Instant, Bytes)>,
+}
+
+const KEPT: Duration = Duration::from_secs(600);
+/// The pages that go in it.
+fn pages_in() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    ui::PARTS
+        .iter()
+        .flat_map(|p| p.pages)
+        .filter(|(path, _)| *path != "/live/compare" && !path.starts_with("/settings"))
+}
+
+impl Progress {
+    pub fn status(&self) -> Value {
+        let m = self.0.lock().unwrap();
+        json!({"running": m.running, "step": m.step, "done": m.done, "of": pages_in().count() + 4, "error": m.error, "ready": m.file.is_some()})
+    }
+
+    pub fn file(&self) -> Option<Bytes> {
+        let mut m = self.0.lock().unwrap();
+        m.file = m.file.take().filter(|(at, _)| at.elapsed() < KEPT);
+        m.file.as_ref().map(|(_, file)| file.clone())
+    }
+}
+
+/// Starts a new export in the background, unless one is already being made.
+pub fn start(host: Arc<Host>, app: Arc<App>) {
+    {
+        let mut m = host.export.0.lock().unwrap();
+        if m.running {
+            return;
+        }
+        *m = Making { running: true, step: "Starting".into(), ..Default::default() };
+    }
+    tokio::spawn(async move {
+        let report = |step: &str| {
+            let mut m = host.export.0.lock().unwrap();
+            m.step = step.into();
+            m.done += 1;
+        };
+        let made = make(&host, &app, &report).await;
+        let at = Instant::now();
+        {
+            let mut m = host.export.0.lock().unwrap();
+            m.running = false;
+            match made {
+                Ok(file) => m.file = Some((at, file.into())),
+                Err(e) => {
+                    log::error!("couldn't make the export: {e}");
+                    m.error = Some(e);
+                }
+            }
+        }
+        tokio::time::sleep(KEPT).await;
+        host.export.file();
+    });
+}
+
+/// The whole file, as a ZIP archive. `report` hears about each step as it starts.
+pub async fn make(host: &Host, app: &App, report: &(dyn Fn(&str) + Send + Sync)) -> Result<Vec<u8>, String> {
     static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _busy = ONE_AT_A_TIME.lock().await;
     let mut problems = Problems(vec![]);
+    report("Asking Dispatcharr about your channels");
     let logins = problems.or_default("provider logins", app.api.logins().await);
     let groups = problems.or_default("channel groups", app.api.groups().await);
     let guides = problems.or_default("guide sources", app.api.guide_sources().await);
     let limit = app.api.stream_limit().await.map_err(|e| problems.0.push(format!("stream limit: {e}"))).ok();
     // The guide is the only big part, so it goes straight in.
     let mut out = zip::ZipWriter::new(Cursor::new(vec![]));
+    report("Reading the guide");
     if let Err(e) = add_guide(app, &Cleaner::new(&app.cfg, &logins, &[]), &mut out).await {
         problems.0.push(format!("guide.xml: {e}"));
     }
     let mut files: Vec<(String, String)> = vec![("README.txt".into(), README.into())];
     files.push(("sources.json".into(), Value::Array(guides.sources).to_string()));
+    report("Listing your channels, and what's on now");
     for (name, got) in [
         ("channels.json", channels(app, groups, &guides.channels).await),
         ("now.json", now(app).await),
@@ -232,15 +307,15 @@ pub async fn make(host: &Host, app: &App) -> Result<Vec<u8>, String> {
     ] {
         files.push((name.into(), problems.or_default(name, got).to_string()));
     }
-    let skip = ["/live/compare", "/settings", "/settings/export"];
-    for (path, title) in ui::PARTS.iter().flat_map(|p| p.pages).filter(|(path, _)| !skip.contains(path)) {
+    for (path, title) in pages_in() {
+        report(&format!("Saving the {title} page"));
         let Some(page) = pages::show(app, path).await else { continue };
         if !page.status().is_success() {
             problems.0.push(format!("the {title} page: {}", page.status()));
         }
         let got = axum::body::to_bytes(page.into_body(), 100_000_000).await.map_err(|e| e.to_string());
         let text = String::from_utf8_lossy(&problems.or_default(title, got)).into_owned();
-        files.push((format!("pages/{}.html", title.to_lowercase().replace(' ', "-")), text));
+        files.push((format!("pages/{}.html", title.to_lowercase().replace(' ', "-").replace('\'', "")), text));
     }
     for name in SAVED {
         match tokio::fs::read(std::path::Path::new(&app.cfg.data_dir).join(name)).await {
@@ -266,6 +341,7 @@ pub async fn make(host: &Host, app: &App) -> Result<Vec<u8>, String> {
     });
     files.push(("summary.json".into(), serde_json::to_string_pretty(&summary).unwrap_or_default()));
     files.push(("log.txt".into(), LOG.lock().unwrap().iter().map(|l| format!("{l}\n")).collect()));
+    report("Leaving out private details, and packing it up");
     let cleaner = Cleaner::new(&app.cfg, &logins, &files);
     tokio::task::spawn_blocking(move || pack(out, &cleaner, files)).await.map_err(|e| e.to_string())?
 }

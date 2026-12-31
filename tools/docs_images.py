@@ -130,7 +130,7 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
                 page = browser.new_page(viewport={"width": 1000, "height": 400}, device_scale_factor=2)
-                for path, name in (("/activity", "decisions"), ("/live", "on-now"), ("/settings/guide", "guide"),
+                for path, name in (("/activity", "decisions"), ("/live", "on-now"), ("/live/rows", "guide"),
                                    ("/live/events", "events"), ("/channels", "channels"), ("/settings", "settings")):
                     showing_order = name == "channels"
                     page.set_viewport_size({"width": 1000, "height": 900 if name == "settings" else 400})

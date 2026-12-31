@@ -103,9 +103,12 @@ rx!(
 // Filler that guides use when a channel has nothing on.
 rx!(
     NOTHING_ON,
-    r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|stream is live\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
+    r"^(no (games?|events?|match(es)?|fights?|races?|broadcasts?)( (today|tonight|tomorrow|scheduled|available|currently|at this time|right now|on)\b.*)?|(next|upcoming) (game|event|match|fight|race|broadcast)s?\b.*|(event|game|match|broadcast|stream) (has )?(ended|over|finished|not started)\b.*|stream is live\b.*|(starts|starting|begins|coming) (at|in|soon|up)\b.*|off season|offseason|tonight \d{1,2} \d\d( [ap]m)?\b.*|(to be|will be) announced|tba|off (the )?air|offline|sign(ing)? off|no (program|programs|programming|information|info|data)( available)?|every (sun|mon|tues|wednes|thurs|fri|satur)day( morning| afternoon| evening| night)?)$"
 );
-rx!(NEXT_GAME, r"\bnext (mon|tue|wed|thu|fri|sat|sun)\w* (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d");
+rx!(
+    NEXT_GAME,
+    r"^next\b.*\b(mon|tue|wed|thu|fri|sat|sun)\w* \d{1,2} (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b|\bnext (mon|tue|wed|thu|fri|sat|sun)\w* (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d"
+);
 // Shows that air more than one new episode a day, which stations schedule differently.
 rx!(
     SEVERAL_A_DAY,
@@ -155,6 +158,9 @@ pub(crate) fn language(item: &Listing) -> &'static str {
 
 fn clean_side(raw: &str, left: bool) -> String {
     let raw = PARENS.replace_all(raw, " ");
+    // That period doesn't end a sentence.
+    rx!(SAINT, r"\b(S[Tt]|F[Tt])\.\s");
+    let raw = SAINT.replace_all(&raw, "$1 ");
     // Keep the piece nearest the separator, as in "NFL Football: Buffalo Bills".
     let piece = if left { LEFT_CUT.split(&raw).last() } else { RIGHT_CUT.split(&raw).next() }.unwrap_or("");
     let text = norm(piece);

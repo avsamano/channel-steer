@@ -92,6 +92,15 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
             )
             .into_response();
         }
+        if req.uri().query() == Some("clutter") {
+            return format!(
+                "<tv>\n<channel id=\"7\"><display-name>Film One</display-name></channel>\n<channel id=\"8\"><display-name>ES: Cine</display-name></channel>\n{}{}{}</tv>\n",
+                row("Harbor Lights", "Two rivals. (Movie) - 2001"),
+                row("Luces del Puerto", "Dos rivales. (Movie) - 2001").replace("\"7\"", "\"8\""),
+                row("Better Knives", "They cut anything. (Movie, Consumer, Shopping)")
+            )
+            .into_response();
+        }
         let end = if path.ends_with("/Cut") { "" } else { "</tv>\n" };
         return format!(
             "<?xml version=\"1.0\"?>\n<tv asked=\"{}\">\n  <channel id=\"7\">\n    <display-name>Film One</display-name>\n    <icon src=\"{base}/logo/1\" />\n  </channel>\n{}{}{end}",
@@ -452,7 +461,7 @@ async fn half_a_guide_never_looks_whole() {
 #[tokio::test]
 async fn guide_page_shows_each_row() {
     let r = Rig::new(&[]).await;
-    let page = r.text("/settings/guide").await;
+    let page = r.text("/live/rows").await;
     assert!(page.contains("<td>Movies<td>0<td>1</tr>") && page.contains("<td>Kids<td>0<td>1</tr>"), "{page}");
     assert!(page.contains("<b>Harbor Lights</b> <small>Film One</small>"), "{page}");
 }
@@ -634,7 +643,7 @@ async fn every_page_has_a_way_to_the_others() {
     // Errors too, since that's where someone would be stuck.
     let r = Rig::new(&[]).await;
     r.fake.lock().unwrap().broken = true;
-    for path in ["/live", "/settings/guide"] {
+    for path in ["/live", "/live/rows"] {
         let page = r.text(path).await;
         menu(&page);
         assert!(page.contains("Try again"), "{page}");
@@ -921,4 +930,58 @@ async fn events_open_a_channel_that_works() {
     disprove("SKY", "ESPN");
     assert_eq!(r.tune("CW").await, "CW");
     assert_eq!(r.tune("SKY").await, "ESPN");
+}
+
+#[tokio::test]
+async fn finished_events_leave_and_rows_stay_tidy() {
+    let r = Rig::new(&[("HIDE_EMPTY", "true"), ("LIST_PROGRAMS_ONCE", "true")]).await;
+    let guide = async || {
+        let http = reqwest::Client::builder().user_agent("Jellyfin-Server/12").build().unwrap();
+        http.get(format!("{}/output/epg?clutter", r.at)).send().await.unwrap().text().await.unwrap()
+    };
+    let row = |guide: &str, title: &str| {
+        let at =
+            guide.find(&format!("<title>{title}</title>")).unwrap_or_else(|| panic!("{title} is missing from {guide}"));
+        guide[at..].split("</programme>").next().unwrap().contains("<category>Movie")
+    };
+    let g = guide().await;
+    assert!(row(&g, "Harbor Lights") && !row(&g, "Luces del Puerto") && !row(&g, "Better Knives"), "{g}");
+    let r = Rig::new(&[("TIDY_ROWS", "false")]).await;
+    let g = reqwest::get(format!("{}/output/epg?clutter", r.at)).await.unwrap().text().await.unwrap();
+    assert!(row(&g, "Harbor Lights") && row(&g, "Luces del Puerto") && row(&g, "Better Knives"), "{g}");
+}
+
+#[tokio::test]
+async fn someone_can_settle_a_copy() {
+    let r = Rig::new(&[("COMBINE_COPIES", "true")]).await;
+    let (a, b) = (id("HGTV"), id("CW"));
+    let say = async |answer: &str| r.send("/channels/copies", &format!("a={a}&b={b}&answer={answer}")).await.0;
+    assert_eq!(say("same").await, 200);
+    assert_eq!(r.steerer.pairs().get(&a, &b).unwrap().said, Some(true));
+    // It lasts through a restart.
+    let saved = std::fs::read_to_string(format!("{}/compared.json", r.app.cfg.data_dir)).unwrap();
+    assert!(saved.contains("\"said\":true"), "{saved}");
+    r.app.combined.set(&a, &[&b]);
+    assert_eq!(say("different").await, 200);
+    assert!(r.app.combined.versions(&a).is_none(), "they should come apart right away");
+    assert_eq!(say("undo").await, 200);
+    assert_eq!(r.steerer.pairs().get(&a, &b).unwrap().said, None);
+    assert_eq!(r.send("/channels/copies", "a=x&b=y&answer=same").await.0, 404);
+}
+
+#[tokio::test]
+async fn the_export_says_how_it_is_going() {
+    let r = Rig::new(&[]).await;
+    assert_eq!(r.send("/settings/export/start", "").await.0, 202);
+    let status = async || serde_json::from_str::<Value>(&r.text("/settings/export/status").await).unwrap();
+    for _ in 0..100 {
+        if status().await["ready"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s = status().await;
+    assert!(s["ready"] == true && s["running"] == false && s["done"] == s["of"], "{s}");
+    let file = reqwest::get(format!("{}/settings/export/download", r.at)).await.unwrap().bytes().await.unwrap();
+    assert!(file.starts_with(b"PK"));
 }

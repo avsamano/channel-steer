@@ -65,6 +65,8 @@ pub struct Config {
     pub hide_other_locals: bool,
     /// Put a program in Jellyfin's rows once, not once for each channel showing it.
     pub list_once: bool,
+    /// Keep paid programming, other languages, and channels that don't work out of those rows.
+    pub tidy_rows: bool,
     pub close_abandoned: Close,
     /// Seconds a channel has to start playing once its video arrives.
     pub abandoned_secs: u64,
@@ -186,6 +188,7 @@ impl Config {
             local_site: text("LOCAL_SITE", SITE),
             hide_empty: yes("HIDE_EMPTY", "false"),
             hide_other_locals: yes("HIDE_OTHER_LOCALS", "false"),
+            tidy_rows: yes("TIDY_ROWS", "true"),
             list_once: yes("LIST_PROGRAMS_ONCE", "false"),
             close_abandoned,
             abandoned_secs: number::<u64>("ABANDONED_SECONDS", text("ABANDONED_SECONDS", "20"))?.clamp(10, 600),
