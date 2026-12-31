@@ -216,13 +216,22 @@ pub fn matchup(item: &Listing) -> Option<(String, String)> {
         let prose = i == 3;
         let text: String =
             RANK.replace_all(&CLOCK.replace_all(text, " "), "").nfkd().collect::<String>().replace('@', " @ ");
-        let Some(found) = SPLIT.captures(&text) else {
+        let splits: Vec<_> = SPLIT.captures_iter(&text).collect();
+        // In "Quarterfinal at the Harbor Bowl - Lakeside vs. Hilltop", "at" says where it is.
+        let versus = |c: &&regex::Captures| c[1].to_lowercase().starts_with('v');
+        let Some(found) = splits.iter().find(versus).or(splits.first()) else {
             continue;
         };
         let whole = found.get(0).unwrap();
         let (a, b) = (clean_side(&text[..whole.start()], true), clean_side(&text[whole.end()..], false));
         let word = |s: &str| s.chars().any(char::is_alphabetic);
         if !word(&a) || !word(&b) || a == b || a.split(' ').count() > 5 || b.split(' ').count() > 5 {
+            continue;
+        }
+        // A title is often split from its teams, as in "Quarterfinal at the Harbor Bowl" and then
+        // "Lakeside vs. Hilltop".
+        let teams_follow = i == 0 && SPLIT.captures_iter(&item.sub_title).any(|c| versus(&&c));
+        if teams_follow && !versus(&found) && !(known(&a) && known(&b)) {
             continue;
         }
         // "X at Y" is ordinary English ("Breakfast at Tiffany's"), so it needs a sign of sport.

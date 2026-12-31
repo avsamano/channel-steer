@@ -1,6 +1,6 @@
 [package]
 name = "channel-steer"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Send Jellyfin viewers of the same broadcast to one shared Dispatcharr stream"

@@ -139,11 +139,16 @@ static LIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*live\W+").u
 
 fn games(candidates: Vec<Candidate>, lineup: &[Row], rules: Rules) -> Vec<Game> {
     let by_number: HashMap<&str, usize> = lineup.iter().enumerate().map(|(i, r)| (r.0.as_str(), i)).collect();
-    let by_name: HashMap<String, usize> = lineup.iter().enumerate().map(|(i, r)| (norm(&r.2), i)).collect();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for (i, r) in lineup.iter().enumerate() {
+        by_name.entry(norm(&r.2)).or_insert(i);
+    }
     let mut found: Vec<Game> = vec![];
     for c in candidates {
         // The guide uses channel numbers for its IDs unless its address asks for something else.
-        let row = by_name.get(&norm(&c.item.channel)).or_else(|| by_number.get(c.guide_id.as_str()));
+        // Several channels can have one name, so the number comes first when the name agrees.
+        let (name, number) = (norm(&c.item.channel), by_number.get(c.guide_id.as_str()));
+        let row = number.filter(|i| norm(&lineup[**i].2) == name).or_else(|| by_name.get(&name)).or(number);
         let (Some(&row), Some(sides)) = (row, sides(&c.item)) else { continue };
         let member = Member {
             id: lineup[row].1.clone(),
@@ -673,5 +678,40 @@ mod tests {
             "College basketball • Women | Harbor Coliseum | ESPN+"
         );
         assert_eq!(plain("Montréal at Atlético – 7½ points"), "Montréal at Atlético – 7½ points");
+    }
+
+    #[test]
+    fn channels_with_one_name_stay_apart() {
+        let game = |guide_id: &str| Candidate {
+            guide_id: guide_id.into(),
+            ..listing("Harbor TV", "NHL Hockey - Dallas Stars at Ottawa Senators", 0, true)
+        };
+        let row = |n: &str, id: &str| (n.to_string(), id.to_string(), "Harbor TV".to_string());
+        let rows = [row("5", "first"), row("6", "second"), row("7", "third")];
+        let ids = |guide_id: &str| -> Vec<String> {
+            plan(vec![game(guide_id)], &rows, &[], 1, &[], RULES, at(0))[0]
+                .channels
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        };
+        assert_eq!(ids("6"), ["second"]);
+        // Some guides have no numbers.
+        assert_eq!(ids("harbor.tv"), ["first"]);
+    }
+
+    #[test]
+    fn where_a_game_is_does_not_hide_the_teams() {
+        let events = planned(
+            vec![
+                listing("One", "CFP Quarterfinal at the Harbor Bowl - Radford vs. Maryland", 0, true),
+                listing("Two", "College Football Playoff - Maryland (Quarterfinal #1) vs. Radford", 20, true),
+            ],
+            &[],
+            3,
+            &[],
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].channels.len(), 2);
     }
 }

@@ -44,6 +44,8 @@ Spanish and other language versions aren't used when there's an English one.
 
 ## Which Channel Opens
 
+If someone is already watching the game on any channel, it joins them, so it doesn't use another stream.
+
 If nobody is watching the game yet, it opens the first channel in your lineup that has it. 4K and backup channels come last.
 
 If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game.

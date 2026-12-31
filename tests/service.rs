@@ -432,6 +432,21 @@ async fn an_event_joins_whoever_is_watching() {
 }
 
 #[tokio::test]
+async fn an_event_joins_a_channel_its_list_missed() {
+    // The guide says TSN has hockey, but it's really showing the football game.
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    r.text("/output/epg?games").await;
+    r.playing(&[("HGTV", "active", 3, "Jellyfin"), ("TSN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.open(0).await, Some("TSN"));
+    assert!(r.text("/").await.contains("<td>TSN<td>someone is already watching this event"));
+    // Something else, or a replay, isn't the event.
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    r.text("/output/epg?games").await;
+    r.playing(&[("HGTV", "active", 3, "Jellyfin"), ("NFLN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.open(0).await, Some("ESPN"));
+}
+
+#[tokio::test]
 async fn events_open_even_when_the_status_fails() {
     let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
     r.text("/output/epg?games").await;

@@ -93,30 +93,48 @@ impl Steerer {
 
     /// The channel to open for an event: one that's already playing, or else the best one.
     /// Picking the event again soon after gives the next channel, in case the first one is bad.
-    pub async fn choose_for_event(&self, picked: &str, name: &str, channels: &[(String, String)]) -> Option<String> {
+    pub async fn choose_for_event(
+        &self,
+        picked: &str,
+        name: &str,
+        channels: &[(String, String)],
+        started: bool,
+    ) -> Option<String> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
         let place = |id: &str| channels.iter().position(|(c, _)| c == id);
         let last = state.last.get(picked).map(|(at, id)| (now - *at, id.clone()));
-        let (target, joined, reason) = match last.and_then(|(age, id)| Some((age, place(&id)?))) {
-            Some((age, i)) if age < SAME_TUNE => (i, false, "retry"),
+        let best = channels.first()?;
+        let ((id, channel), joined, reason) = match last.and_then(|(age, id)| Some((age, place(&id)?))) {
+            Some((age, i)) if age < SAME_TUNE => (channels[i].clone(), false, "retry"),
             Some((age, i)) if age.as_secs() < self.cfg.override_secs && channels.len() > 1 => {
-                ((i + 1) % channels.len(), false, "picked again, so trying the next channel")
+                (channels[(i + 1) % channels.len()].clone(), false, "picked again, so trying the next channel")
             }
             _ => {
                 let limit = Duration::from_secs_f64(self.cfg.lookup_secs);
-                let playing = match tokio::time::timeout(limit, self.api.playing()).await {
-                    Ok(Ok(p)) => p.channels,
-                    _ => HashMap::new(),
-                };
                 state.pending.retain(|_, at| now - *at < PENDING);
-                match channels.iter().position(|(id, _)| playing.contains_key(id) || state.pending.contains_key(id)) {
-                    Some(i) => (i, true, "someone is already watching this event"),
-                    None => (0, false, "the best channel for this event"),
+                let pending: Vec<String> = state.pending.keys().cloned().collect();
+                let look = async {
+                    let mut active = self.api.playing().await.map(|p| p.channels).unwrap_or_default();
+                    active.extend(pending.into_iter().map(|id| (id, 0)));
+                    let known = channels.iter().find(|(id, _)| active.contains_key(id)).cloned();
+                    // The guide may have changed since the event was planned, or missed a channel.
+                    match known {
+                        None if started && !active.is_empty() => {
+                            self.showing_the_same(best, &active).await.unwrap_or_else(|e| {
+                                log::warn!("event | {name} | couldn't compare it with what's playing: {e}");
+                                None
+                            })
+                        }
+                        _ => known,
+                    }
+                };
+                match tokio::time::timeout(limit, look).await.ok().flatten() {
+                    Some(found) => (found, true, "someone is already watching this event"),
+                    None => (best.clone(), false, "the best channel for this event"),
                 }
             }
         };
-        let (id, channel) = channels.get(target)?.clone();
         self.checker.make_way(&id);
         if reason != "retry" {
             state.last.insert(picked.to_string(), (now, id.clone()));
@@ -134,6 +152,32 @@ impl Steerer {
         }
         state.pending.insert(id.clone(), now);
         Some(id)
+    }
+
+    /// A playing channel that has the same program as this one, for certain.
+    async fn showing_the_same(
+        &self,
+        channel: &(String, String),
+        active: &HashMap<String, i64>,
+    ) -> Result<Option<(String, String)>, Error> {
+        let lineup = self.api.lineup(Some(&channel.0)).await?;
+        let mut channels = vec![channel.clone()];
+        channels
+            .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
+        channels[1..].sort_by_key(|(id, _)| std::cmp::Reverse(active[id]));
+        let rules = self.cfg.rules();
+        let mut listings = self.api.listings(&channels).await?;
+        let (first, rest) = listings.split_first_mut().ok_or("no listings")?;
+        let mut close: Vec<_> =
+            rest.iter_mut().filter(|(_, item)| compare(&first.1, item, rules).verdict != Verdict::No).collect();
+        if close.is_empty() {
+            return Ok(None);
+        }
+        let mut all: Vec<_> = close.iter_mut().map(|(_, l)| l).collect();
+        all.push(&mut first.1);
+        self.api.add_details(all).await?;
+        let same = close.iter().find(|(_, item)| compare(&first.1, item, rules).verdict == Verdict::Same);
+        Ok(same.and_then(|(id, _)| channels.iter().find(|(c, _)| c == id).cloned()))
     }
 
     async fn decide(&self, wanted: &str, state: &mut State) -> Result<(String, String), Error> {

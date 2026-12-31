@@ -110,7 +110,8 @@ async fn device(app: &App, path: &str, host: &str) -> Response {
 /// The real channel to open for an event channel.
 async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Option<String> {
     let all = app.schedule.events();
-    let Some(event) = events::current(&all, slot, chrono::Utc::now()) else {
+    let now = chrono::Utc::now();
+    let Some(event) = events::current(&all, slot, now) else {
         log::info!("event | {} has nothing on", events::channel_name(slot));
         return None;
     };
@@ -118,7 +119,7 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
         return event.channels.first().map(|(id, _)| id.clone());
     }
     let name = format!("{}: {}", events::channel_name(slot), event.full_title());
-    app.steerer.choose_for_event(picked, &name, &event.channels).await
+    app.steerer.choose_for_event(picked, &name, &event.channels, event.start <= now && now < event.stop).await
 }
 
 /// The viewer's local stations, if they're used for anything.
