@@ -4,6 +4,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use channel_steer::abandoned::Cleaner;
 use channel_steer::config::Config;
 use channel_steer::dispatcharr::Dispatcharr;
 use channel_steer::steer::Steerer;
@@ -36,6 +37,10 @@ struct Fake {
     broken: bool,
     /// A program Dispatcharr replaced since it was listed.
     gone: Option<usize>,
+    /// What Jellyfin says is playing, or None if it's down.
+    sessions: Option<Vec<Value>>,
+    recording: Option<&'static str>,
+    stopped: Vec<String>,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -114,11 +119,32 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
             .collect();
         return Json(rows).into_response();
     }
+    if path == "/Sessions" || path == "/LiveTv/Timers" {
+        assert_eq!(req.headers()["authorization"], "MediaBrowser Token=\"j\"");
+        let s = s.lock().unwrap();
+        let Some(sessions) = &s.sessions else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        if path == "/Sessions" {
+            return Json(sessions.clone()).into_response();
+        }
+        let timers: Vec<Value> =
+            s.recording.iter().map(|c| json!({"Status": "InProgress", "ChannelName": c})).collect();
+        return Json(json!({"Items": timers})).into_response();
+    }
     if s.lock().unwrap().broken {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     if req.headers().get("X-API-Key").is_none_or(|k| k != "k") {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(channel) = path.strip_prefix("/proxy/ts/stop/") {
+        assert_eq!(req.method(), "POST");
+        let mut s = s.lock().unwrap();
+        s.playing.retain(|p| p["channel_id"] != channel);
+        s.stopped.push(GUIDE.iter().find(|g| id(g.0) == channel).unwrap().0.to_string());
+        return Json(json!({"message": "Channel stop request sent"})).into_response();
+    }
+    if path == "/api/m3u/accounts/" {
+        return Json(json!([{"id": 1, "profiles": [{"id": 9, "name": "Login 3"}]}])).into_response();
     }
     if path == "/proxy/ts/status" {
         let mut rows = s.lock().unwrap().playing.clone();
@@ -154,6 +180,7 @@ struct Rig {
     at: String,
     fake: Shared,
     steerer: Arc<Steerer>,
+    app: Arc<App>,
 }
 
 impl Rig {
@@ -170,6 +197,8 @@ impl Rig {
             "DISPATCHARR_URL" => Some(up.clone()),
             "DISPATCHARR_API_KEY" => Some("k".into()),
             "DATA_DIR" => Some(dir.display().to_string()),
+            "JELLYFIN_URL" => Some(up.clone()),
+            "JELLYFIN_API_KEY" => Some("j".into()),
             "LOCAL_SITE" => Some(format!("{up}/zip")),
             _ => {
                 vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).or((n == "MODE").then(|| "steer".into()))
@@ -182,7 +211,8 @@ impl Rig {
         let schedule = channel_steer::events::Schedule::load(&cfg);
         let order = channel_steer::order::Order::load(&cfg);
         let locals = channel_steer::locals::Lookup::load(&cfg);
-        let at = serve(router(Arc::new(App {
+        let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
+        let app = Arc::new(App {
             cfg,
             api,
             steerer: steerer.clone(),
@@ -191,19 +221,32 @@ impl Rig {
             schedule,
             order,
             locals,
-        })))
-        .await;
-        Self { at, fake: fake_state, steerer }
+            cleaner,
+        });
+        let at = serve(router(app.clone())).await;
+        Self { at, fake: fake_state, steerer, app }
     }
 
     fn playing(&self, rows: &[(&str, &str, i64, &str)]) {
         self.fake.lock().unwrap().playing = rows
             .iter()
             .map(|(n, state, viewers, agent)| {
-                json!({"channel_id": id(n), "state": state, "client_count": viewers,
+                json!({"channel_id": id(n), "state": state, "client_count": viewers, "m3u_profile_id": 9,
                     "clients": (0..*viewers).map(|_| json!({"user_agent": agent})).collect::<Vec<_>>()})
             })
             .collect();
+    }
+
+    /// What Jellyfin says people are watching.
+    fn watching(&self, names: &[&str]) {
+        let session = |n: &&str| json!({"Client": "Jellyfin Roku", "NowPlayingItem": {"Type": "TvChannel", "Name": n}});
+        self.fake.lock().unwrap().sessions = Some(names.iter().map(session).collect());
+    }
+
+    async fn sweep_after(&self, secs: u64) -> Vec<String> {
+        self.app.cleaner.age(Duration::from_secs(secs)).await;
+        self.app.cleaner.sweep(&self.app).await.unwrap();
+        std::mem::take(&mut self.fake.lock().unwrap().stopped)
     }
 
     async fn text(&self, path: &str) -> String {
@@ -556,5 +599,70 @@ async fn every_page_has_a_way_to_the_others() {
         let page = r.text(path).await;
         menu(&page);
         assert!(page.contains("Try again"), "{page}");
+    }
+}
+
+const JELLYFIN: &str = "Jellyfin-Server/12.4.0";
+
+#[tokio::test]
+async fn abandoned_streams_are_closed() {
+    let r = Rig::new(&[("CLOSE_ABANDONED", "close")]).await;
+    r.watching(&[]);
+    r.tune("TBS").await;
+    r.playing(&[("TBS", "connecting", 1, JELLYFIN)]);
+    assert!(r.sweep_after(0).await.is_empty());
+    r.playing(&[("TBS", "active", 1, JELLYFIN)]);
+    assert!(r.sweep_after(50).await.is_empty());
+    assert!(r.sweep_after(19).await.is_empty());
+    assert_eq!(r.sweep_after(2).await, ["TBS"]);
+    let page = r.text("/streams").await;
+    assert!(page.contains("<td>TBS<td>Login 3<td>Closed: nobody started watching for 21 seconds"), "{page}");
+
+    // Someone who was sent to another channel is watching it.
+    r.playing(&[("SKY", "active", 1, JELLYFIN)]);
+    assert_eq!(r.tune("ESPN").await, "SKY");
+    r.watching(&["ESPN"]);
+    assert!(r.sweep_after(0).await.is_empty());
+    assert!(r.sweep_after(60).await.is_empty());
+    assert!(r.text("/streams").await.contains("Watching: Jellyfin Roku"));
+    // They leave, but it's being recorded.
+    r.watching(&[]);
+    r.fake.lock().unwrap().recording = Some("SKY");
+    assert!(r.sweep_after(60).await.is_empty());
+    r.fake.lock().unwrap().recording = None;
+    // Jellyfin stops answering.
+    r.fake.lock().unwrap().sessions = None;
+    assert!(r.sweep_after(60).await.is_empty());
+    assert!(r.text("/streams").await.contains("Nothing is closed until it answers"));
+    r.watching(&[]);
+    // Another app is on it too.
+    r.playing(&[("SKY", "active", 1, "VLC")]);
+    assert!(r.sweep_after(60).await.is_empty());
+    r.playing(&[("SKY", "active", 1, JELLYFIN)]);
+    assert!(r.sweep_after(0).await.is_empty());
+    assert_eq!(r.sweep_after(60).await, ["SKY"]);
+}
+
+#[tokio::test]
+async fn a_pick_makes_room_when_every_stream_is_in_use() {
+    for (mode, closes) in [("close", &["TBS"][..]), ("log", &[]), ("off", &[])] {
+        // The preview Dispatcharr has open counts too.
+        let r = Rig::new(&[("CLOSE_ABANDONED", mode), ("PROVIDER_STREAMS", "3")]).await;
+        r.watching(&[]);
+        r.tune("TBS").await;
+        r.playing(&[("TBS", "active", 1, JELLYFIN)]);
+        r.tune("HGTV").await;
+        r.playing(&[("TBS", "active", 1, JELLYFIN), ("HGTV", "active", 1, JELLYFIN)]);
+        r.sweep_after(0).await;
+        // Both only just started, so someone may be waiting for them.
+        r.tune("NFLN").await;
+        assert!(r.fake.lock().unwrap().stopped.is_empty());
+        r.app.cleaner.age(Duration::from_secs(12)).await;
+        r.watching(&["HGTV"]);
+        assert_eq!(r.tune("ESPN").await, "ESPN");
+        assert_eq!(r.fake.lock().unwrap().stopped, closes, "{mode}");
+        let page = r.text("/streams").await;
+        assert_eq!(page.contains("Would close: nobody started watching for 12 seconds, to make room"), mode == "log");
+        assert_eq!(page.contains("Closing abandoned streams is off"), mode == "off");
     }
 }

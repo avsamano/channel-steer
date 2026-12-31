@@ -45,7 +45,7 @@ pub struct Steerer {
 }
 
 /// Adds a line, keeping one older file, so the two together stay under about twice the limit.
-fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()> {
+pub fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()> {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
         std::fs::rename(path, path.with_extension("jsonl.1"))?;
     }

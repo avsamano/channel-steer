@@ -20,6 +20,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can show each program once in those rows, even if several channels have it (off by default)
 - Can add event channels to the top of the guide that list each live game once (off by default)
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
+- Can close streams that Jellyfin leaves open with nobody watching (off by default)
 
 ## Example
 
@@ -48,6 +49,7 @@ The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki).
 | [The Guide Repair](https://github.com/avsamano/channel-steer/wiki/The-Guide-Repair) | Filling in Jellyfin's Movies, Sports, Kids, and News rows |
 | [Event Channels](https://github.com/avsamano/channel-steer/wiki/Event-Channels) | Listing each live game once, at the top of the guide |
 | [Channel Order](https://github.com/avsamano/channel-steer/wiki/Channel-Order) | Sorting channels into sections, choosing numbers, and hiding empty channels |
+| [Abandoned Streams](https://github.com/avsamano/channel-steer/wiki/Abandoned-Streams) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
 | [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
@@ -75,7 +77,8 @@ cargo run
 | `zones.rs` | Finding a station's time zone from its name |
 | `sport.rs` | Naming the sport or league of a game |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
-| `dispatcharr.rs` | Dispatcharr's API |
+| `abandoned.rs` | Closing streams nobody is watching |
+| `dispatcharr.rs`, `jellyfin.rs` | Dispatcharr's and Jellyfin's APIs |
 
 To add a case to the matcher, put the two listings in `tests/matching.rs`. After changing `Cargo.lock`, run `python tools/third_party.py` to update the library licenses.
 

@@ -25,12 +25,16 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `CHANNEL_NUMBERS` | None | Numbers you choose, like `4=NBC (Springfield),11=PBS`. Needs `CHANNEL_ORDER` |
 | `HIDE_EMPTY` | `false` | `true` hides dividers, and game channels with no game |
 | `HIDE_OTHER_LOCALS` | `false` | `true` hides [stations from other cities](channels.md#stations-from-other-cities). Needs `CHANNEL_ORDER` and `LOCAL_ZIP` |
+| `CLOSE_ABANDONED` | `off` | `close` closes [streams nobody is watching](streams.md). `log` only records them. Needs the two Jellyfin settings below |
+| `JELLYFIN_URL` | None | Jellyfin's address, like `http://my-server:8096` |
+| `JELLYFIN_API_KEY` | None | An API key from Jellyfin's dashboard |
+| `ABANDONED_SECONDS` | `20` | How long a channel has to start playing once its video arrives, from 10 to 600 |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
 | `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
 | `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
 | `PORT` | `9292` | The port inside the container |
-| `DATA_DIR` | `/data` | Where the decision log, event schedule, channel numbers, and local stations are kept inside the container |
+| `DATA_DIR` | `/data` | Where the decision log, stream log, event schedule, channel numbers, and local stations are kept inside the container |
 | `TZ` | `Etc/UTC` | Your time zone, for log times |
 | `PUID` / `PGID` | `1000` | The user and group that own the data files |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |

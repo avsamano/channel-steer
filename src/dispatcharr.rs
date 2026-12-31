@@ -48,6 +48,21 @@ pub struct Playing {
     pub open: Vec<String>,
 }
 
+/// One open stream.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stream {
+    pub id: String,
+    pub name: String,
+    pub login_id: i64,
+    /// The provider login it's using.
+    pub login: String,
+    pub has_video: bool,
+    /// Jellyfin's connections to it.
+    pub clients: Vec<String>,
+    /// Something other than Jellyfin is using it.
+    pub others: bool,
+}
+
 pub struct Dispatcharr {
     cfg: Arc<Config>,
     http: reqwest::Client,
@@ -167,6 +182,54 @@ impl Dispatcharr {
             }
         }
         Ok(out)
+    }
+
+    /// Every open channel, and how many provider streams are in use, previews included.
+    pub async fn streams(&self) -> Result<(Vec<Stream>, usize), Error> {
+        let status = self.call("/proxy/ts/status", None).await?;
+        let (mut out, mut in_use) = (vec![], 0);
+        for ch in status["channels"].as_array().ok_or("the status has no channel list")? {
+            let id = ch["channel_id"].as_str().unwrap_or("").to_lowercase();
+            let state = ch["state"].as_str().unwrap_or("");
+            if matches!(state, "stopped" | "stopping" | "error") {
+                continue;
+            }
+            in_use += 1;
+            if !is_channel(&id) {
+                continue;
+            }
+            let none = vec![];
+            let clients = ch["clients"].as_array().unwrap_or(&none);
+            let is_jellyfin = |c: &&Value| c["user_agent"].as_str().is_some_and(|u| u.starts_with("Jellyfin"));
+            let jellyfins: Vec<String> =
+                clients.iter().filter(is_jellyfin).map(|c| c["client_id"].as_str().unwrap_or("").to_string()).collect();
+            // Dispatcharr lists only some of the connections when there are many.
+            let total = ch["client_count"].as_u64().unwrap_or(0) as usize;
+            out.push(Stream {
+                name: ch["channel_name"].as_str().unwrap_or(&id).to_string(),
+                login_id: ch["m3u_profile_id"].as_i64().unwrap_or(0),
+                login: String::new(),
+                has_video: ch["buffer_index"].as_i64().unwrap_or(0) > 0
+                    || matches!(state, "active" | "waiting_for_clients"),
+                others: total.max(clients.len()) > jellyfins.len(),
+                clients: jellyfins,
+                id,
+            });
+        }
+        Ok((out, in_use))
+    }
+
+    /// The names of the provider logins.
+    pub async fn logins(&self) -> Result<HashMap<i64, String>, Error> {
+        let accounts = self.call("/api/m3u/accounts/", None).await?;
+        let accounts = accounts.as_array().ok_or("the account list isn't a list")?;
+        let profiles = accounts.iter().filter_map(|a| a["profiles"].as_array()).flatten();
+        Ok(profiles.filter_map(|p| Some((p["id"].as_i64()?, p["name"].as_str()?.to_string()))).collect())
+    }
+
+    /// Closes a channel for everyone on it.
+    pub async fn stop(&self, id: &str) -> Result<(), Error> {
+        self.call(&format!("/proxy/ts/stop/{id}"), Some(json!({}))).await.map(|_| ())
     }
 
     /// Current guide entries. Channels without guide data get an entry with only a name.

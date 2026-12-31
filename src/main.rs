@@ -1,4 +1,5 @@
-use channel_steer::config::Config;
+use channel_steer::abandoned::Cleaner;
+use channel_steer::config::{Close, Config};
 use channel_steer::dispatcharr::Dispatcharr;
 use channel_steer::steer::Steerer;
 use channel_steer::verify::Checker;
@@ -60,7 +61,8 @@ async fn main() -> ExitCode {
     let api = Arc::new(Dispatcharr::new(cfg.clone()));
     let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
     let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
-    tokio::spawn(self_check(api.clone()));
+    let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
+    tokio::spawn(self_check(api.clone(), cfg.clone(), cleaner.clone()));
     if cfg.verify {
         tokio::spawn(checker.run());
     }
@@ -75,7 +77,7 @@ async fn main() -> ExitCode {
     let schedule = channel_steer::events::Schedule::load(&cfg);
     let locals = channel_steer::locals::Lookup::load(&cfg);
     let order = channel_steer::order::Order::load(&cfg);
-    let app = router(Arc::new(App {
+    let app = Arc::new(App {
         cfg,
         api,
         steerer,
@@ -84,7 +86,10 @@ async fn main() -> ExitCode {
         schedule,
         order,
         locals,
-    }));
+        cleaner: cleaner.clone(),
+    });
+    tokio::spawn(cleaner.run(app.clone()));
+    let app = router(app);
     let stop = async {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
@@ -98,7 +103,7 @@ async fn main() -> ExitCode {
 }
 
 /// Say at startup whether Dispatcharr's address and key work.
-async fn self_check(api: Arc<Dispatcharr>) {
+async fn self_check(api: Arc<Dispatcharr>, cfg: Arc<Config>, cleaner: Arc<Cleaner>) {
     let report = |what: &str, r: Result<String, String>| match r {
         Ok(note) => log::info!("check: {what} ok{note}"),
         Err(e) => log::error!("check: {what} FAILED: {e}"),
@@ -109,5 +114,8 @@ async fn self_check(api: Arc<Dispatcharr>) {
     report("active streams", api.playing().await.map(|_| String::new()));
     if let Some(first) = first {
         report("guide", api.listings(&[first]).await.map(|_| String::new()));
+    }
+    if cfg.close_abandoned != Close::Off {
+        report("Jellyfin", cleaner.check().await);
     }
 }

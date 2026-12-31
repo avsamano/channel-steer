@@ -1,6 +1,7 @@
 //! The HTTP side: Dispatcharr's tuner files, redirects, and two status pages.
 
-use crate::config::{Config, Mode};
+use crate::abandoned::Cleaner;
+use crate::config::{Close, Config, Mode};
 use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
 use crate::events::{self, Event, Schedule};
 use crate::guide::{self, Finished, ROWS, Repairer, Summary};
@@ -38,6 +39,7 @@ pub struct App {
     pub schedule: Schedule,
     pub order: Order,
     pub locals: Lookup,
+    pub cleaner: Arc<Cleaner>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -52,14 +54,18 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let mut res = if let Some(wanted) = stream_channel(&path) {
         // HEAD only asks for the content type. Nobody is tuning in.
-        let target = match (events::slot_of(&wanted), *req.method() == Method::HEAD) {
+        let look_only = *req.method() == Method::HEAD;
+        let target = match (events::slot_of(&wanted), look_only) {
             (Some(slot), look_only) => match open_event(&app, slot, &wanted, look_only).await {
                 Some(id) => id,
                 None => return (StatusCode::NOT_FOUND, "Nothing is on this event channel right now").into_response(),
             },
-            (None, true) => wanted,
+            (None, true) => wanted.clone(),
             (None, false) => app.steerer.choose(&wanted).await,
         };
+        if !look_only {
+            app.cleaner.picked(&app, &wanted, &target).await;
+        }
         let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
         (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
     } else if path.starts_with("/hdhr/") && (path.ends_with(".json") || path.ends_with(".xml")) {
@@ -78,6 +84,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             "/events" => events_page(&app).await,
             "/channels" => channels_page(&app).await,
             "/guide" => guide_page(&app).await,
+            "/streams" => Html(streams_page(&app).await).into_response(),
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
             _ => problem("", "Not Found", StatusCode::NOT_FOUND, "There's no page here"),
@@ -181,6 +188,21 @@ fn sort_number(number: &str) -> f64 {
 /// The numbers Jellyfin sees on real channels.
 fn shown(channels: &[Channel]) -> Vec<events::Row> {
     channels.iter().filter(|c| !c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone())).collect()
+}
+
+/// Every channel Jellyfin may know, with the number it has there.
+pub async fn known_channels(app: &App) -> Result<Vec<events::Row>, String> {
+    let rows = app.api.numbered().await?;
+    let channels = if app.cfg.changes_lineup() {
+        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), &rows)
+    } else {
+        order::unchanged(&rows)
+    };
+    let slots = events::numbers(&app.cfg, &shown(&channels)).into_iter().enumerate();
+    let slots = slots.map(|(i, n)| (n.unwrap_or_default(), events::channel_id(i), events::channel_name(i)));
+    // The ones it sees go last, because a hidden channel's number may belong to one of them now.
+    let hidden = channels.iter().filter(|c| c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone()));
+    Ok(hidden.chain(shown(&channels)).chain(slots).collect())
 }
 
 /// Works out the event channels from the games found in the guide.
@@ -562,6 +584,7 @@ const PAGES: &[(&str, &str)] = &[
     ("/events", "Live Events"),
     ("/channels", "Channels"),
     ("/guide", "Guide"),
+    ("/streams", "Streams"),
     ("/why", "Compare"),
 ];
 
@@ -624,6 +647,109 @@ fn home(app: &App) -> String {
              <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
         ),
     )
+}
+
+/// What's open, how long channels took to start, and what was closed.
+async fn streams_page(app: &App) -> String {
+    let state = match app.cfg.close_abandoned {
+        Close::Off => {
+            let how = "Closing abandoned streams is off. To see what it would close, set <code>CLOSE_ABANDONED</code> to \
+                <code>log</code>, and add <code>JELLYFIN_URL</code> and <code>JELLYFIN_API_KEY</code>.";
+            return page("/streams", "Streams", &format!("<p>{how}</p>"));
+        }
+        Close::Log => "Log only. Nothing is being closed. This shows what it would have done.",
+        Close::Close => "Streams that Jellyfin leaves open with nobody watching are closed.",
+    };
+    let mut body = format!("<meta http-equiv=refresh content=15><p>{state}</p>");
+    if let Some(e) = app.cleaner.problem() {
+        let _ = write!(body, "<p class=hit>{}. Nothing is closed until it answers.</p>", escape(&e));
+    }
+    let open = app.cleaner.now().await;
+    body += "<h2>Open Now</h2>";
+    if open.is_empty() {
+        body += "<p>None right now.</p>";
+    } else {
+        body += "<table><tr><th>Channel<th>Login<th>Video<th>Who</tr>";
+        for s in open {
+            let video = if s.video { "Arriving" } else { "None yet" };
+            let _ = write!(
+                body,
+                "<tr><td>{}<td>{}<td>{video}<td>{}</tr>",
+                escape(&s.channel),
+                escape(&s.login),
+                escape(&s.state)
+            );
+        }
+        body += "</table>";
+    }
+    let rows = app.cleaner.rows();
+    let mut devices: Vec<(&str, Vec<u64>)> = vec![];
+    for r in &rows {
+        let (Some(video), Some(playing)) = (r.video, r.playing) else { continue };
+        let took = playing.saturating_sub(video);
+        match devices.iter_mut().find(|(d, _)| *d == r.device) {
+            Some((_, all)) => all.push(took),
+            None => devices.push((&r.device, vec![took])),
+        }
+    }
+    if !devices.is_empty() {
+        let _ = write!(
+            body,
+            "<h2>From Video to Playing</h2><p>A channel has {} seconds to start playing once its video arrives. If the longest time \
+             here is close to that, raise <code>ABANDONED_SECONDS</code>.</p>\
+             <table><tr><th>App<th>Channels started<th>Usual<th>Longest</tr>",
+            app.cfg.abandoned_secs
+        );
+        for (device, mut all) in devices {
+            all.sort_unstable();
+            let (usual, longest) = (all[all.len() / 2], all[all.len() - 1]);
+            let _ = write!(
+                body,
+                "<tr><td>{}<td>{}<td>{usual} seconds<td>{longest} seconds</tr>",
+                escape(device),
+                all.len()
+            );
+        }
+        body += "</table>";
+    }
+    let secs = |n: Option<u64>| n.map_or(String::new(), |n| format!("{n} seconds"));
+    let (closed, started): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.closed);
+    let title = if app.cfg.close_abandoned == Close::Close { "Closed" } else { "Would Have Closed" };
+    let _ = write!(body, "<h2>{title}</h2>");
+    if closed.is_empty() {
+        body += "<p>None yet.</p>";
+    } else {
+        body += "<table><tr><th>Time<th>Channel<th>Login<th>Why</tr>";
+        for r in closed {
+            let _ = write!(
+                body,
+                "<tr><td><time datetime=\"{t}\">{t}</time><td>{}<td>{}<td>{}</tr>",
+                escape(&r.channel),
+                escape(&r.login),
+                escape(&r.note),
+                t = r.time
+            );
+        }
+        body += "</table>";
+    }
+    body += "<h2>Channel Starts</h2><p>Both times count from the pick. Highlighted ones never played.</p>";
+    body += "<table><tr><th>Time<th>Channel<th>Login<th>App<th>First video<th>Playing<th>Result</tr>";
+    for r in started {
+        let _ = write!(
+            body,
+            "<tr{}><td><time datetime=\"{t}\">{t}</time><td>{}<td>{}<td>{}<td>{}<td>{}<td>{}</tr>",
+            if r.playing.is_none() { " class=hit" } else { "" },
+            escape(&r.channel),
+            escape(&r.login),
+            escape(&r.device),
+            secs(r.video),
+            secs(r.playing),
+            escape(&r.note),
+            t = r.time
+        );
+    }
+    body += "</table><script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>";
+    page("/streams", "Streams", &body)
 }
 
 fn entry(i: &Listing) -> String {

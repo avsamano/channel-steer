@@ -17,6 +17,14 @@ pub enum Confidence {
     Likely,
 }
 
+/// What to do with streams nobody is watching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    Off,
+    Log,
+    Close,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Address this service uses for Dispatcharr.
@@ -57,6 +65,11 @@ pub struct Config {
     pub hide_other_locals: bool,
     /// Put a program in Jellyfin's rows once, not once for each channel showing it.
     pub list_once: bool,
+    pub close_abandoned: Close,
+    /// Seconds a channel has to start playing once its video arrives.
+    pub abandoned_secs: u64,
+    pub jellyfin_url: String,
+    pub jellyfin_key: String,
 }
 
 impl Config {
@@ -98,6 +111,22 @@ impl Config {
             "likely" => Confidence::Likely,
             _ => return Err("CONFIDENCE must be 'certain' or 'likely'".into()),
         };
+        let close_abandoned = match text("CLOSE_ABANDONED", "off").to_lowercase().as_str() {
+            "off" | "false" => Close::Off,
+            "log" => Close::Log,
+            "close" => Close::Close,
+            _ => return Err("CLOSE_ABANDONED must be 'off', 'log', or 'close'".into()),
+        };
+        let jellyfin_url = text("JELLYFIN_URL", "").trim_end_matches('/').to_string();
+        let jellyfin_key = text("JELLYFIN_API_KEY", "");
+        if close_abandoned != Close::Off {
+            if !jellyfin_url.starts_with("http://") && !jellyfin_url.starts_with("https://") {
+                return Err("CLOSE_ABANDONED needs JELLYFIN_URL, like http://my-server:8096".into());
+            }
+            if jellyfin_key.is_empty() {
+                return Err("CLOSE_ABANDONED needs JELLYFIN_API_KEY, from Jellyfin's dashboard".into());
+            }
+        }
         let streams = text("PROVIDER_STREAMS", "");
         let list = |name: &str| text(name, "").split(',').map(norm).filter(|n| !n.is_empty()).collect::<Vec<_>>();
         let event_first_number = text("EVENT_FIRST_NUMBER", "0.01");
@@ -142,6 +171,10 @@ impl Config {
             hide_empty: yes("HIDE_EMPTY", "false"),
             hide_other_locals: yes("HIDE_OTHER_LOCALS", "false"),
             list_once: yes("LIST_PROGRAMS_ONCE", "false"),
+            close_abandoned,
+            abandoned_secs: number::<u64>("ABANDONED_SECONDS", text("ABANDONED_SECONDS", "20"))?.clamp(10, 600),
+            jellyfin_url,
+            jellyfin_key,
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,
@@ -208,6 +241,8 @@ mod tests {
             let got = load(&[("DISPATCHARR_URL", "http://tv"), ("LOCAL_ZIP", zip)]).ok().map(|c| c.local_zip);
             assert_eq!(got.as_deref(), want);
         }
+        let e = load(&[("DISPATCHARR_URL", "http://tv"), ("CLOSE_ABANDONED", "log")]).unwrap_err();
+        assert!(e.contains("needs JELLYFIN_URL"), "{e}");
         for bad in ["FOX", "0=FOX", "1000=FOX", "8=FOX,8=CBS"] {
             let e = load(&[("DISPATCHARR_URL", "http://tv"), ("CHANNEL_NUMBERS", bad)]).unwrap_err();
             assert!(e.starts_with("CHANNEL_NUMBERS"), "{e}");
