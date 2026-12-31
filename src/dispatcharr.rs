@@ -61,6 +61,8 @@ pub struct Stream {
     pub clients: Vec<String>,
     /// Something other than Jellyfin is using it.
     pub others: bool,
+    /// Dispatcharr doesn't list any connections to it yet.
+    pub unlisted: bool,
 }
 
 pub struct Dispatcharr {
@@ -68,6 +70,7 @@ pub struct Dispatcharr {
     http: reqwest::Client,
     lineup: Mutex<Lineup>,
     details: Mutex<HashMap<i64, Value>>,
+    logins: Mutex<HashMap<i64, String>>,
 }
 
 const NOT_FOUND: &str = "404";
@@ -88,7 +91,7 @@ impl Dispatcharr {
             .timeout(Duration::from_secs(90))
             .build()
             .expect("HTTP client");
-        Self { cfg, http, lineup: Mutex::default(), details: Mutex::default() }
+        Self { cfg, http, lineup: Mutex::default(), details: Mutex::default(), logins: Mutex::default() }
     }
 
     async fn call(&self, path: &str, body: Option<Value>) -> Result<Value, Error> {
@@ -184,22 +187,30 @@ impl Dispatcharr {
         Ok(out)
     }
 
-    /// Every open channel, and how many provider streams are in use, previews included.
-    pub async fn streams(&self) -> Result<(Vec<Stream>, usize), Error> {
+    /// Every open channel, how many provider streams other people are using, previews included,
+    /// and how many only this service is using.
+    pub async fn streams(&self) -> Result<(Vec<Stream>, usize, usize), Error> {
         let status = self.call("/proxy/ts/status", None).await?;
-        let (mut out, mut in_use) = (vec![], 0);
+        let (mut out, mut in_use, mut ours_only) = (vec![], 0, 0);
         for ch in status["channels"].as_array().ok_or("the status has no channel list")? {
             let id = ch["channel_id"].as_str().unwrap_or("").to_lowercase();
             let state = ch["state"].as_str().unwrap_or("");
             if matches!(state, "stopped" | "stopping" | "error") {
                 continue;
             }
-            in_use += 1;
+            let none = vec![];
+            let clients = ch["clients"].as_array().unwrap_or(&none);
+            let is_ours = |c: &&Value| c["user_agent"].as_str().is_some_and(|u| u.starts_with(USER_AGENT));
+            let ours = clients.iter().filter(is_ours).count();
+            // One that just opened may have no connections listed yet, so it counts as someone's.
+            if ours > 0 && ours == clients.len() {
+                ours_only += 1;
+            } else {
+                in_use += 1;
+            }
             if !is_channel(&id) {
                 continue;
             }
-            let none = vec![];
-            let clients = ch["clients"].as_array().unwrap_or(&none);
             let is_jellyfin = |c: &&Value| c["user_agent"].as_str().is_some_and(|u| u.starts_with("Jellyfin"));
             let jellyfins: Vec<String> =
                 clients.iter().filter(is_jellyfin).map(|c| c["client_id"].as_str().unwrap_or("").to_string()).collect();
@@ -211,12 +222,13 @@ impl Dispatcharr {
                 login: String::new(),
                 has_video: ch["buffer_index"].as_i64().unwrap_or(0) > 0
                     || matches!(state, "active" | "waiting_for_clients"),
-                others: total.max(clients.len()) > jellyfins.len(),
+                others: total.max(clients.len()) > jellyfins.len() + ours,
                 clients: jellyfins,
+                unlisted: clients.is_empty(),
                 id,
             });
         }
-        Ok((out, in_use))
+        Ok((out, in_use, ours_only))
     }
 
     /// The names of the provider logins.
@@ -225,6 +237,39 @@ impl Dispatcharr {
         let accounts = accounts.as_array().ok_or("the account list isn't a list")?;
         let profiles = accounts.iter().filter_map(|a| a["profiles"].as_array()).flatten();
         Ok(profiles.filter_map(|p| Some((p["id"].as_i64()?, p["name"].as_str()?.to_string()))).collect())
+    }
+
+    pub async fn load_logins(&self) {
+        if let Ok(found) = self.logins().await {
+            *self.logins.lock().unwrap() = found;
+        }
+    }
+
+    /// A login's name, once `load_logins` has read them.
+    pub fn login_name(&self, id: i64) -> String {
+        self.logins.lock().unwrap().get(&id).cloned().unwrap_or_default()
+    }
+
+    /// The name of each channel's group.
+    pub async fn groups(&self) -> Result<HashMap<String, String>, Error> {
+        let (channels, groups) = tokio::try_join!(
+            self.call("/api/channels/channels/summary/", None),
+            self.call("/api/channels/groups/", None)
+        )?;
+        let groups = groups.as_array().ok_or("the group list isn't a list")?;
+        let names: HashMap<i64, &str> =
+            groups.iter().filter_map(|g| Some((g["id"].as_i64()?, g["name"].as_str()?))).collect();
+        let channels = channels.as_array().ok_or("the channel list isn't a list")?;
+        let of = |c: &Value| {
+            Some((c["uuid"].as_str()?.to_lowercase(), names.get(&c["channel_group_id"].as_i64()?)?.to_string()))
+        };
+        Ok(channels.iter().filter_map(of).collect())
+    }
+
+    /// Opens a channel's video, the way a player does.
+    pub async fn open(&self, id: &str) -> Result<reqwest::Response, Error> {
+        let url = format!("{}/proxy/ts/stream/{id}?output_format=mpegts", self.cfg.internal);
+        self.http.get(url).send().await.map_err(|e| format!("Dispatcharr didn't answer a check: {}", root(&e)))
     }
 
     /// Closes a channel for everyone on it.

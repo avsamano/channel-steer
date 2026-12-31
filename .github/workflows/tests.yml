@@ -39,6 +39,9 @@ jobs:
       - name: Look for common mistakes
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Install ffmpeg, which some tests use
+        run: sudo apt-get update -qq && sudo apt-get install -yqq ffmpeg
+
       - name: Run the tests
         run: cargo test --locked
 

@@ -10,5 +10,6 @@ channel-steer sends people watching the same thing in Jellyfin on different chan
 | [Event Channels](events.md) | Listing each live game once, at the top of the guide |
 | [Channel Order](channels.md) | Sorting channels into sections, choosing numbers, and hiding empty channels |
 | [Abandoned Streams](streams.md) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
+| [Channel Checks](checks.md) | Using idle streams to learn which channels work |
 | [How Matching Works](matching.md) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](video-check.md) | Confirming uncertain matches by comparing the video and sound |

@@ -362,7 +362,9 @@ impl Cleaner {
 
     /// Looks at what's open and who's watching. Says how many provider streams are in use.
     async fn look(&self, app: &App, work: &mut Work) -> Result<usize, String> {
-        let (mut streams, in_use) = self.api.streams().await?;
+        // This service gives up its own streams when someone picks a channel, so they don't count.
+        let (mut streams, in_use, _) = self.api.streams().await?;
+        streams.retain(|s| s.others || !s.clients.is_empty());
         // After the status, so a pick made during it isn't mistaken for one that never opened.
         for (picked, opened, at) in std::mem::take(&mut *self.picked.lock().unwrap()) {
             work.board.pick(&picked, &opened, at);
@@ -466,7 +468,7 @@ impl Cleaner {
             let until = Instant::now() + CLOSING;
             while Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if self.api.streams().await.is_ok_and(|(open, _)| open.iter().all(|s| s.id != id)) {
+                if self.api.streams().await.is_ok_and(|(open, _, _)| open.iter().all(|s| s.id != id)) {
                     break;
                 }
             }

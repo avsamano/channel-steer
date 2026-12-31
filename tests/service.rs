@@ -7,6 +7,7 @@ use axum::{Json, Router};
 use channel_steer::abandoned::Cleaner;
 use channel_steer::config::Config;
 use channel_steer::dispatcharr::Dispatcharr;
+use channel_steer::probe::Prober;
 use channel_steer::steer::Steerer;
 use channel_steer::verify::Checker;
 use channel_steer::web::{App, router};
@@ -211,6 +212,7 @@ impl Rig {
         let schedule = channel_steer::events::Schedule::load(&cfg);
         let order = channel_steer::order::Order::load(&cfg);
         let locals = channel_steer::locals::Lookup::load(&cfg);
+        let prober = Arc::new(Prober::new(cfg.clone(), api.clone()));
         let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
         let app = Arc::new(App {
             cfg,
@@ -222,6 +224,7 @@ impl Rig {
             order,
             locals,
             cleaner,
+            prober: prober.clone(),
         });
         let at = serve(router(app.clone())).await;
         Self { at, fake: fake_state, steerer, app }

@@ -70,6 +70,10 @@ pub struct Config {
     pub abandoned_secs: u64,
     pub jellyfin_url: String,
     pub jellyfin_key: String,
+    /// Try channels with streams nobody is using.
+    pub check_channels: bool,
+    /// Streams those checks always leave alone.
+    pub check_keep_free: i64,
 }
 
 impl Config {
@@ -175,6 +179,8 @@ impl Config {
             abandoned_secs: number::<u64>("ABANDONED_SECONDS", text("ABANDONED_SECONDS", "20"))?.clamp(10, 600),
             jellyfin_url,
             jellyfin_key,
+            check_channels: yes("CHECK_CHANNELS", "false"),
+            check_keep_free: number::<i64>("CHECK_KEEP_FREE", text("CHECK_KEEP_FREE", "1"))?.max(1),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),
             override_secs: number("OVERRIDE_SECONDS", text("OVERRIDE_SECONDS", "120"))?,

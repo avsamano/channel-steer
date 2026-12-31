@@ -1,6 +1,7 @@
 use channel_steer::abandoned::Cleaner;
 use channel_steer::config::{Close, Config};
 use channel_steer::dispatcharr::Dispatcharr;
+use channel_steer::probe::Prober;
 use channel_steer::steer::Steerer;
 use channel_steer::verify::Checker;
 use channel_steer::web::{App, router};
@@ -61,6 +62,7 @@ async fn main() -> ExitCode {
     let api = Arc::new(Dispatcharr::new(cfg.clone()));
     let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
     let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
+    let prober = Arc::new(Prober::new(cfg.clone(), api.clone()));
     let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
     tokio::spawn(self_check(api.clone(), cfg.clone(), cleaner.clone()));
     if cfg.verify {
@@ -87,8 +89,10 @@ async fn main() -> ExitCode {
         order,
         locals,
         cleaner: cleaner.clone(),
+        prober: prober.clone(),
     });
     tokio::spawn(cleaner.run(app.clone()));
+    tokio::spawn(prober.run(app.clone()));
     let app = router(app);
     let stop = async {
         let mut term =

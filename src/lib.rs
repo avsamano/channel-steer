@@ -2,8 +2,8 @@
 //! channel showing the same broadcast as one already playing, it redirects them to
 //! the active channel. Video never passes through it.
 //! It can also repair the guide on its way to Jellyfin, and add channels
-//! that list each live game once, put the channels in order, and close streams
-//! that Jellyfin left open.
+//! that list each live game once, put the channels in order, close streams that
+//! Jellyfin left open, and use idle streams to check which channels work.
 
 pub mod abandoned;
 pub mod config;
@@ -16,6 +16,7 @@ pub mod listing;
 pub mod locals;
 pub mod matcher;
 pub mod order;
+pub mod probe;
 pub mod quiet;
 pub mod scan;
 pub mod sport;

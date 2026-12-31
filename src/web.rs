@@ -9,6 +9,7 @@ use crate::listing::{Listing, norm};
 use crate::locals::{self, Locals, Lookup, Station};
 use crate::matcher::{Verdict, compare};
 use crate::order::{self, Channel, NOT_SORTED, Order, Renumber, SECTIONS};
+use crate::probe::{self, Found, History, Prober, Tally};
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
@@ -40,6 +41,7 @@ pub struct App {
     pub order: Order,
     pub locals: Lookup,
     pub cleaner: Arc<Cleaner>,
+    pub prober: Arc<Prober>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -64,6 +66,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             (None, false) => app.steerer.choose(&wanted).await,
         };
         if !look_only {
+            app.prober.make_way(&target).await;
             app.cleaner.picked(&app, &wanted, &target).await;
         }
         let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
@@ -85,6 +88,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             "/channels" => channels_page(&app).await,
             "/guide" => guide_page(&app).await,
             "/streams" => Html(streams_page(&app).await).into_response(),
+            "/checks" => Html(checks_page(&app)).into_response(),
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
             _ => problem("", "Not Found", StatusCode::NOT_FOUND, "There's no page here"),
@@ -203,6 +207,17 @@ pub async fn known_channels(app: &App) -> Result<Vec<events::Row>, String> {
     // The ones it sees go last, because a hidden channel's number may belong to one of them now.
     let hidden = channels.iter().filter(|c| c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone()));
     Ok(hidden.chain(shown(&channels)).chain(slots).collect())
+}
+
+/// The channels Jellyfin can see, without dividers and games that aren't on.
+pub async fn worth_checking(app: &App) -> Result<Vec<(String, String)>, String> {
+    let rows = app.api.numbered().await?;
+    let channels = if app.cfg.changes_lineup() {
+        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), &rows)
+    } else {
+        order::unchanged(&rows)
+    };
+    Ok(channels.into_iter().filter(|c| !c.hidden && !order::is_empty(&c.name)).map(|c| (c.id, c.name)).collect())
 }
 
 /// Works out the event channels from the games found in the guide.
@@ -585,6 +600,7 @@ const PAGES: &[(&str, &str)] = &[
     ("/channels", "Channels"),
     ("/guide", "Guide"),
     ("/streams", "Streams"),
+    ("/checks", "Checks"),
     ("/why", "Compare"),
 ];
 
@@ -750,6 +766,90 @@ async fn streams_page(app: &App) -> String {
     }
     body += "</table><script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>";
     page("/streams", "Streams", &body)
+}
+
+/// What trying the channels has found.
+fn checks_page(app: &App) -> String {
+    if !app.cfg.check_channels {
+        return page(
+            "/checks",
+            "Checks",
+            "<p>Channel checks are off. To try channels with streams nobody is using, set <code>CHECK_CHANNELS</code> to <code>true</code>.</p>",
+        );
+    }
+    let (now, results) = (app.prober.progress(), app.prober.results());
+    let done = results.values().filter(|h| !h.found.is_empty()).count();
+    let running: Vec<String> = now.running.iter().map(|n| escape(n)).collect();
+    let mut body = format!(
+        "<meta http-equiv=refresh content=30><p>These only collect results. No channel is changed because of them.</p>\
+         <p>Checked {done} of {} channels. {} Streams other people are using: {}.</p>",
+        results.len(),
+        if running.is_empty() {
+            "Not checking any now.".into()
+        } else {
+            format!("Checking now: {}.", running.join(", "))
+        },
+        now.others
+    );
+    let share = |n: usize, of: usize| (n * 100 + of / 2).checked_div(of).map_or(String::new(), |p| format!("{p}%"));
+    let secs = |s: Option<f32>| s.map_or(String::new(), |s| format!("{s:.1} seconds"));
+    let table = |title: &str, first: &str, rows: &[Tally]| {
+        let line = |t: &Tally| {
+            let name = if t.name.is_empty() { "Unknown" } else { &t.name };
+            let channels = if t.channels > 0 { format!("<td>{}", t.channels) } else { String::new() };
+            format!(
+                "<tr><td>{}{channels}<td>{}<td>{}<td>{}<td>{}<td>{}</tr>",
+                escape(name),
+                t.checks,
+                share(t.worked, t.checks),
+                secs(t.start),
+                share(t.hd, t.worked),
+                share(t.troubled, t.worked)
+            )
+        };
+        let rows: String = rows.iter().map(line).collect();
+        format!(
+            "<h2>{title}</h2><table><tr><th>{first}<th>Checks<th>Worked<th>Usual start<th>HD<th>Had a problem</tr>{rows}</table>"
+        )
+    };
+    let (groups, logins) = probe::tallies(&results);
+    if !groups.is_empty() {
+        body += &table("By Group", "Group<th>Channels", &groups);
+        body += &table("By Login", "Login", &logins);
+    }
+    let mut list: Vec<(&History, &Found)> = results.values().filter_map(|h| Some((h, h.found.front()?))).collect();
+    list.sort_by_cached_key(|(h, _)| {
+        let bad = h.found.iter().filter(|f| !f.works()).count() * 100 / h.found.len();
+        (std::cmp::Reverse(bad), h.name.to_lowercase())
+    });
+    let line = |(h, last): &(&History, &Found)| {
+        let picture = if last.height > 0 {
+            format!("{}p, {} fps, {:.1} Mbps", last.height, last.fps, last.rate)
+        } else {
+            String::new()
+        };
+        let worked = h.found.iter().filter(|f| f.works()).count();
+        format!(
+            "<tr{}><td>{}<br><small>{}</small><td>{worked} of {}<td>{}<td>{picture}<td>{}<td><time datetime=\"{t}\">{t}</time></tr>",
+            if last.works() { "" } else { " class=hit" },
+            escape(&h.name),
+            escape(&h.group),
+            h.found.len(),
+            secs(last.start),
+            last.problems().join(", "),
+            t = probe::when(last.at).to_rfc3339()
+        )
+    };
+    let head = "<table><tr><th>Channel<th>Worked<th>Last start<th>Picture<th>Problems<th>Last check</tr>";
+    let (bad, good): (Vec<_>, Vec<_>) =
+        list.iter().partition(|(h, last)| !last.problems().is_empty() || h.found.iter().any(|f| !f.works()));
+    let rows = |of: Vec<&(&History, &Found)>| of.into_iter().map(line).collect::<String>();
+    let _ = write!(body, "<h2>Problems <small>({})</small></h2>", bad.len());
+    body += "<p>One failure doesn't mean much. Look for channels that fail again and again.</p>";
+    let _ = write!(body, "{head}{}</table>", rows(bad));
+    let _ = write!(body, "<h2>No Problems <small>({})</small></h2>{head}{}</table>", good.len(), rows(good));
+    body += "<script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>";
+    page("/checks", "Checks", &body)
 }
 
 fn entry(i: &Listing) -> String {
