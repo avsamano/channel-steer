@@ -46,9 +46,9 @@ Spanish and other language versions aren't used when there's an English one.
 
 If someone is already watching the game on any channel, it joins them, so it doesn't use another stream.
 
-If nobody is watching the game yet, it opens the first channel in your lineup that has it. 4K and backup channels come last.
+If nobody is watching the game yet, it opens the best channel that has it. With [channel checks](checks.md) on, that's the one that works and has the best picture, in [the same order as copies](copies.md#the-best-one).
 
-When nobody is watching a game yet, an event channel opens the best channel that has it. Channels from your **Preferred groups** come first, and 4K and backup channels come last. If [channel checks](checks.md) are on, ones that just failed or had problems go to the end.
+Without checks, channels from your **Preferred groups** come first, then the order in your lineup. 4K and backup channels come last.
 
 If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game, and the one you left gets checked.
 

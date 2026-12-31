@@ -70,10 +70,15 @@ Each copy has two buttons on the Copies page:
 
 ## The Best One
 
-The first rule that tells two copies apart decides:
+Event channels and steering use the same order. The first rule that tells two channels apart decides:
 
-1. It works. A failure in the last 3 hours, or more failures than not, puts it last. Failures when [nothing was on](checks.md#channels-that-arent-always-on) don't count.
-2. Its group comes first in **Preferred groups**.
-3. It had fewer problems in its last check.
-4. It has a higher resolution.
-5. It has the lowest number.
+1. **It works.** A failure in the last 3 hours, or more failures than not, puts it last. Failures when [nothing was on](checks.md#channels-that-arent-always-on) don't count.
+2. **It isn't 4K,** while **Keep 4K apart** is on, since some players can't show 4K. This goes by the picture, not only the name.
+3. **It works steadily.** One that fails more than a quarter of the time, or often starts slowly, stops to load, or has no sound, comes after steady ones.
+4. **Its resolution is higher.**
+5. **Its motion is smoother**, like 60 frames a second instead of 30.
+6. **It sends clearly more video,** by about half again as much. A small difference changes with what's on, so it doesn't count.
+7. **Its group comes first** in **Preferred groups**.
+8. **Its number is lowest.** For steering, the one with the most viewers comes first instead.
+
+This needs [channel checks](checks.md). Channels that haven't been checked come after steady ones that work.

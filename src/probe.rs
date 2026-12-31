@@ -87,6 +87,9 @@ pub struct Found {
     /// Megabits a second.
     #[serde(default)]
     pub rate: f32,
+    /// HEVC looks as good with much less video than H.264.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc: bool,
     /// Seconds of video received each second. Below 1, it stops to load.
     #[serde(default)]
     pub speed: Option<f32>,
@@ -192,6 +195,28 @@ impl History {
             Some(f) if f.works() && !f.problems().is_empty() => 1,
             _ => 0,
         }
+    }
+
+    /// It works, but not steadily: it often fails, or often has something wrong with it.
+    pub fn is_shaky(&self) -> bool {
+        let found = || self.found.iter().filter(|f| !f.off_air() && (f.works() || f.failed()));
+        let failed = found().filter(|f| !f.works()).count();
+        let latest: Vec<&Found> = found().filter(|f| f.works()).take(4).collect();
+        let troubled = latest.iter().filter(|f| !f.problems().is_empty()).count();
+        failed >= 2 && failed * 4 > found().count() || troubled > 0 && troubled * 2 >= latest.len()
+    }
+
+    /// How good it looks, from the checks that worked: its size, whether motion is smooth, and how
+    /// much video it sends. Bigger is better. All zeros when nothing is known.
+    pub fn picture(&self) -> (u32, bool, i32) {
+        let latest: Vec<&Found> = self.found.iter().filter(|f| f.works() && !f.off_air()).take(4).collect();
+        let Some(last) = latest.first() else { return (0, false, i32::MIN) };
+        // Some 1080p video is really 1072 or 1088 lines.
+        let size = [2160, 1440, 1080, 720, 576, 480].into_iter().find(|s| last.height + 40 >= *s).unwrap_or(1);
+        // It changes with what's on, so it takes about half again as much to count as better.
+        let sent = |f: &&Found| if f.hevc { f.rate * 1.7 } else { f.rate };
+        let rate = latest.iter().map(sent).sum::<f32>() / latest.len() as f32;
+        (size, last.fps >= 45, (rate.max(0.01).ln() / 1.5f32.ln()).round() as i32)
     }
 
     /// It has kept failing for days while the guide had something on.
@@ -365,6 +390,7 @@ fn read(text: &str, pictures: &[u8], bytes: usize, steady: (usize, f32)) -> Foun
         height: number(&VIDEO).filter(|_| !frames.is_empty()).unwrap_or(0.0) as u32,
         fps: number(&FPS).unwrap_or(0.0).round() as u32,
         rate: (rate * 10.0).round() as f32 / 10.0,
+        hevc: text.contains("Video: hevc"),
         speed,
         black: !frames.is_empty() && frames.iter().all(|f| mean(f) < 20),
         still: frames.len() >= 3 && frames.iter().all(|f| moved(frames[0], f) < 4),

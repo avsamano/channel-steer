@@ -57,7 +57,7 @@ The first page has the biggest choices, and changing one saves it right away. Ev
 | Hide empty channels | Off | Dividers, game channels with no game, and events that are over. | `HIDE_EMPTY` |
 | [Hide stations from other cities](channels.md#stations-from-other-cities) | Off | Needs sorting and your ZIP code. | `HIDE_OTHER_LOCALS` |
 | [Combine copies](copies.md) | Off | Lists several copies of a channel once, and opens the best one. Needs channel checks. See what it would do on the Copies page. | `COMBINE_COPIES` |
-| Preferred groups | None | Channel groups with the best versions, best first. Used for copies and events. | `PREFERRED_GROUPS` |
+| Preferred groups | None | Your favorite channel groups, best first. They decide between [copies](copies.md#the-best-one), or channels with one game, that work and look about the same. | `PREFERRED_GROUPS` |
 | [Hide dead channels](channels.md#hiding-dead-channels) | Off | Ones that have failed for 3 days while something was on. They come back when they work. Needs channel checks. | `HIDE_DEAD` |
 | Channels never to combine | None | Any channel with one of these in its name. | `KEEP_APART` |
 

@@ -24,7 +24,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 - Can close streams that Jellyfin leaves open with nobody watching (off by default)
 - Can use idle streams to learn which channels work, and uses that to open better ones (off by default)
-- Can list several copies of one channel once, and open the copy that works best (off by default)
+- Can list several copies of one channel once, and open the one that works and has the best picture (off by default)
 - Can hide channels that have been dead for days (off by default)
 - Has its settings on a page of their own, so changing one doesn't mean recreating the container
 

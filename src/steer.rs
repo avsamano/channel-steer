@@ -1,9 +1,11 @@
 //! Chooses which channel to open when someone picks one.
 
 use crate::config::{Confidence, Config, Mode};
+use crate::copies;
 use crate::dispatcharr::{Dispatcharr, Error};
 use crate::matcher::{Verdict, compare};
 use crate::pairs::{Pair, Pairs, Standing, is_event};
+use crate::probe::Prober;
 use crate::verify::Checker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -53,6 +55,7 @@ pub struct Steerer {
     cfg: Arc<Config>,
     api: Arc<Dispatcharr>,
     checker: Arc<Checker>,
+    prober: Arc<Prober>,
     state: tokio::sync::Mutex<State>,
     history: Mutex<VecDeque<Decision>>,
     /// Channels someone was sent to and didn't want.
@@ -69,13 +72,14 @@ pub fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()>
 }
 
 impl Steerer {
-    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>) -> Self {
+    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>, prober: Arc<Prober>) -> Self {
         let saved = std::fs::read_to_string(Path::new(&cfg.data_dir).join(LOG)).unwrap_or_default();
         let history = saved.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(KEEP).collect();
         Self {
             cfg,
             api,
             checker,
+            prober,
             state: Default::default(),
             history: Mutex::new(history),
             unwanted: Default::default(),
@@ -238,6 +242,15 @@ impl Steerer {
         }
     }
 
+    /// Puts the playing channels that work and look best first, and then the ones with the most viewers.
+    fn best_first(&self, playing: &mut [(String, String)], active: &HashMap<String, i64>) {
+        let (results, groups) = (self.prober.results(), self.api.known_groups());
+        playing.sort_by_cached_key(|(id, name)| {
+            let group = groups.get(id).map_or("", String::as_str);
+            (copies::rank(&self.cfg, name, group, results.get(id), true), std::cmp::Reverse(active[id]))
+        });
+    }
+
     /// A playing channel that has the same program as this one, for certain.
     async fn showing_the_same(
         &self,
@@ -248,7 +261,7 @@ impl Steerer {
         let mut channels = vec![channel.clone()];
         channels
             .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
-        channels[1..].sort_by_key(|(id, _)| std::cmp::Reverse(active[id]));
+        self.best_first(&mut channels[1..], active);
         let rules = self.cfg.rules();
         let mut listings = self.api.listings(&channels).await?;
         let (first, rest) = listings.split_first_mut().ok_or("no listings")?;
@@ -300,7 +313,7 @@ impl Steerer {
         let mut channels = vec![me.clone()];
         channels
             .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
-        channels[1..].sort_by_key(|(id, _)| std::cmp::Reverse(active[id]));
+        self.best_first(&mut channels[1..], &active);
         if channels.len() == 1 {
             return stay("no other channel in the lineup is playing");
         }

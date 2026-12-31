@@ -24,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
@@ -57,8 +57,9 @@ impl App {
         let api = Arc::new(Dispatcharr::new(cfg.clone()));
         let pairs = before.map_or_else(|| Arc::new(Pairs::load(&cfg)), |b| b.checker.pairs.clone());
         let checker = Arc::new(Checker::new(cfg.clone(), api.clone(), pairs));
+        let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
         Arc::new(Self {
-            steerer: Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone())),
+            steerer: Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone(), prober.clone())),
             scanned: Default::default(),
             guide: Guide::load(&cfg),
             repaired: Mutex::new(before.and_then(|b| b.repaired.lock().unwrap().clone())),
@@ -66,7 +67,7 @@ impl App {
             order: Order::load(&cfg),
             locals: Lookup::load(&cfg),
             cleaner: Arc::new(Cleaner::new(cfg.clone(), api.clone())),
-            prober: Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone())),
+            prober,
             checker,
             refresher: Arc::new(Refresher::new(cfg.clone())),
             finder: Arc::new(Finder::load(&cfg)),
@@ -281,7 +282,7 @@ async fn choose(app: &App, wanted: &str, look_only: bool) -> Option<String> {
         return Some(target);
     };
     let name = |id: &str| app.api.name(id).unwrap_or_default();
-    let copies = best_first(app, copies.iter().map(|id| (id.clone(), name(id))).collect());
+    let copies = best_first(app, copies.iter().map(|id| (id.clone(), name(id))).collect(), true);
     let target = app.steerer.choose_from(wanted, &name(wanted), &copies, Kind::Copies).await?;
     if !copies.iter().any(|(id, _)| *id == target) {
         app.prober.doubt(&copies[0].0, &target);
@@ -289,13 +290,14 @@ async fn choose(app: &App, wanted: &str, look_only: bool) -> Option<String> {
     Some(target)
 }
 
-/// Copies of one channel, starting with the one most likely to work and look good.
-pub fn best_first(app: &App, mut copies: Vec<(String, String)>) -> Vec<(String, String)> {
+/// Channels with the same thing on, starting with the one most likely to work and look good. `now`
+/// is false for something hours away.
+pub fn best_first(app: &App, mut channels: Vec<(String, String)>, now: bool) -> Vec<(String, String)> {
     let (results, groups) = (app.prober.results(), app.api.known_groups());
-    let rank = |id: &str, i| copies::rank(&app.cfg, groups.get(id).map_or("", String::as_str), results.get(id), i);
-    let ranks: HashMap<String, _> = copies.iter().enumerate().map(|(i, (id, _))| (id.clone(), rank(id, i))).collect();
-    copies.sort_by_key(|(id, _)| ranks[id]);
-    copies
+    channels.sort_by_cached_key(|(id, name)| {
+        copies::rank(&app.cfg, name, groups.get(id).map_or("", String::as_str), results.get(id), now)
+    });
+    channels
 }
 
 /// The real channel to open for an event channel.
@@ -307,9 +309,7 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
         return None;
     };
     // The guide put the best ones first. Checks since then may know better.
-    let mut channels = event.channels.clone();
-    let results = app.prober.results();
-    channels.sort_by_key(|(id, _)| results.get(id).map_or(0, |h| h.trouble(now.timestamp())));
+    let channels = best_first(app, event.channels.clone(), true);
     if look_only {
         return channels.first().map(|(id, _)| id.clone());
     }
@@ -474,21 +474,18 @@ pub async fn worth_checking(app: &App) -> Result<Vec<Target>, String> {
 pub async fn plan(app: &App, found: Vec<events::Candidate>, slots: usize) -> Result<Vec<Event>, String> {
     let mut lineup = app.api.numbered().await?;
     lineup.retain(|(_, _, name)| !app.cfg.never_steer(name));
-    // Channels that work and come from the best groups first. The order is what breaks ties.
-    let (results, groups) = (app.prober.results(), app.api.groups().await.unwrap_or_default());
-    let time = chrono::Utc::now().timestamp();
-    lineup.sort_by_cached_key(|(_, id, _)| {
-        // One failure now says little about a game that's hours away.
-        let fails = results.get(id).is_some_and(|h| h.trouble(time) > 2);
-        (fails, copies::liked(&app.cfg, groups.get(id).map_or("", String::as_str)))
-    });
+    // The best groups first. The order decides which channel's words describe a game.
+    let groups = app.api.groups().await.unwrap_or_default();
+    lineup.sort_by_cached_key(|(_, id, _)| copies::liked(&app.cfg, groups.get(id).map_or("", String::as_str)));
     let (before, favorites) = (app.schedule.events(), app.cfg.favorite_teams.clone());
     let rules = app.cfg.rules();
-    tokio::task::spawn_blocking(move || {
+    let mut events = tokio::task::spawn_blocking(move || {
         events::plan(found, &lineup, &before, slots, &favorites, rules, chrono::Utc::now())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    events.iter_mut().for_each(|e| e.channels = best_first(app, std::mem::take(&mut e.channels), false));
+    Ok(events)
 }
 
 /// Pass the guide through, repairing it on the way.

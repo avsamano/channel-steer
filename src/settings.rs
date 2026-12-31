@@ -279,7 +279,7 @@ pub const SECTIONS: &[Section] = &[
                 "Preferred groups",
                 Groups,
                 "",
-                "Channel groups with the best versions, best first. Used for copies and events.",
+                "Your favorite channel groups, best first. They decide between copies, or channels with one game, that work and look about the same.",
             ),
             guide(
                 "HIDE_DEAD",

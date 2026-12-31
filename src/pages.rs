@@ -731,7 +731,7 @@ async fn copies_page(app: &App) -> Response {
         // The guide says they're the same, but the picture may not.
         let (mut ranked, others): (Vec<_>, Vec<_>) =
             group.iter().enumerate().partition(|(_, m)| look(&m.id) != Picture::Differs);
-        ranked.sort_by_key(|(i, m)| copies::rank(&app.cfg, of(&m.id), results.get(&m.id), *i));
+        ranked.sort_by_cached_key(|(_, m)| copies::rank(&app.cfg, &m.name, of(&m.id), results.get(&m.id), true));
         let line = |m: &copies::Member, role: &str| {
             let why = match (m.sign, look(&m.id)) {
                 _ if m.id == first => "",
@@ -835,7 +835,7 @@ async fn copies_page(app: &App) -> Response {
         "<p>Two copies are combined once they've matched for {DAYS} days and their pictures matched during two different programs. If you can tell, use the buttons, and it won't wait.</p>"
     );
     if app.cfg.preferred_groups.is_empty() {
-        body += "<p>To favor your best groups, <a href=\"/settings/channels#PREFERRED_GROUPS\">list them in Settings</a>.</p>";
+        body += "<p>To favor your best groups when copies look the same, <a href=\"/settings/channels#PREFERRED_GROUPS\">list them in Settings</a>.</p>";
     }
     body += &search("#list", "copies", &[]);
     body += "<div id=list>";
@@ -1405,7 +1405,7 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
     if let Some(group) = groups.iter().find(|g| g.iter().any(|m| m.id == id)) {
         let list: Vec<(String, String)> = group.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
         body += "<h2>Copies</h2><p>Best first. <a href=\"/channels/copies\">See all copies</a></p><table class=stack><tr><th>Channel<th>Checks</tr>";
-        for (other, name) in crate::web::best_first(app, list) {
+        for (other, name) in crate::web::best_first(app, list, true) {
             let (_, label, detail) = health(results.get(&other));
             let name = if other == id { format!("{} (this one)", escape(&name)) } else { link(&other, &name) };
             let _ = write!(body, "<tr><td>{name}<td>{label} <small>{detail}</small></tr>");

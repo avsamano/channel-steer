@@ -8,6 +8,8 @@ A missed match costs one extra stream. A wrong match puts someone on something t
 | Probably the same | It looks right, but the guide can't prove it. Nobody is moved unless the [video check](video-check.md) confirms it, or `CONFIDENCE` is `likely` |
 | Different | Nobody is moved |
 
+When several channels already playing are the same, people join [the best one](copies.md#the-best-one). An open stream that matches is used even if the channel picked has a better picture, because it saves a stream.
+
 ## Copies of One Channel
 
 "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are treated as one channel, as long as their listings don't disagree.

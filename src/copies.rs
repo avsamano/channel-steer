@@ -8,12 +8,14 @@ use crate::config::Config;
 use crate::guide::{attribute, decode, element, find, time};
 use crate::listing::{Listing, norm};
 use crate::locals::{is_station, network_of};
+use crate::matcher::named_uhd;
 use crate::order::{REGIONAL, SPORTS, copy_of, is_over, section_of};
 use crate::pairs::{Compared, HITS, MISSES, pair_key};
 use crate::probe::History;
 use crate::web::App;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -376,17 +378,21 @@ pub fn liked(cfg: &Config, group: &str) -> usize {
     cfg.preferred_groups.iter().position(|g| *g == group).unwrap_or(usize::MAX)
 }
 
-/// Which copy should be the main one: one that works, from the best group, with the best picture.
-/// Smaller is better.
-pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) -> (u8, usize, usize, u32, usize) {
+/// How a channel compares with others that show the same thing. Smaller is better.
+pub type Rank = (u8, bool, bool, Reverse<(u32, bool, i32)>, usize);
+
+/// The ones that work come first, then the steady ones, and then the ones with the best picture.
+/// PREFERRED_GROUPS settles ties. For something hours away, one failure just now says little.
+/// 4K that's kept apart comes after the rest that work, since some players can't show it.
+pub fn rank(cfg: &Config, name: &str, group: &str, history: Option<&History>, now: bool) -> Rank {
     let none = History::default();
     let h = history.unwrap_or(&none);
-    // Small problems matter less than the group does. Not working matters more.
-    let trouble = Some(h.trouble(Utc::now().timestamp())).filter(|t| *t > 1).unwrap_or(0);
-    let liked = liked(cfg, group);
-    let last = h.found.iter().find(|f| f.works());
-    let troubles = last.map_or(0, |f| f.problems().len());
-    (trouble, liked, troubles, u32::MAX - last.map_or(0, |f| f.height), place)
+    let least = if now { 1 } else { 2 };
+    let trouble = Some(h.trouble(Utc::now().timestamp())).filter(|t| *t > least).unwrap_or(0);
+    let picture = h.picture();
+    // Some don't say so in their names.
+    let uhd = cfg.separate_4k && (named_uhd(name) || picture.0 >= 2160);
+    (trouble, uhd, h.is_shaky(), Reverse(picture), liked(cfg, group))
 }
 
 /// How long two channels have been showing the same things.
@@ -624,13 +630,37 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let good = rank(&cfg, "hand picked", Some(&h(&[true, true], 720)), 5);
-        assert!(good < rank(&cfg, "Sports", Some(&h(&[true], 1080)), 0));
-        assert!(rank(&cfg, "Sports", None, 9) < rank(&cfg, "Other", Some(&h(&[true], 1080)), 0));
-        // One failure isn't enough to lose its place, but failing most of the time is.
-        assert!(rank(&cfg, "Hand Picked", Some(&h(&[false], 0)), 5) < rank(&cfg, "Other", None, 0));
-        assert!(rank(&cfg, "Hand Picked", Some(&h(&[false, false, true], 720)), 5) > rank(&cfg, "Other", None, 0));
-        assert!(rank(&cfg, "Other", Some(&h(&[true], 1080)), 5) < rank(&cfg, "Other", Some(&h(&[true], 720)), 0));
+        let rank = |group, h: Option<History>| super::rank(&cfg, "HGTV", group, h.as_ref(), true);
+        // The picture comes before the group.
+        let known = |height, fps, rate| {
+            let mut h = h(&[true, true], height);
+            h.found.iter_mut().for_each(|f| (f.fps, f.rate) = (fps, rate));
+            Some(h)
+        };
+        assert!(rank("Other", known(1080, 30, 4.0)) < rank("Hand Picked", known(720, 60, 8.0)));
+        assert!(rank("Other", known(720, 60, 4.0)) < rank("Hand Picked", known(720, 30, 4.0)));
+        assert!(rank("Other", known(1080, 30, 9.0)) < rank("Hand Picked", known(1080, 30, 4.0)));
+        // When they look about the same, the group decides.
+        assert!(rank("hand picked", known(1080, 30, 4.5)) < rank("Sports", known(1088, 30, 5.0)));
+        assert!(rank("Sports", None) < rank("Other", None));
+        // One that's known to work beats one that hasn't been checked.
+        assert!(rank("Other", Some(h(&[true], 720))) < rank("Sports", None));
+        // Working comes before everything. One old failure isn't enough to lose its place.
+        assert!(rank("Hand Picked", Some(h(&[false], 0))) < rank("Other", None));
+        assert!(rank("Hand Picked", Some(h(&[false, false, true], 1080))) > rank("Other", None));
+        // So does working steadily.
+        let often = Some(h(&[true, false, true, true, false], 1080));
+        assert!(rank("Hand Picked", often) > rank("Other", Some(h(&[true], 720))));
+        let mut slow = known(1080, 30, 9.0);
+        slow.as_mut().unwrap().found.iter_mut().for_each(|f| f.speed = Some(0.7));
+        assert!(rank("Hand Picked", slow) > rank("Other", known(720, 30, 3.0)));
+        // 4K is last of the ones that work, even if its name doesn't say so.
+        assert!(rank("Hand Picked", known(2160, 60, 20.0)) > rank("Other", known(720, 30, 3.0)));
+        assert!(rank("Hand Picked", known(2160, 60, 20.0)) < rank("Other", Some(h(&[false, false], 0))));
+        // HEVC needs less video for the same picture.
+        let mut hevc = known(1080, 30, 4.0);
+        hevc.as_mut().unwrap().found.iter_mut().for_each(|f| f.hevc = true);
+        assert!(rank("Other", hevc) < rank("Other", known(1080, 30, 4.0)));
     }
 
     #[test]

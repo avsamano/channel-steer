@@ -985,3 +985,35 @@ async fn the_export_says_how_it_is_going() {
     let file = reqwest::get(format!("{}/settings/export/download", r.at)).await.unwrap().bytes().await.unwrap();
     assert!(file.starts_with(b"PK"));
 }
+
+#[tokio::test]
+async fn the_best_picture_that_works_is_used() {
+    let look = |r: &Rig, name: &str, height: u32, rate: f32| {
+        let found = json!({"at": Utc::now().timestamp(), "start": 1.5, "height": height, "fps": 60, "rate": rate, "aired": true});
+        r.app.prober.set(&id(name), serde_json::from_value(json!({"name": name, "found": [found, found]})).unwrap());
+    };
+    // An event opens the best one, and picking it again gives the next best.
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    look(&r, "ESPN", 720, 5.0);
+    look(&r, "SKY", 1080, 5.0);
+    r.text("/output/epg?games").await;
+    assert_eq!(r.app.schedule.events()[0].channels[0].1, "SKY");
+    assert_eq!(r.open(0).await, Some("SKY"));
+    r.age(30).await;
+    assert_eq!(r.open(0).await, Some("ESPN"));
+    // Working comes first.
+    r.age(600).await;
+    let failed = json!({"at": Utc::now().timestamp(), "start": null, "aired": true});
+    r.app.prober.set(&id("SKY"), serde_json::from_value(json!({"name": "SKY", "found": [failed]})).unwrap());
+    assert_eq!(r.open(0).await, Some("ESPN"));
+
+    // Steering joins the best of the ones already playing, even if another has more viewers.
+    for (espn, tsn, want) in [((720, 5.0), (1080, 5.0), "TSN"), ((1080, 9.0), (1080, 3.0), "ESPN")] {
+        let r = Rig::new(&[("CONFIDENCE", "likely")]).await;
+        look(&r, "ESPN", espn.0, espn.1);
+        look(&r, "TSN", tsn.0, tsn.1);
+        let (a, b) = if want == "TSN" { (3, 1) } else { (1, 3) };
+        r.playing(&[("ESPN", "active", a, "Jellyfin"), ("TSN", "active", b, "Jellyfin")]);
+        assert_eq!(r.tune("SKY").await, want);
+    }
+}

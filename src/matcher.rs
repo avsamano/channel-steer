@@ -451,7 +451,11 @@ pub fn is_main_feed(item: &Listing) -> bool {
 }
 
 pub fn is_uhd(item: &Listing) -> bool {
-    UHD.is_match(&norm(&item.channel))
+    named_uhd(&item.channel)
+}
+
+pub fn named_uhd(channel: &str) -> bool {
+    UHD.is_match(&norm(channel))
 }
 
 pub fn is_backup(item: &Listing) -> bool {

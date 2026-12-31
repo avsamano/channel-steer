@@ -4,10 +4,10 @@ Most of the time, some of your provider's streams aren't being used. channel-ste
 
 The results help elsewhere:
 
-- [Event channels](events.md) open the channel most likely to work
+- [Event channels](events.md) open the channel that works and has the best picture
 - [Combined copies](copies.md) open the best one
 - [Dead channels](channels.md#hiding-dead-channels) can be hidden
-- Steering stops using a match that the picture keeps disproving
+- Steering joins the best-looking stream when several match, and stops using a match that the picture keeps disproving
 
 ## Turning It On
 
