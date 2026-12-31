@@ -617,11 +617,11 @@ async fn a_guide_update_during_a_scan_only_costs_that_channel() {
 async fn every_page_has_a_way_to_the_others() {
     let r = Rig::new(&[]).await;
     let menu = |page: &str| {
-        for to in ["/", "/on-now", "/events", "/channels", "/guide", "/why"] {
+        for to in ["/", "/on-now", "/events", "/channels", "/guide", "/why", "/export"] {
             assert!(page.contains(&format!("<a href=\"{to}\"")), "{to} is missing from {page}");
         }
     };
-    for path in ["/", "/on-now", "/events?games", "/channels", "/guide", "/why", "/nowhere"] {
+    for path in ["/", "/on-now", "/events?games", "/channels", "/guide", "/why", "/export", "/nowhere"] {
         menu(&r.text(path).await);
     }
     // Errors too, since that's where someone would be stuck.
@@ -631,6 +631,38 @@ async fn every_page_has_a_way_to_the_others() {
         menu(&page);
         assert!(page.contains("Try again"), "{page}");
     }
+}
+
+#[tokio::test]
+async fn the_export_has_everything_but_secrets() {
+    let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("LOCAL_ZIP", "99999"), ("EVENT_CHANNELS", "2")]).await;
+    r.tune("SKY").await;
+    let read = || async {
+        let res = reqwest::get(format!("{}/export/download", r.at)).await.unwrap();
+        assert!(res.headers()["content-disposition"].to_str().unwrap().ends_with(".zip\""));
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(res.bytes().await.unwrap().to_vec())).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).unwrap();
+            let (name, mut text) = (f.name().unwrap().to_string(), String::new());
+            std::io::Read::read_to_string(&mut f, &mut text).unwrap();
+            assert!(!text.contains("127.0.0.1") && !text.contains("99999"), "{name}: {text}");
+            files.insert(name, text);
+        }
+        files
+    };
+    let files = read().await;
+    let json = |name: &str| serde_json::from_str::<Value>(&files[name]).unwrap();
+    assert!(json("channels.json").as_array().unwrap().iter().any(|c| c["name"] == "ESPN"));
+    assert!(json("now.json").as_array().unwrap().iter().any(|c| c["title"] == "House Hunters"));
+    assert_eq!(json("summary.json")["settings"]["EVENT_CHANNELS"], 2);
+    assert!(files["data/decisions.jsonl"].contains(&id("SKY")));
+    assert!(files["pages/on-now.html"].contains("The Same") && files.contains_key("pages/checks.html"));
+    // It still helps when Dispatcharr is down, and says what's missing.
+    r.fake.lock().unwrap().broken = true;
+    let files = read().await;
+    let summary: Value = serde_json::from_str(&files["summary.json"]).unwrap();
+    assert!(!summary["problems"].as_array().unwrap().is_empty() && files.contains_key("data/decisions.jsonl"));
 }
 
 const JELLYFIN: &str = "Jellyfin-Server/12.4.0";

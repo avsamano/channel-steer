@@ -5,6 +5,7 @@ use crate::config::{Close, Config, Mode};
 use crate::copies::{self, Finder, Picture, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
 use crate::events::{self, Event, Schedule};
+use crate::export;
 use crate::guide::{self, Finished, ROWS, Repairer, Summary};
 use crate::listing::{Listing, norm};
 use crate::locals::{self, Locals, Lookup, Station};
@@ -93,21 +94,64 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         }
     } else {
         match path.as_str() {
-            "/" => Html(home(&app)).into_response(),
-            "/on-now" => on_now(&app).await,
-            "/events" => events_page(&app).await,
-            "/channels" => channels_page(&app).await,
-            "/guide" => guide_page(&app).await,
-            "/streams" => Html(streams_page(&app).await).into_response(),
-            "/copies" => copies_page(&app).await,
-            "/checks" => Html(checks_page(&app)).into_response(),
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
-            _ => problem("", "Not Found", StatusCode::NOT_FOUND, "There's no page here"),
+            "/export/download" if req.method() == Method::GET => download(&app).await,
+            other => match show(&app, other).await {
+                Some(page) => page,
+                None => problem("", "Not Found", StatusCode::NOT_FOUND, "There's no page here"),
+            },
         }
     };
     res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     res
+}
+
+/// One of the pages in the menu that needs nothing but its address.
+pub(crate) async fn show(app: &App, path: &str) -> Option<Response> {
+    Some(match path {
+        "/" => Html(home(app)).into_response(),
+        "/on-now" => on_now(app).await,
+        "/events" => events_page(app).await,
+        "/channels" => channels_page(app).await,
+        "/guide" => guide_page(app).await,
+        "/streams" => Html(streams_page(app).await).into_response(),
+        "/copies" => copies_page(app).await,
+        "/checks" => Html(checks_page(app)).into_response(),
+        "/export" => Html(export_page()).into_response(),
+        _ => return None,
+    })
+}
+
+fn export_page() -> String {
+    page(
+        "/export",
+        "Export",
+        "<p>Puts everything channel-steer knows into one ZIP file, so someone can look into a problem or review the results.</p>\
+         <p><a href=\"/export/download\" download>Download the Export</a></p>\
+         <p>It reads the whole guide first, so the download can take a minute or two to start.</p>\
+         <h2>What's in It</h2><ul><li>Every page in the menu\
+         <li>Every channel, with its group, number, and what's on now<li>All check results, decisions, and streams, not only the latest\
+         <li>Your settings and the latest log lines</ul>\
+         <h2>What's Left Out</h2><p>API keys, web and network addresses, and your ZIP code. Provider logins are numbered instead of named.</p>\
+         <p>It still has your channel and group names, your local stations, and what was watched. Only give it to someone you trust with that.</p>",
+    )
+}
+
+async fn download(app: &App) -> Response {
+    match export::make(app).await {
+        Ok(file) => {
+            let name =
+                chrono::Local::now().format("attachment; filename=\"channel-steer-%Y-%m-%d-%H%M.zip\"").to_string();
+            let kind = "application/zip".to_string();
+            ([(header::CONTENT_TYPE, kind), (header::CONTENT_DISPOSITION, name)], file).into_response()
+        }
+        Err(e) => {
+            log::error!("couldn't make the export: {e}");
+            let what = format!("Couldn't make the export: {e}");
+            problem("/export", "Export", StatusCode::INTERNAL_SERVER_ERROR, &what)
+        }
+    }
 }
 
 /// Pass Dispatcharr's tuner files through with their addresses changed to ours.
@@ -206,14 +250,19 @@ fn shown(channels: &[Channel]) -> Vec<events::Row> {
     channels.iter().filter(|c| !c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone())).collect()
 }
 
+/// The lineup in the order Jellyfin gets it, with the hidden channels marked.
+pub(crate) async fn ordered(app: &App, rows: &[events::Row]) -> Vec<Channel> {
+    if app.cfg.changes_lineup() {
+        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), rows)
+    } else {
+        order::unchanged(rows)
+    }
+}
+
 /// Every channel Jellyfin may know, with the number it has there.
 pub async fn known_channels(app: &App) -> Result<Vec<events::Row>, String> {
     let rows = app.api.numbered().await?;
-    let channels = if app.cfg.changes_lineup() {
-        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), &rows)
-    } else {
-        order::unchanged(&rows)
-    };
+    let channels = ordered(app, &rows).await;
     let slots = events::numbers(&app.cfg, &shown(&channels)).into_iter().enumerate();
     let slots = slots.map(|(i, n)| (n.unwrap_or_default(), events::channel_id(i), events::channel_name(i)));
     // The ones it sees go last, because a hidden channel's number may belong to one of them now.
@@ -226,11 +275,7 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
     let Some(guide) = app.api.guide_updated().await? else { return Ok(None) };
     let rows = app.api.numbered().await?;
     let cfg = &app.cfg;
-    let channels = if cfg.changes_lineup() {
-        app.order.apply(cfg, locals(app).await.0.as_ref(), &rows)
-    } else {
-        order::unchanged(&rows)
-    };
+    let channels = ordered(app, &rows).await;
     let settings = (env!("CARGO_PKG_VERSION"), cfg.event_channels, &cfg.event_first_number, cfg.list_once);
     Ok(Some(Made {
         settings: refresh::hash((settings, &cfg.favorite_teams, &cfg.never, &cfg.public, &cfg.lineup_path)),
@@ -242,11 +287,7 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
 /// The channels Jellyfin can see, without dividers and games that aren't on.
 pub async fn worth_checking(app: &App) -> Result<Vec<Target>, String> {
     let rows = app.api.numbered().await?;
-    let channels = if app.cfg.changes_lineup() {
-        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), &rows)
-    } else {
-        order::unchanged(&rows)
-    };
+    let channels = ordered(app, &rows).await;
     Ok(channels
         .into_iter()
         .filter(|c| !c.hidden && !order::is_empty(&c.name))
@@ -600,7 +641,7 @@ fn local_table(cfg: &Config, locals: &Locals, channels: &[Channel]) -> String {
     )
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -631,7 +672,7 @@ fn evidence(i: &Listing) -> String {
 }
 
 /// Every page, in the order of the menu.
-const PAGES: &[(&str, &str)] = &[
+pub(crate) const PAGES: &[(&str, &str)] = &[
     ("/", "Decisions"),
     ("/on-now", "On Now"),
     ("/events", "Live Events"),
@@ -641,6 +682,7 @@ const PAGES: &[(&str, &str)] = &[
     ("/checks", "Checks"),
     ("/copies", "Copies"),
     ("/why", "Compare"),
+    ("/export", "Export"),
 ];
 
 fn page(path: &str, title: &str, body: &str) -> String {

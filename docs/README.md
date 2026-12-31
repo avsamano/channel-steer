@@ -12,5 +12,6 @@ channel-steer sends people watching the same thing in Jellyfin on different chan
 | [Abandoned Streams](streams.md) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
 | [Channel Checks](checks.md) | Using idle streams to learn which channels work |
 | [Copies](copies.md) | Finding several versions of one channel, and which is best |
+| [Export](export.md) | One file with everything channel-steer knows, for getting help |
 | [How Matching Works](matching.md) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](video-check.md) | Confirming uncertain matches by comparing the video and sound |

@@ -1,0 +1,30 @@
+# Export
+
+The page at `http://my-server:9292/export` puts everything channel-steer knows into one ZIP file. Use it to share your results, or to get help with a problem.
+
+It reads the whole guide first, so the download can take a minute or two to start.
+
+## What's in It
+
+| File | What it has |
+| --- | --- |
+| `summary.json` | The version, your settings, how many streams are in use, and anything that couldn't be read |
+| `channels.json` | Every channel, with its group, section, and number, and whether it's hidden |
+| `now.json` | What the guide says each channel is showing |
+| `copies.json` | The channels that look like [copies](copies.md), and how many days they've matched |
+| `log.txt` | The latest 2,000 log lines since channel-steer started |
+| `data/` | The files channel-steer saves, with every decision, stream, and [channel check](checks.md) it still has |
+| `pages/` | The pages in the menu, except Compare. Open them in a browser |
+
+If Dispatcharr doesn't answer, you still get the rest. `summary.json` says what's missing.
+
+## What's Left Out
+
+- API keys
+- Web and network addresses
+- Your ZIP code
+- The names of your provider logins. They're numbered instead, in Dispatcharr's order
+
+It still has your channel and group names, your local stations, and what was watched and when. The local stations show which area you live in. Only give it to someone you trust with that, and don't attach it to a public issue.
+
+The file is made while it downloads. No copy is kept in `/data`.

@@ -10,6 +10,7 @@ pub mod config;
 pub mod copies;
 pub mod dispatcharr;
 pub mod events;
+pub mod export;
 pub mod fingerprint;
 pub mod guide;
 pub mod jellyfin;

@@ -19,7 +19,9 @@ impl log::Log for Logger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            println!("{} {} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), r.level(), r.args());
+            let line = format!("{} {} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), r.level(), r.args());
+            channel_steer::export::note(&line);
+            println!("{line}");
         }
     }
     fn flush(&self) {}
