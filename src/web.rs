@@ -131,10 +131,10 @@ fn export_page() -> String {
          <p><a href=\"/export/download\" download>Download the Export</a></p>\
          <p>It reads the whole guide first, so the download can take a minute or two to start.</p>\
          <h2>What's in It</h2><ul><li>Every page in the menu\
-         <li>Every channel, with its group, number, and what's on now<li>All check results, decisions, and streams, not only the latest\
+         <li>Every channel, with its group, number, and guide source<li>Two days of the guide, as Dispatcharr sends it<li>All check results, decisions, and streams, not only the latest\
          <li>Your settings and the latest log lines</ul>\
          <h2>What's Left Out</h2><p>API keys, web and network addresses, and your ZIP code. Provider logins are numbered instead of named.</p>\
-         <p>It still has your channel and group names, your local stations, and what was watched. Only give it to someone you trust with that.</p>",
+         <p>It still has your channel, group, and guide source names, your local stations, and what was watched. Only give it to someone you trust with that.</p>",
     )
 }
 

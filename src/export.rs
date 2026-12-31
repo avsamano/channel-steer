@@ -2,6 +2,8 @@
 //! It's made while it's downloaded and never saved. Keys and addresses are left out.
 
 use crate::config::Config;
+use crate::dispatcharr::root;
+use crate::guide::{self, attribute, find, time};
 use crate::order::{self, SECTIONS};
 use crate::web::{self, App};
 use chrono::{DateTime, Local, Utc};
@@ -15,6 +17,11 @@ use zip::write::SimpleFileOptions;
 /// Log lines kept in memory, and the most characters of each.
 const LINES: usize = 2000;
 const LONGEST: usize = 500;
+
+/// How much of the guide to include, in hours from now.
+const GUIDE: (i64, i64) = (-3, 48);
+/// Stop adding to the guide when the file is this big, so it stays small enough to send.
+const BIGGEST: u64 = 20_000_000;
 
 /// Everything saved in the data folder.
 const SAVED: &[&str] = &[
@@ -33,15 +40,17 @@ const SAVED: &[&str] = &[
 
 const README: &str = "Everything channel-steer knew when this was made.\n\n\
 summary.json   The version, settings, and anything that couldn't be read\n\
-channels.json  Every channel, with its group, section, and number\n\
+channels.json  Every channel, with its group, section, number, and guide source\n\
+sources.json   The guide sources in Dispatcharr\n\
+guide.xml      The guide from Dispatcharr before any changes, for the next 2 days\n\
 now.json       What the guide says each channel is showing\n\
 copies.json    Channels that look like copies of each other\n\
 log.txt        The latest log lines\n\
 data/          The files channel-steer saves\n\
 pages/         Its pages. Open them in a browser\n\n\
 API keys, web and network addresses, and your ZIP code are left out. Provider logins are\n\
-numbered instead of named, in Dispatcharr's order. Your channel and group names, local\n\
-stations, and what was watched are still here, so don't post this publicly.\n";
+numbered instead of named, in Dispatcharr's order. Your channel, group, and guide source\n\
+names, local stations, and what was watched are still here, so don't post this publicly.\n";
 
 static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static STARTED: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
@@ -211,12 +220,16 @@ impl Problems {
     }
 }
 
-async fn channels(app: &App, groups: HashMap<String, String>) -> Result<Value, String> {
+async fn channels(
+    app: &App,
+    groups: HashMap<String, String>,
+    guides: &HashMap<String, Value>,
+) -> Result<Value, String> {
     let rows = app.api.numbered().await?;
     let channels = web::ordered(app, &rows).await;
     let row = |c: &order::Channel| {
         json!({
-            "id": c.id, "name": c.name, "group": groups.get(&c.id), "dispatcharr_number": c.old,
+            "id": c.id, "name": c.name, "group": groups.get(&c.id), "guide": guides.get(&c.id), "dispatcharr_number": c.old,
             "number": c.number, "hidden": c.hidden, "other_city": c.away,
             "section": c.section.map(|s| SECTIONS[s].name),
         })
@@ -258,10 +271,17 @@ pub async fn make(app: &App) -> Result<Vec<u8>, String> {
     let mut problems = Problems(vec![]);
     let logins = problems.or_default("provider logins", app.api.logins().await);
     let groups = problems.or_default("channel groups", app.api.groups().await);
+    let guides = problems.or_default("guide sources", app.api.guide_sources().await);
     let limit = app.api.stream_limit().await.map_err(|e| problems.0.push(format!("stream limit: {e}"))).ok();
+    // The guide is the only big part, so it goes straight in.
+    let mut out = zip::ZipWriter::new(Cursor::new(vec![]));
+    if let Err(e) = add_guide(app, &Cleaner::new(&app.cfg, &logins, &[]), &mut out).await {
+        problems.0.push(format!("guide.xml: {e}"));
+    }
     let mut files: Vec<(String, String)> = vec![("README.txt".into(), README.into())];
+    files.push(("sources.json".into(), Value::Array(guides.sources).to_string()));
     for (name, got) in [
-        ("channels.json", channels(app, groups).await),
+        ("channels.json", channels(app, groups, &guides.channels).await),
         ("now.json", now(app).await),
         ("copies.json", copies(app).await),
     ] {
@@ -301,11 +321,83 @@ pub async fn make(app: &App) -> Result<Vec<u8>, String> {
     files.push(("summary.json".into(), serde_json::to_string_pretty(&summary).unwrap_or_default()));
     files.push(("log.txt".into(), LOG.lock().unwrap().iter().map(|l| format!("{l}\n")).collect()));
     let cleaner = Cleaner::new(&app.cfg, &logins, &files);
-    tokio::task::spawn_blocking(move || pack(&cleaner, files)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || pack(out, &cleaner, files)).await.map_err(|e| e.to_string())?
 }
 
-fn pack(cleaner: &Cleaner, files: Vec<(String, String)>) -> Result<Vec<u8>, String> {
-    let mut out = zip::ZipWriter::new(Cursor::new(vec![]));
+/// Picks the listings in a window of time out of a guide as it arrives.
+struct Window {
+    from: i64,
+    to: i64,
+    held: Vec<u8>,
+    searched: usize,
+}
+
+impl Window {
+    fn new(now: i64) -> Self {
+        Self { from: now + GUIDE.0 * 3600, to: now + GUIDE.1 * 3600, held: vec![], searched: 0 }
+    }
+
+    fn push(&mut self, piece: &[u8]) -> String {
+        const END: &[u8] = b"</programme>";
+        self.held.extend_from_slice(piece);
+        let (mut out, mut done, mut from) = (String::new(), 0, self.searched);
+        while let Some(at) = find(&self.held[from..], END) {
+            let end = from + at + END.len();
+            let block = String::from_utf8_lossy(&self.held[done..end]);
+            // The channels come before the first listing.
+            let start = block.find("<programme").unwrap_or(0);
+            out += &block[..start];
+            let show = &block[start..];
+            let at = |key: &str| time(attribute(show, key)).map(|t| t.timestamp());
+            if at("start").is_none_or(|t| t < self.to) && at("stop").is_none_or(|t| t > self.from) {
+                out += show;
+            }
+            (done, from) = (end, end);
+        }
+        self.held.drain(..done);
+        self.searched = self.held.len().saturating_sub(END.len());
+        out
+    }
+}
+
+async fn add_guide(app: &App, cleaner: &Cleaner, out: &mut Archive) -> Result<(), String> {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<icon\b[^>]*/>|\s*\n\s*").unwrap());
+    let mut from = app.api.guide(&guide::path_for(&app.cfg.lineup_path)).await?;
+    out.start_file("guide.xml", SimpleFileOptions::default()).map_err(|e| e.to_string())?;
+    let mut window = Window::new(Utc::now().timestamp());
+    let mut text = String::new();
+    let mut result = Ok(());
+    loop {
+        let piece = match from.chunk().await {
+            Ok(piece) => piece,
+            Err(e) => {
+                result = Err(format!("it was cut off: {}", root(&e)));
+                None
+            }
+        };
+        let ended = piece.is_none();
+        text += &window.push(&piece.unwrap_or_default());
+        // In bigger pieces, so an address or key can't be split between two.
+        if ended || text.len() > 1_000_000 && text.ends_with("</programme>") {
+            let clean = cleaner.clean("guide.xml", &NOISE.replace_all(&text, "\n"));
+            out.write_all(clean.as_bytes()).map_err(|e| e.to_string())?;
+            text.clear();
+        }
+        if ended {
+            break;
+        }
+        if out.get_ref().is_none_or(|c| c.position() > BIGGEST) {
+            result = Err("only part of it fits".into());
+            break;
+        }
+    }
+    out.write_all(b"\n</tv>\n").map_err(|e| e.to_string())?;
+    result
+}
+
+type Archive = zip::ZipWriter<Cursor<Vec<u8>>>;
+
+fn pack(mut out: Archive, cleaner: &Cleaner, files: Vec<(String, String)>) -> Result<Vec<u8>, String> {
     for (name, text) in files {
         out.start_file(&*name, SimpleFileOptions::default()).map_err(|e| e.to_string())?;
         out.write_all(cleaner.clean(&name, &text).as_bytes()).map_err(|e| e.to_string())?;
@@ -340,6 +432,28 @@ mod tests {
         assert_eq!(c.clean("pages/checks.html", "<td>Pat &amp; Co<td>5"), "<td>Login 3<td>5");
         let s = settings(&cfg).to_string();
         assert!(!s.contains("secret") && !s.contains("my-server") && !s.contains("12345"), "{s}");
+    }
+
+    #[test]
+    fn only_listings_near_now_are_kept() {
+        let now = Utc::now();
+        let show = |name: &str, from: i64, to: i64| {
+            let at = |h| (now + chrono::Duration::hours(h)).format("%Y%m%d%H%M%S +0000");
+            format!(
+                "<programme start=\"{}\" stop=\"{}\" channel=\"1\"><title>{name}</title></programme>\n",
+                at(from),
+                at(to)
+            )
+        };
+        let shows = show("Old", -9, -8) + &show("Now", -1, 1) + &show("Tomorrow", 24, 25) + &show("Later", 60, 61);
+        let text = format!("<tv>\n<channel id=\"1\"><display-name>ESPN</display-name></channel>\n{shows}</tv>");
+        for size in [1, 7, 10_000] {
+            let mut w = Window::new(now.timestamp());
+            let out: String = text.as_bytes().chunks(size).map(|p| w.push(p)).collect();
+            assert!(out.starts_with("<tv>") && out.contains("ESPN"), "{out}");
+            let has = |name: &str| out.contains(&format!("<title>{name}<"));
+            assert!(!has("Old") && has("Now") && has("Tomorrow") && !has("Later"), "{out}");
+        }
     }
 
     #[test]

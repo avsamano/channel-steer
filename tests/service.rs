@@ -166,7 +166,16 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
     if path == "/api/epg/sources/" {
         let time = s.lock().unwrap().guide_time.clone();
         let status = if time.is_empty() { "parsing" } else { "success" };
-        return Json(json!([{"id": 1, "is_active": true, "status": status, "updated_at": time}])).into_response();
+        return Json(json!([{"id": 1, "name": "My Guide", "url": "http://tv/x", "password": "hush", "is_active": true, "status": status, "updated_at": time}])).into_response();
+    }
+    if path == "/api/epg/epgdata/" {
+        return Json(json!([{"id": 4, "tvg_id": "espn.us", "name": "ESPN HD", "epg_source": 1}])).into_response();
+    }
+    if path == "/api/channels/groups/" {
+        return Json(json!([{"id": 2, "name": "Sports"}])).into_response();
+    }
+    if path == "/api/channels/channels/summary/" {
+        return Json(json!([{"uuid": id("ESPN"), "channel_group_id": 2, "epg_data_id": 4}])).into_response();
     }
     if path == "/api/m3u/accounts/" {
         return Json(json!([{"id": 1, "profiles": [{"id": 9, "name": "Login 3"}]}])).into_response();
@@ -653,7 +662,15 @@ async fn the_export_has_everything_but_secrets() {
     };
     let files = read().await;
     let json = |name: &str| serde_json::from_str::<Value>(&files[name]).unwrap();
-    assert!(json("channels.json").as_array().unwrap().iter().any(|c| c["name"] == "ESPN"));
+    let channels = json("channels.json");
+    let espn = channels.as_array().unwrap().iter().find(|c| c["name"] == "ESPN").unwrap();
+    assert_eq!(
+        (&espn["group"], &espn["guide"]["source"], &espn["guide"]["id"]),
+        (&json!("Sports"), &json!("My Guide"), &json!("espn.us"))
+    );
+    assert_eq!(json("sources.json")[0]["name"], "My Guide");
+    assert!(!files["sources.json"].contains("hush"));
+    assert!(files["guide.xml"].contains("Harbor Lights") && files["guide.xml"].ends_with("</tv>\n"));
     assert!(json("now.json").as_array().unwrap().iter().any(|c| c["title"] == "House Hunters"));
     assert_eq!(json("summary.json")["settings"]["EVENT_CHANNELS"], 2);
     assert!(files["data/decisions.jsonl"].contains(&id("SKY")));

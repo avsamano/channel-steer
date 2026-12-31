@@ -65,6 +65,13 @@ pub struct Stream {
     pub unlisted: bool,
 }
 
+#[derive(Default)]
+pub struct GuideSources {
+    pub sources: Vec<Value>,
+    /// Each channel's entry, with its source, ID, and name there. Channels without a guide aren't in it.
+    pub channels: HashMap<String, Value>,
+}
+
 pub struct Dispatcharr {
     cfg: Arc<Config>,
     http: reqwest::Client,
@@ -275,6 +282,36 @@ impl Dispatcharr {
             Some((c["uuid"].as_str()?.to_lowercase(), names.get(&c["channel_group_id"].as_i64()?)?.to_string()))
         };
         Ok(channels.iter().filter_map(of).collect())
+    }
+
+    /// Where guide data comes from, and which entry each channel uses.
+    pub async fn guide_sources(&self) -> Result<GuideSources, Error> {
+        let (sources, entries, channels) = tokio::try_join!(
+            self.call("/api/epg/sources/", None),
+            self.call("/api/epg/epgdata/", None),
+            self.call("/api/channels/channels/summary/", None)
+        )?;
+        let sources = sources.as_array().ok_or("the guide source list isn't a list")?;
+        // Only these, because the rest has addresses and passwords.
+        let safe =
+            ["name", "source_type", "is_active", "priority", "status", "last_message", "updated_at", "epg_data_count"];
+        let kept = sources.iter().map(|s| safe.iter().map(|k| (k.to_string(), s[*k].clone())).collect()).collect();
+        let names: HashMap<i64, &Value> =
+            sources.iter().filter_map(|s| Some((s["id"].as_i64()?, &s["name"]))).collect();
+        let entries: HashMap<i64, &Value> = entries
+            .as_array()
+            .ok_or("the guide entry list isn't a list")?
+            .iter()
+            .filter_map(|e| Some((e["id"].as_i64()?, e)))
+            .collect();
+        let of = |c: &Value| {
+            let entry = entries.get(&c["epg_data_id"].as_i64()?)?;
+            let source = entry["epg_source"].as_i64().and_then(|id| names.get(&id));
+            let entry = json!({"source": source, "id": entry["tvg_id"], "name": entry["name"]});
+            Some((c["uuid"].as_str()?.to_lowercase(), entry))
+        };
+        let channels = channels.as_array().ok_or("the channel list isn't a list")?;
+        Ok(GuideSources { sources: kept, channels: channels.iter().filter_map(of).collect() })
     }
 
     /// Opens a channel's video, the way a player does.
