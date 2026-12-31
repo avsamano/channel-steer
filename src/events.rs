@@ -20,6 +20,8 @@ const MAX_CHANNELS: usize = 30;
 /// Games run late, and people tune in early.
 const LATE: i64 = 60;
 const EARLY: i64 = 30;
+/// How long the guide keeps listing a game after its listed end, if nothing else starts.
+const OVERTIME: i64 = 30;
 const PREFIX: &str = "00000000-e7e4-4000-8000-";
 
 /// A listing that might be a live game.
@@ -263,13 +265,36 @@ pub fn plan(
     // Favorites, then the big leagues, then whatever the most channels carry.
     found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)).then_with(|| a.3.start.cmp(&b.3.start)));
 
-    let mut placed: Vec<Event> = vec![];
+    // A game that may be in overtime. Guides stop listing it at its scheduled end, unless they
+    // were updated with a later one.
+    let over = |b: &&Event| {
+        let same = |e: &Event| e.key == b.key && (e.start - b.start).num_minutes().abs() < 240;
+        b.stop <= now
+            && now - b.stop < Duration::minutes(LATE)
+            && b.slot < slots
+            && !found.iter().any(|(_, _, _, e)| same(e))
+    };
+    let mut placed: Vec<Event> = before.iter().filter(over).cloned().collect();
     let free = |placed: &[Event], slot: usize, e: &Event| {
         !placed.iter().any(|p| p.slot == slot && p.start < e.stop && e.start < p.stop)
     };
     // Games that shouldn't lose their place to anything smaller.
-    let mut major = HashSet::new();
+    let mut major: HashSet<_> = placed.iter().map(|e| (e.key.clone(), e.start)).collect();
     let mut waiting = vec![];
+    // How badly an event would crowd its neighbors, starting with the games that matter most.
+    let crowding = |placed: &[Event], major: &HashSet<(String, DateTime<Utc>)>, slot: usize, e: &Event| {
+        let (mut big, mut small) = (0, 0);
+        for p in placed.iter().filter(|p| p.slot == slot) {
+            let (first, next) = if p.start < e.start { (p, e) } else { (e, p) };
+            let short = LATE - (next.start - first.stop).num_minutes();
+            if short > 0 && major.contains(&(first.key.clone(), first.start)) {
+                big += short;
+            } else if short > 0 {
+                small += short;
+            }
+        }
+        (big, small)
+    };
     for (favorite, pro, _, event) in found {
         if favorite || pro {
             major.insert((event.key.clone(), event.start));
@@ -280,14 +305,17 @@ pub fn plan(
             .filter(|b| b.key == event.key && gap(b) < 240 && b.slot < slots)
             .min_by_key(|b| gap(b))
             .map(|b| b.slot)
-            .filter(|s| free(&placed, *s, &event));
+            .filter(|s| free(&placed, *s, &event))
+            // Once it has started, it stays where people found it.
+            .filter(|s| event.start <= now || crowding(&placed, &major, *s, &event) == (0, 0));
         match old {
             Some(slot) => placed.push(Event { slot, ..event }),
             None => waiting.push(event),
         }
     }
     for event in waiting {
-        if let Some(slot) = (0..slots).find(|s| free(&placed, *s, &event)) {
+        let room = (0..slots).filter(|s| free(&placed, *s, &event));
+        if let Some(slot) = room.min_by_key(|s| (crowding(&placed, &major, *s, &event), *s)) {
             placed.push(Event { slot, ..event });
             continue;
         }
@@ -312,11 +340,20 @@ pub fn plan(
     placed
 }
 
+/// When a game leaves the guide: a while after its listed end, or when the next one starts.
+fn listed_until(events: &[Event], e: &Event) -> DateTime<Utc> {
+    let next = events.iter().filter(|n| n.slot == e.slot && n.start > e.start).map(|n| n.start).min();
+    let late = e.stop + Duration::minutes(OVERTIME);
+    next.map_or(late, |n| n.min(late)).max(e.stop)
+}
+
 /// What an event channel is for right now, allowing for early viewers and games that run late.
 pub fn current(events: &[Event], slot: usize, now: DateTime<Utc>) -> Option<&Event> {
     let mine = || events.iter().filter(|e| e.slot == slot);
     mine()
         .find(|e| e.start <= now && now < e.stop)
+        // The guide still lists this one, so it's what people expect.
+        .or_else(|| mine().find(|e| e.stop <= now && now < listed_until(events, e)))
         .or_else(|| {
             mine().filter(|e| e.start > now && e.start - now <= Duration::minutes(EARLY)).min_by_key(|e| e.start)
         })
@@ -361,7 +398,7 @@ pub fn xml(events: &[Event], numbers: &[Option<String>]) -> String {
             out,
             "  <programme start=\"{}\" stop=\"{}\" channel=\"{number}\">\n    <title>{}</title>\n    <desc>{}</desc>\n    <category>Sports</category>\n",
             time(e.start),
-            time(e.stop),
+            time(listed_until(events, e)),
             encode(&plain(&e.full_title())),
             encode(&plain(&about))
         );
@@ -588,7 +625,8 @@ mod tests {
         assert_eq!(on(-20), Some("Boston"));
         assert_eq!(on(-40), None);
         assert_eq!(on(100), Some("Boston"));
-        assert_eq!(on(155), Some("Toronto"));
+        assert_eq!(on(155), Some("Boston"));
+        assert_eq!(on(160), Some("Toronto"));
         assert_eq!(on(350), Some("Toronto"));
         assert_eq!(on(400), None);
     }
@@ -713,5 +751,45 @@ mod tests {
         );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].channels.len(), 2);
+    }
+
+    #[test]
+    fn games_get_room_for_overtime() {
+        let day = || {
+            vec![
+                listing("Ice", "NHL Hockey - Dallas Stars at Ottawa Senators", 0, true),
+                listing("Campus", "College Basketball - Radford at Maryland", 0, true),
+                listing("Ice", "NHL Hockey - Toronto Maple Leafs at Anaheim Ducks", 160, true),
+            ]
+        };
+        let slot = |events: &[Event], name: &str| events.iter().find(|e| e.title.contains(name)).unwrap().slot;
+        // A third channel is free, so nothing follows closely.
+        let three = planned(day(), &[], 3, &[]);
+        let used: HashSet<usize> = three.iter().map(|e| e.slot).collect();
+        assert_eq!((three.len(), used.len()), (3, 3));
+        // Without one, it follows the smaller game.
+        let two = planned(day(), &[], 2, &[]);
+        assert_eq!((slot(&two, "Dallas"), slot(&two, "Radford"), slot(&two, "Toronto")), (0, 1, 1));
+        // Listed a while longer, but not past the next game.
+        let numbers = [Some("1".to_string()), Some("2".to_string())];
+        let text = xml(&two, &numbers);
+        let until = |m: i64| text.contains(&format!("stop=\"{}\"", at(m).format("%Y%m%d%H%M%S +0000")));
+        assert!(until(180) && until(160) && !until(150), "{text}");
+    }
+
+    #[test]
+    fn a_new_guide_keeps_a_game_in_overtime() {
+        let game = |start| listing("Ice", "NHL Hockey - Dallas Stars at Ottawa Senators", start, true);
+        let mut before = planned(vec![game(0)], &[], 3, &[]);
+        before[0].slot = 2;
+        let again = |now: i64, items: Vec<Candidate>| {
+            let items = items.into_iter().filter(|c| wanted(&c.item, at(now))).collect();
+            plan(items, &lineup(&["Ice"]), &before, 3, &[], RULES, at(now))
+        };
+        assert_eq!(titles(&again(170, vec![game(0)])), [(2, "Dallas Stars at Ottawa Senators")]);
+        assert!(again(215, vec![game(0)]).is_empty());
+        // The guide moved the end, so that's the one to keep.
+        let later = again(170, vec![game(60)]);
+        assert_eq!((later.len(), later[0].slot, later[0].stop), (1, 2, at(210)));
     }
 }

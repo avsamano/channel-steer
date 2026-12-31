@@ -50,7 +50,11 @@ If nobody is watching the game yet, it opens the first channel in your lineup th
 
 If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game.
 
-An event channel opens up to 30 minutes before the game, and for an hour after it's scheduled to end, unless another game has started on it. The rest of the time it has nothing to open, and Jellyfin shows a playback error.
+An event channel opens up to 30 minutes before the game, and for an hour after it's scheduled to end.
+
+Games often run late, so each one stays in the guide for 30 minutes past its scheduled end, unless another game starts on that channel first. When there are enough event channels, games on the same one are at least an hour apart. When there aren't, the big leagues and your favorite teams get the most room. To give every game more room, raise `EVENT_CHANNELS`.
+
+The rest of the time it has nothing to open, and Jellyfin shows a playback error.
 
 ## Channel Numbers
 
