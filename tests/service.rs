@@ -237,6 +237,7 @@ impl Rig {
         let order = channel_steer::order::Order::load(&cfg);
         let locals = channel_steer::locals::Lookup::load(&cfg);
         let refresher = Arc::new(Refresher::new(cfg.clone()));
+        let finder = Arc::new(channel_steer::copies::Finder::load(&cfg));
         let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
         let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
         let app = Arc::new(App {
@@ -251,7 +252,7 @@ impl Rig {
             cleaner,
             prober: prober.clone(),
             refresher,
-            finder: Default::default(),
+            finder,
         });
         let at = serve(router(app.clone())).await;
         Self { at, fake: fake_state, steerer, app }

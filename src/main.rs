@@ -1,5 +1,6 @@
 use channel_steer::abandoned::Cleaner;
 use channel_steer::config::{Close, Config};
+use channel_steer::copies::Finder;
 use channel_steer::dispatcharr::Dispatcharr;
 use channel_steer::probe::Prober;
 use channel_steer::refresh::Refresher;
@@ -64,6 +65,7 @@ async fn main() -> ExitCode {
     let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
     let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
     let refresher = Arc::new(Refresher::new(cfg.clone()));
+    let finder = Arc::new(Finder::load(&cfg));
     let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
     let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
     tokio::spawn(self_check(api.clone(), cfg.clone(), cleaner.clone()));
@@ -93,7 +95,7 @@ async fn main() -> ExitCode {
         cleaner: cleaner.clone(),
         prober: prober.clone(),
         refresher: refresher.clone(),
-        finder: Default::default(),
+        finder: finder.clone(),
     });
     tokio::spawn(app.finder.clone().run(app.clone()));
     tokio::spawn(refresher.run(app.clone()));

@@ -843,17 +843,24 @@ async fn copies_page(app: &App) -> Response {
             };
             let tries = compared.get(&probe::pair_key(&m.id, first)).map_or(0, |c| c.misses);
             let why = match (look(&m.id), tries) {
+                _ if &m.id == first => String::new(),
                 (Picture::NotYet, 1..) => {
                     format!("Same schedule. The picture didn't match in {tries} of {} tries", probe::MISSES)
                 }
                 _ => why.to_string(),
             };
+            let days = app.finder.days(&m.id, first);
+            let why = if &m.id == first || days == 0 { why } else { format!("{why}. Matched for {days} days") };
             let found = results.get(&m.id).map(|h| &h.found).filter(|f| !f.is_empty());
             let checks = found.map_or("Not checked yet".to_string(), |f| {
                 let last = f.iter().find(|f| f.works());
                 let picture =
                     last.map_or(String::new(), |f| format!("<br><small>{}p, {:.1} Mbps</small>", f.height, f.rate));
-                format!("Worked {} of {}{picture}", f.iter().filter(|f| f.works()).count(), f.len())
+                let tries = f.iter().filter(|f| !f.off_air()).count();
+                if tries == 0 {
+                    return "Off the air".into();
+                }
+                format!("Worked {} of {tries}{picture}", f.iter().filter(|f| f.works() && !f.off_air()).count())
             });
             format!(
                 "<tr><td>{role}<td>{}<br><small>{}</small><td>{checks}<td>{why}</tr>",
@@ -876,7 +883,7 @@ async fn copies_page(app: &App) -> Response {
             count[2] += 1;
         }
     }
-    let mut body = "<p>These channels show the same programs at the same times for the next day. This is only a list. No channel is combined or hidden because of it.</p>".to_string();
+    let mut body = "<p>These channels show the same programs at the same times, for up to a week ahead. This is only a list. No channel is combined or hidden because of it.</p>".to_string();
     if app.cfg.preferred_groups.is_empty() {
         body += "<p>To have the main one come from your best group, list your groups in <code>PREFERRED_GROUPS</code>, best first.</p>";
     }
@@ -914,14 +921,13 @@ fn checks_page(app: &App) -> String {
     let running: Vec<String> = now.running.iter().map(|n| escape(n)).collect();
     let mut body = format!(
         "<meta http-equiv=refresh content=30><p>These only collect results. No channel is changed because of them.</p>\
-         <p>Checked {done} of {} channels. {} Streams other people are using: {}.</p>",
+         <p>Checked {done} of {} channels. {}</p>",
         results.len(),
         if running.is_empty() {
             "Not checking any now.".into()
         } else {
             format!("Checking now: {}.", running.join(", "))
-        },
-        now.others
+        }
     );
     let waiting: String = probe::REASONS
         .iter()
@@ -931,6 +937,19 @@ fn checks_page(app: &App) -> String {
         .collect();
     if !waiting.is_empty() {
         let _ = write!(body, "<p>Waiting, in this order:</p><ul>{waiting}</ul>");
+    }
+    let (all, keep, most) = now.math;
+    if all > 0 {
+        let whose = if app.cfg.provider_streams.is_some() {
+            "in <code>PROVIDER_STREAMS</code>"
+        } else {
+            "from Dispatcharr's tuner count"
+        };
+        let _ = write!(
+            body,
+            "<p>Streams: {all} ({whose}), minus {keep} kept free and {} other people are using, leaves {most} for checks.</p>",
+            now.others
+        );
     }
     let share = |n: usize, of: usize| (n * 100 + of / 2).checked_div(of).map_or(String::new(), |p| format!("{p}%"));
     let secs = |s: Option<f32>| s.map_or(String::new(), |s| format!("{s:.1} seconds"));
@@ -982,7 +1001,7 @@ fn checks_page(app: &App) -> String {
     }
     let mut list: Vec<(&History, &Found)> = results.values().filter_map(|h| Some((h, h.found.front()?))).collect();
     list.sort_by_cached_key(|(h, _)| {
-        let bad = h.found.iter().filter(|f| !f.works()).count() * 100 / h.found.len();
+        let bad = h.found.iter().filter(|f| !f.works() && !f.off_air()).count() * 100 / h.found.len();
         (std::cmp::Reverse(bad), h.name.to_lowercase())
     });
     let line = |(h, last): &(&History, &Found)| {
@@ -991,25 +1010,32 @@ fn checks_page(app: &App) -> String {
         } else {
             String::new()
         };
-        let worked = h.found.iter().filter(|f| f.works()).count();
+        let tries = h.found.iter().filter(|f| !f.off_air()).count();
+        let worked = h.found.iter().filter(|f| f.works() && !f.off_air()).count();
+        let worked = if tries == 0 { "Nothing on".to_string() } else { format!("{worked} of {tries}") };
         format!(
-            "<tr{}><td>{}<br><small>{}</small><td>{worked} of {}<td>{}<td>{picture}<td>{}<td><time datetime=\"{t}\">{t}</time></tr>",
-            if last.works() { "" } else { " class=hit" },
+            "<tr{}><td>{}<br><small>{}</small><td>{worked}<td>{}<td>{picture}<td>{}<td><time datetime=\"{t}\">{t}</time></tr>",
+            if last.works() || last.off_air() { "" } else { " class=hit" },
             escape(&h.name),
             escape(&h.group),
-            h.found.len(),
             secs(last.start),
             last.problems().join(", "),
             t = probe::when(last.at).to_rfc3339()
         )
     };
     let head = "<table><tr><th>Channel<th>Worked<th>Last start<th>Picture<th>Problems<th>Last check</tr>";
-    let (bad, good): (Vec<_>, Vec<_>) =
-        list.iter().partition(|(h, last)| !last.problems().is_empty() || h.found.iter().any(|f| !f.works()));
+    let (bad, good): (Vec<_>, Vec<_>) = list
+        .iter()
+        .filter(|(_, last)| !last.off_air())
+        .partition(|(h, last)| !last.problems().is_empty() || h.found.iter().any(|f| !f.works() && !f.off_air()));
+    let off: Vec<_> = list.iter().filter(|(_, last)| last.off_air()).collect();
     let rows = |of: Vec<&(&History, &Found)>| of.into_iter().map(line).collect::<String>();
     let _ = write!(body, "<h2>Problems <small>({})</small></h2>", bad.len());
     body += "<p>One failure doesn't mean much. Look for channels that fail again and again.</p>";
     let _ = write!(body, "{head}{}</table>", rows(bad));
+    let _ = write!(body, "<h2>Off the Air <small>({})</small></h2>", off.len());
+    body += "<p>Nothing to see, but the guide has nothing on either, like a team's channel with no game. These don't count as failures.</p>";
+    let _ = write!(body, "{head}{}</table>", rows(off));
     let _ = write!(body, "<h2>No Problems <small>({})</small></h2>{head}{}</table>", good.len(), rows(good));
     body += "<script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>";
     page("/checks", "Checks", &body)

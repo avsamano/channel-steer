@@ -24,11 +24,12 @@ Within each group, channels that haven't been checked go first, and then the old
 
 ## Staying Out of the Way
 
-- At least one stream is always left free. To leave more, raise `CHECK_KEEP_FREE`.
+- At least one stream is always left free, and the rest are used. With 4 streams and nobody watching, that's 3 checks at once. To leave more free, raise `CHECK_KEEP_FREE`.
+- If `VERIFY` is `true`, one more is left free while someone is watching, since the video check may need it.
 - When someone picks a channel, a check stops right away to give its stream back, and no new ones start for a few seconds.
 - If Dispatcharr stops answering, all checks stop.
 
-The number of streams comes from Dispatcharr's tuner count. If your provider allows fewer, set `PROVIDER_STREAMS` to the real limit.
+The number of streams comes from Dispatcharr's tuner count. If your provider allows fewer, set `PROVIDER_STREAMS` to the real limit. The page shows how it got to its number.
 
 ## What It Looks For
 
@@ -42,7 +43,15 @@ The number of streams comes from Dispatcharr's tuner count. If your provider all
 | Picture doesn't move | The same picture the whole time, like a "no event" card |
 | No sound | Silent, or no sound at all |
 
-One failure doesn't mean much. A login may have been busy, or the channel may only be on at certain times. A channel that failed is tried again after an hour. Look for ones that fail again and again.
+One failure doesn't mean much, since a login may have been busy. A channel that failed is tried again after an hour. Look for ones that fail again and again.
+
+## Channels That Aren't Always On
+
+A team's channel can be blank, or have no signal at all, until its next game. That can last a whole off-season. When a channel shows nothing, channel-steer looks at what the guide has on. It only counts as a failure if a real program should have been on. With an empty guide, a title like No Game Today, only the channel's name, or one listing longer than 8 hours, it goes under Off the Air instead. It's tried again every hour, or every 15 minutes around a game.
+
+If the guide lists normal programs on a channel that's really off the air, it still counts as a failure. If Dispatcharr can't say what's on, the result is shown, but it isn't held against the channel when picking the main [copy](copies.md).
+
+## Comparing Groups and Logins
 
 The page also compares your channel groups and your provider logins, so you can see whether one works better than the others.
 

@@ -8,6 +8,9 @@
 use crate::config::Config;
 use crate::copies::{Finder, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, Error, Stream};
+use crate::listing::{Listing, norm};
+use crate::matcher::nothing_on;
+use crate::order::is_empty;
 use crate::quiet::Quiet;
 use crate::verify::Checker;
 use crate::web::App;
@@ -87,6 +90,9 @@ pub struct Found {
     pub still: bool,
     #[serde(default)]
     pub silent: bool,
+    /// Whether the guide had a real program on. Only looked up when something seems wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aired: Option<bool>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -98,8 +104,21 @@ impl Found {
         self.start.is_some() && self.height > 0
     }
 
+    /// It should have worked. A team's channel with no game today, or no season, didn't fail.
+    pub fn failed(&self) -> bool {
+        !self.works() && self.aired == Some(true)
+    }
+
+    /// Nothing to see, but the guide has nothing on either.
+    pub fn off_air(&self) -> bool {
+        self.aired == Some(false) && (!self.works() || self.black || self.still)
+    }
+
     /// Everything wrong with it, in words.
     pub fn problems(&self) -> Vec<&'static str> {
+        if self.off_air() {
+            return vec![];
+        }
         if self.start.is_none() {
             return vec!["No video"];
         }
@@ -131,7 +150,7 @@ pub struct History {
 impl History {
     fn due(&self, now: i64, again: (i64, i64)) -> bool {
         let Some(last) = self.found.front() else { return true };
-        now - last.at >= if last.works() { again.0 } else { again.1 }
+        now - last.at >= if last.works() && !last.off_air() { again.0 } else { again.1 }
     }
 }
 
@@ -342,6 +361,8 @@ struct State {
     recent: VecDeque<String>,
     /// Pairs from steering that haven't been compared.
     doubts: Vec<(String, String, Instant)>,
+    /// All streams, the ones kept free, and the most that checks may use.
+    math: (i64, i64, usize),
     /// How many are due for each reason.
     waiting: [usize; REASONS.len()],
     quiet_until: Option<Instant>,
@@ -370,6 +391,8 @@ pub struct Progress {
     pub running: Vec<String>,
     pub others: usize,
     pub waiting: [usize; REASONS.len()],
+    /// All streams, the ones kept free, and the most that checks may use.
+    pub math: (i64, i64, usize),
 }
 
 impl State {
@@ -430,7 +453,7 @@ impl Prober {
         let mut running: Vec<String> =
             state.running.values().map(|r| r.ids.iter().map(name).collect::<Vec<_>>().join(" with ")).collect();
         running.sort();
-        Progress { running, others: state.using, waiting: state.waiting }
+        Progress { running, others: state.using, waiting: state.waiting, math: state.math }
     }
 
     fn save(&self) {
@@ -506,8 +529,6 @@ impl Prober {
     /// Keeps the number of checks right. Says how many more streams they could use, and the most.
     async fn balance(&self) -> Result<(usize, usize), Error> {
         let limit = self.api.stream_limit().await?;
-        // The video check needs one of its own when it's on.
-        let keep = self.cfg.check_keep_free.max(1) + i64::from(self.cfg.verify);
         let (streams, others, ours) = self.api.streams().await?;
         let mut state = self.state.lock().unwrap();
         // A check that just opened isn't a viewer.
@@ -518,7 +539,10 @@ impl Prober {
                 r.login = self.api.login_name(s.login_id);
             }
         }
+        // The video check needs one of its own, but it only works while someone is watching.
+        let keep = self.cfg.check_keep_free.max(1) + i64::from(self.cfg.verify && others > 0);
         let most = allowed(limit, keep, others);
+        state.math = (limit, keep, most);
         let stopped = Self::cut(&mut state, most, "");
         if stopped > 0 {
             log::debug!("checks: stopped {stopped} to keep a stream free");
@@ -666,8 +690,21 @@ impl Prober {
         out
     }
 
+    /// Whether the guide has a real program on. None if Dispatcharr didn't say.
+    async fn aired(&self, id: &str) -> Option<bool> {
+        let name = self.api.name(id).unwrap_or_default();
+        let found = self.api.listings(&[(id.to_string(), name)]).await.ok()?;
+        Some(has_program(&found.first()?.1))
+    }
+
     async fn compare(self: Arc<Self>, a: String, b: String, steered: bool) {
-        let score = self.checker.compare_live(&a, &b, "checks").await;
+        // Two channels with nothing on can show the same filler.
+        let (x, y) = tokio::join!(self.aired(&a), self.aired(&b));
+        let score = if x == Some(true) && y == Some(true) {
+            self.checker.compare_live(&a, &b, "checks").await
+        } else {
+            Err("nothing is on".into())
+        };
         self.state.lock().unwrap().running.remove(&a);
         let mut all = self.compared.lock().unwrap();
         let c = all.entry(pair_key(&a, &b)).or_default();
@@ -711,7 +748,9 @@ impl Prober {
         };
         match found {
             Ok(found) => {
-                let found = Found { at: Utc::now().timestamp(), login, ..found };
+                let bad = !found.works() || found.black || found.still || found.silent;
+                let aired = if bad { self.aired(&id).await } else { None };
+                let found = Found { at: Utc::now().timestamp(), login, aired, ..found };
                 let mut results = self.results.lock().unwrap();
                 let h = results.entry(id.clone()).or_default();
                 log::debug!("checks: {}: {:?}", h.name, found);
@@ -796,6 +835,21 @@ impl Prober {
     }
 }
 
+/// True for a real program, not a gap, "No game today", or the channel's own name all day.
+fn has_program(item: &Listing) -> bool {
+    let title = norm(&item.title);
+    !title.is_empty()
+        && item.start.is_some()
+        && title != norm(&item.channel)
+        && !matches!(
+            title.as_str(),
+            "off air" | "offline" | "to be announced" | "tba" | "no program" | "no information"
+        )
+        && !nothing_on(item)
+        && !is_empty(&item.title)
+        && item.minutes().is_none_or(|m| m <= 8 * 60)
+}
+
 /// One line of a summary table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tally {
@@ -810,7 +864,7 @@ pub struct Tally {
 }
 
 fn tally<'a>(name: &str, found: impl Iterator<Item = &'a Found>, channels: usize) -> Tally {
-    let found: Vec<&Found> = found.collect();
+    let found: Vec<&Found> = found.filter(|f| !f.off_air()).collect();
     let mut starts: Vec<f32> = found.iter().filter_map(|f| f.start).collect();
     starts.sort_by(f32::total_cmp);
     Tally {
@@ -1004,5 +1058,28 @@ mod tests {
         let hit = Compared { hits: 1, ..Default::default() };
         p.compared.lock().unwrap().insert(pair_key("b", "a"), hit);
         assert_eq!(p.next(&wanted, 3, 3), [one("new"), one("old")]);
+    }
+
+    #[test]
+    fn nothing_on_is_not_a_failure() {
+        let item = |channel: &str, title: &str, hours: i64| {
+            let start = Utc::now();
+            let p = serde_json::json!({"id": 1, "title": title, "start_time": start.to_rfc3339(),
+                "end_time": (start + chrono::Duration::hours(hours)).to_rfc3339()});
+            Listing::new(channel, &p)
+        };
+        assert!(has_program(&item("Harbor Hawks TV", "Hawks at Bears", 3)));
+        assert!(!has_program(&item("Harbor Hawks TV", "No Game Today", 3)));
+        assert!(!has_program(&item("Harbor Hawks TV", "Harbor Hawks TV", 3)));
+        assert!(!has_program(&item("Harbor Hawks TV", "Hawks Hockey", 24)));
+        assert!(!has_program(&Listing::new("Harbor Hawks TV", &serde_json::Value::Null)));
+        let dark = |aired| Found { aired, ..Default::default() };
+        assert!(dark(Some(true)).failed() && !dark(Some(false)).failed() && !dark(None).failed());
+        assert!(dark(Some(false)).problems().is_empty());
+        let card = Found { start: Some(1.0), height: 720, still: true, aired: Some(false), ..Default::default() };
+        assert!(card.off_air() && card.problems().is_empty());
+        // They don't count against a group or a login either.
+        let h = History { found: [dark(Some(false)), dark(Some(true))].into(), ..Default::default() };
+        assert_eq!(tallies(&HashMap::from([("a".to_string(), h)])).0[0].checks, 1);
     }
 }

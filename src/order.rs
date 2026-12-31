@@ -121,7 +121,7 @@ pub const SECTIONS: &[Section] = &[
 ];
 pub const NOT_SORTED: usize = SECTIONS.len() - 1;
 const LOCALS: usize = 0;
-const REGIONAL: usize = 8;
+pub const REGIONAL: usize = 8;
 
 /// A name, whether it has to match completely, its section, and its place there.
 type Known = HashMap<&'static str, (bool, usize, usize)>;

@@ -99,6 +99,7 @@ Most setups only need the first two settings above. [Settings](settings.md) list
 | The stream log in `/data` | About 2 MB, in two files |
 | The channel checks in `/data` | A few MB. Each channel keeps its last 12 results |
 | Picture comparisons in `/data` | Under 1 MB. It keeps the last 3,000 |
+| How long copies have matched in `/data` | Under 1 MB. It keeps up to 5,000 pairs |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Your local stations in `/data` | A few KB. Each lookup replaces it |

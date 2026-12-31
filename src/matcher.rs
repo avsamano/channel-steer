@@ -790,7 +790,7 @@ fn base_name(item: &Listing) -> String {
 }
 
 /// The channel's filler text, like "No Game Today", if that's all it has.
-pub fn nothing_on(item: &Listing) -> bool {
+pub(crate) fn nothing_on(item: &Listing) -> bool {
     let text = if item.title.is_empty() { item.channel.split_once(':').map_or("", |(_, t)| t) } else { &item.title };
     // Team channels name their next game in the title: "Athletics - Next: Thu Mar 25, 4:12 PM".
     NOTHING_ON.is_match(&norm(text)) || NEXT_GAME.is_match(&norm(&format!("{} {}", item.title, item.sub_title)))

@@ -9,22 +9,30 @@ use crate::dispatcharr::root;
 use crate::guide::{attribute, decode, element, find, path_for, time};
 use crate::listing::{Listing, norm};
 use crate::locals::{is_station, network_of};
-use crate::order::copy_of;
-use crate::probe::{Compared, History};
+use crate::order::{REGIONAL, copy_of, section_of};
+use crate::probe::{Compared, History, pair_key};
 use crate::web::App;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How much of the guide to compare.
-const HOURS: i64 = 30;
+/// How much of the guide to compare. Two channels can share a day, or a big event, but not a week.
+const HOURS: i64 = 7 * 24;
+/// Guides reach different distances ahead. This much has to overlap.
+const OVERLAP: i64 = 24;
 /// With fewer listings, or fewer different ones, a schedule is too vague to compare.
 const LISTINGS: usize = 12;
 const TITLES: usize = 8;
 /// Guides of the same channel can differ a little.
 const ALIKE: f64 = 0.9;
+/// A pair that's missing from the guide keeps its history this long.
+const REMEMBER: i64 = 3 * 24 * 3600;
+/// The most pairs to remember.
+const PAIRS: usize = 5000;
 /// A program on more channels than this is something like paid programming.
 const COMMON: usize = 80;
 
@@ -58,7 +66,30 @@ pub type Group = Vec<Member>;
 
 type Schedule = Vec<(i64, u64)>;
 
+/// National Sports, in `SECTIONS`.
+const SPORTS: usize = 1;
+
+/// True if it reaches far enough ahead that not matching means something. Guides run short just before
+/// they refresh, and that shouldn't erase what's known.
+fn far(s: &Schedule) -> bool {
+    s.last().map_or(0, |x| x.0) - s.first().map_or(0, |x| x.0) >= (OVERLAP + 6) * 60
+}
+
 fn alike(a: &Schedule, b: &Schedule) -> bool {
+    let ends = |s: &Schedule| (s.first().map_or(0, |x| x.0), s.last().map_or(0, |x| x.0));
+    let ((a0, a1), (b0, b1)) = (ends(a), ends(b));
+    let (from, to) = (a0.max(b0), a1.min(b1));
+    if to - from < OVERLAP * 60 {
+        return false;
+    }
+    // Only the part both guides cover.
+    let part = |s: &Schedule| {
+        let i = s.partition_point(|x| x.0 < from);
+        let j = s.partition_point(|x| x.0 <= to);
+        (i, j)
+    };
+    let ((i, j), (k, l)) = (part(a), part(b));
+    let (a, b) = (&a[i..j], &b[k..l]);
     let (mut i, mut j, mut both) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -86,6 +117,12 @@ fn sign(a: &str, b: &str) -> Option<Sign> {
     let bare = |t: &str| t.split(' ').filter(|w| !matches!(*w, "us" | "usa")).collect::<String>();
     if bare(&p) == bare(&q) && !bare(&p).is_empty() {
         return Some(Sign::Same);
+    }
+    // Out of season, sports channels can share everything for weeks and still have different games
+    // later. So can a team's channel and its neighbor's.
+    let sports = |n: &str| matches!(section_of(n).0, SPORTS | REGIONAL);
+    if sports(a) || sports(b) {
+        return None;
     }
     // Stations of one network share most of a day.
     let local = |n: &str| is_station(n) || network_of(n).is_some();
@@ -233,8 +270,9 @@ pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) 
     let none = History::default();
     let h = history.unwrap_or(&none);
     let worked = h.found.iter().filter(|f| f.works()).count();
-    // One failure says little.
-    let broken = h.found.len() >= 2 && worked * 2 < h.found.len();
+    let failed = h.found.iter().filter(|f| f.failed()).count();
+    // One failure says little, and one with nothing on says nothing.
+    let broken = worked + failed >= 2 && failed > worked;
     let group = norm(group);
     let liked = cfg.preferred_groups.iter().position(|g| *g == group).unwrap_or(usize::MAX);
     let last = h.found.iter().find(|f| f.works());
@@ -242,18 +280,65 @@ pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) 
     (broken, liked, troubles, u32::MAX - last.map_or(0, |f| f.height), place)
 }
 
+/// How long two channels have been showing the same things.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Together {
+    since: i64,
+    last: i64,
+}
+
+/// Starts counting for new pairs, and forgets the ones that went their own ways.
+fn remember(all: &mut HashMap<String, Together>, groups: &[Group], here: &HashSet<String>, now: i64) {
+    for g in groups {
+        for (i, a) in g.iter().enumerate() {
+            for b in &g[i + 1..] {
+                all.entry(pair_key(&a.id, &b.id)).or_insert(Together { since: now, last: now }).last = now;
+            }
+        }
+    }
+    all.retain(|key, t| {
+        // If both have enough guide to compare and they aren't together, they really are different.
+        let apart = key.split('|').all(|id| here.contains(id));
+        t.last == now || !apart && now - t.last < REMEMBER
+    });
+    if all.len() > PAIRS {
+        // Keep the ones that have matched longest.
+        let mut since: Vec<i64> = all.values().map(|t| t.since).collect();
+        since.sort_unstable();
+        let mut room = PAIRS;
+        all.retain(|_, t| {
+            let keep = room > 0 && t.since <= since[PAIRS];
+            room -= usize::from(keep);
+            keep
+        });
+    }
+}
+
 pub struct Finder {
+    together: Mutex<HashMap<String, Together>>,
     found: Mutex<Option<Arc<Vec<Group>>>>,
     reading: tokio::sync::Mutex<()>,
 }
 
-impl Default for Finder {
-    fn default() -> Self {
-        Self { found: Mutex::new(None), reading: Default::default() }
-    }
-}
-
 impl Finder {
+    pub fn load(cfg: &Config) -> Self {
+        let together = std::fs::read(Self::path(cfg)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Self {
+            together: Mutex::new(together.unwrap_or_default()),
+            found: Mutex::new(None),
+            reading: Default::default(),
+        }
+    }
+
+    fn path(cfg: &Config) -> PathBuf {
+        PathBuf::from(&cfg.data_dir).join("copies.json")
+    }
+
+    /// How many days two channels have had the same schedule.
+    pub fn days(&self, a: &str, b: &str) -> i64 {
+        self.together.lock().unwrap().get(&pair_key(a, b)).map_or(0, |t| (t.last - t.since) / 86_400)
+    }
+
     /// The copies found last.
     pub fn known(&self) -> Arc<Vec<Group>> {
         self.found.lock().unwrap().clone().unwrap_or_default()
@@ -278,8 +363,21 @@ impl Finder {
         if find(&reader.held, b"</tv>").is_none() {
             return Err("the guide was cut short".into());
         }
-        let work = move || group(&targets, &reader.schedules(&lineup));
-        let found = Arc::new(tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?);
+        let work = move || {
+            let schedules = reader.schedules(&lineup);
+            let here = schedules.iter().filter(|(_, s)| far(s)).map(|(id, _)| id.clone()).collect::<HashSet<_>>();
+            (group(&targets, &schedules), here)
+        };
+        let (found, here) = tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?;
+        let found = Arc::new(found);
+        {
+            let mut together = self.together.lock().unwrap();
+            remember(&mut together, &found, &here, Utc::now().timestamp());
+            let text = serde_json::to_vec(&*together).unwrap_or_default();
+            if let Err(e) = std::fs::write(Self::path(&app.cfg), text) {
+                log::warn!("couldn't save how long copies have matched: {e}");
+            }
+        }
         log::info!("copies: {} channels have at least one", found.len());
         *self.found.lock().unwrap() = Some(found.clone());
         Ok(found)
@@ -333,6 +431,9 @@ mod tests {
             ("FOX (Springfield)", "FOX (Shelbyville)"),
             ("FOX", "FOX (Springfield)"),
             ("CNN", "CNN en Español"),
+            // Out of season they may show the same things.
+            ("Dallas Stars", "Ottawa Senators"),
+            ("Harbor Sports", "Lakeside Sports Plus"),
         ] {
             assert_eq!(sign(a, b), None, "{a} and {b}");
         }
@@ -352,7 +453,7 @@ mod tests {
             text += &format!("<channel id=\"{id}\"><display-name>{name}</display-name></channel>\n");
         }
         for (id, _, title) in channels {
-            for h in 0..24 {
+            for h in 0..48 {
                 let title = title(h);
                 text += &format!(
                     "<programme start=\"{}\" stop=\"{}\" channel=\"{id}\"><title>{title}</title></programme>\n",
@@ -408,7 +509,7 @@ mod tests {
                 .map(|w| Found {
                     start: w.then_some(2.0),
                     height: if *w { height } else { 0 },
-                    fps: 30,
+                    aired: Some(true),
                     ..Default::default()
                 })
                 .collect(),
@@ -421,5 +522,40 @@ mod tests {
         assert!(rank(&cfg, "Hand Picked", Some(&h(&[false], 0)), 5) < rank(&cfg, "Other", None, 0));
         assert!(rank(&cfg, "Hand Picked", Some(&h(&[false, false, true], 720)), 5) > rank(&cfg, "Other", None, 0));
         assert!(rank(&cfg, "Other", Some(&h(&[true], 1080)), 5) < rank(&cfg, "Other", Some(&h(&[true], 720)), 0));
+    }
+
+    #[test]
+    fn a_shared_day_is_not_enough() {
+        let day = |from: i64, to: i64, what: u64| (from..to).map(move |h| (h * 60, h as u64 + what));
+        let a: Schedule = day(0, 160, 0).collect();
+        // The same event all day, and then their own programs.
+        let b: Schedule = day(0, 24, 0).chain(day(24, 160, 5000)).collect();
+        assert!(!alike(&a, &b));
+        // A guide that ends sooner can still be compared, unless it's too short.
+        assert!(alike(&a, &day(0, 60, 0).collect()));
+        assert!(!alike(&a, &day(0, 20, 0).collect()));
+        assert!(far(&a) && !far(&day(0, 20, 0).collect()));
+    }
+
+    #[test]
+    fn matching_for_days() {
+        let member = |id: &str| Member { id: id.into(), name: id.into(), sign: Sign::Same };
+        let pair = vec![vec![member("a"), member("b")]];
+        let here = HashSet::from(["a".to_string(), "b".to_string()]);
+        let mut all = HashMap::new();
+        remember(&mut all, &pair, &here, 1000);
+        remember(&mut all, &pair, &here, 90_000);
+        assert_eq!(all["a|b"], Together { since: 1000, last: 90_000 });
+        // One lost its guide for a while.
+        remember(&mut all, &[], &HashSet::from(["a".to_string()]), 100_000);
+        assert_eq!(all.len(), 1);
+        // Now they show different things.
+        remember(&mut all, &[], &here, 110_000);
+        assert!(all.is_empty());
+        // It never holds more than the limit.
+        all = (0..PAIRS as i64 * 2).map(|n| (format!("x|{n}"), Together { since: n, last: 110_000 })).collect();
+        all.insert("y|z".into(), Together { since: -1, last: 110_000 });
+        remember(&mut all, &pair, &here, 110_001);
+        assert_eq!(all.len(), PAIRS);
     }
 }
