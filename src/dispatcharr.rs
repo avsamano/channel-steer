@@ -250,6 +250,17 @@ impl Dispatcharr {
         self.logins.lock().unwrap().get(&id).cloned().unwrap_or_default()
     }
 
+    /// When Dispatcharr's guides were last updated. None while one is being read.
+    pub async fn guide_updated(&self) -> Result<Option<String>, Error> {
+        let sources = self.call("/api/epg/sources/", None).await?;
+        let sources = sources.as_array().ok_or("the guide source list isn't a list")?;
+        let on = || sources.iter().filter(|s| s["is_active"].as_bool().unwrap_or(true));
+        if on().any(|s| matches!(s["status"].as_str(), Some("fetching" | "parsing"))) {
+            return Ok(None);
+        }
+        Ok(Some(on().filter_map(|s| s["updated_at"].as_str()).max().unwrap_or("").to_string()))
+    }
+
     /// The name of each channel's group.
     pub async fn groups(&self) -> Result<HashMap<String, String>, Error> {
         let (channels, groups) = tokio::try_join!(

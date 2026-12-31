@@ -22,7 +22,21 @@ If the provider points at some other guide, use the address from Dispatcharr's *
 
 To turn it off, put the old address back and run Refresh Guide again.
 
-Jellyfin refreshes its guide once a day by default. If your guide changes during the day, as sports and event channels often do, set the Refresh Guide task to run every 4 to 6 hours.
+Jellyfin refreshes its guide once a day by default. If your guide changes during the day, as sports and event channels often do, set the Refresh Guide task to run every 4 to 6 hours, or let channel-steer start it.
+
+## Refreshing by Itself
+
+Set `REFRESH_GUIDE` to `true`, and channel-steer starts Jellyfin's Refresh Guide task when something changed. It needs `JELLYFIN_URL` and `JELLYFIN_API_KEY`, which [Abandoned Streams](streams.md#turning-it-on) explains.
+
+| What changed | When it refreshes |
+| --- | --- |
+| Dispatcharr has a new guide | An hour after Jellyfin last downloaded one |
+| Your settings that affect the guide, or channel-steer's version | An hour after |
+| Channels appeared, disappeared, or moved | Two hours after |
+
+It waits because Jellyfin keeps a downloaded guide for an hour. A refresh before then uses the new channel list with the old guide, so programs can show up on the wrong channels. That goes for refreshes you start yourself, too. After changing `CHANNEL_ORDER` or other settings that move channels, wait until the last download is an hour old.
+
+The first page, at port 9292, says when the guide was last sent and when the next refresh is coming. Jellyfin's own schedule still runs, so nothing is lost if channel-steer is off.
 
 ## What It Adds
 

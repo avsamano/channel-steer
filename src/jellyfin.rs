@@ -83,6 +83,25 @@ impl Jellyfin {
         Ok((res.json().await.map_err(|e| format!("unexpected answer from Jellyfin: {}", root(&e)))?, now))
     }
 
+    /// Starts Jellyfin's Refresh Guide task. False if it was already running.
+    pub async fn refresh_guide(&self) -> Result<bool, String> {
+        let (tasks, _) = self.get("/ScheduledTasks").await?;
+        let tasks = tasks.as_array().ok_or("Jellyfin's task list isn't a list")?;
+        let task = tasks.iter().find(|t| t["Key"] == "RefreshGuide").ok_or("Jellyfin has no Refresh Guide task")?;
+        if task["State"].as_str().is_some_and(|s| s != "Idle") {
+            return Ok(false);
+        }
+        let id = task["Id"].as_str().ok_or("Jellyfin's Refresh Guide task has no ID")?;
+        let ask = self.http.post(format!("{}/ScheduledTasks/Running/{id}", self.url));
+        let ask = ask.header("Authorization", format!("MediaBrowser Token=\"{}\"", self.key));
+        let res = ask.send().await.map_err(|e| format!("Jellyfin didn't answer: {}", root(&e)))?;
+        if res.status().is_success() {
+            Ok(true)
+        } else {
+            Err(format!("Jellyfin wouldn't refresh its guide: error {}", res.status().as_u16()))
+        }
+    }
+
     /// Everything Jellyfin needs a live channel for right now.
     pub async fn watching(&self) -> Result<Vec<Viewer>, String> {
         let (sessions, timers) = tokio::join!(self.get("/Sessions"), self.get("/LiveTv/Timers?isActive=true"));

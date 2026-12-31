@@ -10,6 +10,7 @@ use crate::locals::{self, Locals, Lookup, Station};
 use crate::matcher::{Verdict, compare};
 use crate::order::{self, Channel, NOT_SORTED, Order, Renumber, SECTIONS};
 use crate::probe::{self, Found, History, Prober, Tally};
+use crate::refresh::{self, Made, Refresher};
 use crate::scan::{Group, scan};
 use crate::steer::Steerer;
 use axum::Router;
@@ -42,6 +43,7 @@ pub struct App {
     pub locals: Lookup,
     pub cleaner: Arc<Cleaner>,
     pub prober: Arc<Prober>,
+    pub refresher: Arc<Refresher>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -78,7 +80,10 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         if req.method() == Method::HEAD {
             ([(header::CONTENT_TYPE, "application/xml")], "").into_response()
         } else {
-            send_guide(app.clone(), &path, &query).await
+            // Someone looking at it in a browser doesn't count as Jellyfin having it.
+            let agent = req.headers().get(header::USER_AGENT).and_then(|a| a.to_str().ok()).unwrap_or("");
+            let jellyfin = agent.starts_with("Jellyfin");
+            send_guide(app.clone(), &path, &query, jellyfin).await
         }
     } else {
         match path.as_str() {
@@ -209,6 +214,24 @@ pub async fn known_channels(app: &App) -> Result<Vec<events::Row>, String> {
     Ok(hidden.chain(shown(&channels)).chain(slots).collect())
 }
 
+/// What Jellyfin's guide would be made from now. None while Dispatcharr is reading a new one.
+pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
+    let Some(guide) = app.api.guide_updated().await? else { return Ok(None) };
+    let rows = app.api.numbered().await?;
+    let cfg = &app.cfg;
+    let channels = if cfg.changes_lineup() {
+        app.order.apply(cfg, locals(app).await.0.as_ref(), &rows)
+    } else {
+        order::unchanged(&rows)
+    };
+    let settings = (env!("CARGO_PKG_VERSION"), cfg.event_channels, &cfg.event_first_number, cfg.list_once);
+    Ok(Some(Made {
+        settings: refresh::hash((settings, &cfg.favorite_teams, &cfg.never, &cfg.public, &cfg.lineup_path)),
+        guide,
+        channels: refresh::hash(shown(&channels)),
+    }))
+}
+
 /// The channels Jellyfin can see, without dividers and games that aren't on.
 pub async fn worth_checking(app: &App) -> Result<Vec<(String, String)>, String> {
     let rows = app.api.numbered().await?;
@@ -234,7 +257,7 @@ async fn plan(app: &App, found: Vec<events::Candidate>, slots: usize) -> Result<
 }
 
 /// Pass the guide through, repairing it on the way.
-async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
+async fn send_guide(app: Arc<App>, path: &str, query: &str, jellyfin: bool) -> Response {
     let ours = path.trim_end_matches('/') == guide::path_for(&app.cfg.lineup_path);
     // Read first, because a guide with the old numbers would put every listing on the wrong channel.
     let channels = match app.api.numbered().await {
@@ -254,6 +277,7 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
             return (StatusCode::BAD_GATEWAY, "Dispatcharr isn't reachable").into_response();
         }
     };
+    let made = if ours && jellyfin { app.refresher.made(&app).await } else { None };
     let once = listed_events(&app);
     // A few pieces at a time, so a slow reader doesn't fill memory.
     let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
@@ -296,6 +320,9 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str) -> Response {
             Ok(summary) => {
                 log::info!("guide sent: {}", summary.counts());
                 *app.repaired.lock().unwrap() = Some(summary);
+                if let Some(made) = made {
+                    app.refresher.sent(made);
+                }
             }
             Err(e) => {
                 log::error!("the guide wasn't sent completely: {e}");
@@ -654,11 +681,15 @@ fn home(app: &App) -> String {
         }
         None => "No guide sent since this started.".to_string(),
     };
+    let next = app.refresher.note().map_or(String::new(), |(note, at)| match at {
+        Some(at) => format!(" {note}, around <time datetime=\"{t}\">{t}</time>.", t = probe::when(at).to_rfc3339()),
+        None => format!(" {note}."),
+    });
     page(
         "/",
         "channel-steer",
         &format!(
-            "<meta http-equiv=refresh content=30><p>{state} {sent}</p>\
+            "<meta http-equiv=refresh content=30><p>{state} {sent}{next}</p>\
              <table><tr><th>Time<th>Picked<th>Already playing<th>Why</tr>{rows}</table>\
              <script>document.querySelectorAll('time').forEach(t=>t.textContent=new Date(t.dateTime).toLocaleString())</script>"
         ),

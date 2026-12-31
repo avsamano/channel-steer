@@ -18,6 +18,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Opens the channel you picked if a lookup fails
 - Fills in Jellyfin's Movies, Sports, Kids, and News rows when your guide keeps its categories in the descriptions
 - Can show each program once in those rows, even if several channels have it (off by default)
+- Can have Jellyfin refresh its guide whenever something in it changed (off by default)
 - Can add event channels to the top of the guide that list each live game once (off by default)
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 - Can close streams that Jellyfin leaves open with nobody watching (off by default)
@@ -80,6 +81,7 @@ cargo run
 | `sport.rs` | Naming the sport or league of a game |
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `abandoned.rs` | Closing streams nobody is watching |
+| `refresh.rs` | Having Jellyfin refresh its guide |
 | `probe.rs` | Trying channels with idle streams |
 | `dispatcharr.rs`, `jellyfin.rs` | Dispatcharr's and Jellyfin's APIs |
 

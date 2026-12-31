@@ -18,6 +18,7 @@ pub mod matcher;
 pub mod order;
 pub mod probe;
 pub mod quiet;
+pub mod refresh;
 pub mod scan;
 pub mod sport;
 pub mod steer;

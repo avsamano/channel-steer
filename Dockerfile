@@ -39,6 +39,7 @@ ENV DISPATCHARR_URL="" \
     HIDE_EMPTY="false" \
     HIDE_OTHER_LOCALS="false" \
     LIST_PROGRAMS_ONCE="false" \
+    REFRESH_GUIDE="false" \
     CHECK_CHANNELS="false" \
     CLOSE_ABANDONED="off" \
     LINEUP_PATH="/hdhr/lineup.json" \

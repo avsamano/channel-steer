@@ -8,6 +8,7 @@ use channel_steer::abandoned::Cleaner;
 use channel_steer::config::Config;
 use channel_steer::dispatcharr::Dispatcharr;
 use channel_steer::probe::Prober;
+use channel_steer::refresh::Refresher;
 use channel_steer::steer::Steerer;
 use channel_steer::verify::Checker;
 use channel_steer::web::{App, router};
@@ -42,6 +43,9 @@ struct Fake {
     sessions: Option<Vec<Value>>,
     recording: Option<&'static str>,
     stopped: Vec<String>,
+    /// When Dispatcharr's guide was updated, and how often Jellyfin was asked to refresh.
+    guide_time: String,
+    refreshes: usize,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -120,6 +124,21 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
             .collect();
         return Json(rows).into_response();
     }
+    if path == "/ScheduledTasks" {
+        let state = if s.lock().unwrap().refreshes > 9 { "Running" } else { "Idle" };
+        return Json(
+            json!([{"Key": "Other", "Id": "x", "State": "Idle"}, {"Key": "RefreshGuide", "Id": "abc", "State": state}]),
+        )
+        .into_response();
+    }
+    if path == "/ScheduledTasks/Running/abc" {
+        assert_eq!(
+            (req.method().as_str(), &req.headers()["authorization"]),
+            ("POST", &"MediaBrowser Token=\"j\"".parse().unwrap())
+        );
+        s.lock().unwrap().refreshes += 1;
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if path == "/Sessions" || path == "/LiveTv/Timers" {
         assert_eq!(req.headers()["authorization"], "MediaBrowser Token=\"j\"");
         let s = s.lock().unwrap();
@@ -143,6 +162,11 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
         s.playing.retain(|p| p["channel_id"] != channel);
         s.stopped.push(GUIDE.iter().find(|g| id(g.0) == channel).unwrap().0.to_string());
         return Json(json!({"message": "Channel stop request sent"})).into_response();
+    }
+    if path == "/api/epg/sources/" {
+        let time = s.lock().unwrap().guide_time.clone();
+        let status = if time.is_empty() { "parsing" } else { "success" };
+        return Json(json!([{"id": 1, "is_active": true, "status": status, "updated_at": time}])).into_response();
     }
     if path == "/api/m3u/accounts/" {
         return Json(json!([{"id": 1, "profiles": [{"id": 9, "name": "Login 3"}]}])).into_response();
@@ -212,6 +236,7 @@ impl Rig {
         let schedule = channel_steer::events::Schedule::load(&cfg);
         let order = channel_steer::order::Order::load(&cfg);
         let locals = channel_steer::locals::Lookup::load(&cfg);
+        let refresher = Arc::new(Refresher::new(cfg.clone()));
         let prober = Arc::new(Prober::new(cfg.clone(), api.clone()));
         let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
         let app = Arc::new(App {
@@ -225,6 +250,7 @@ impl Rig {
             locals,
             cleaner,
             prober: prober.clone(),
+            refresher,
         });
         let at = serve(router(app.clone())).await;
         Self { at, fake: fake_state, steerer, app }
@@ -668,4 +694,39 @@ async fn a_pick_makes_room_when_every_stream_is_in_use() {
         assert_eq!(page.contains("Would close: nobody started watching for 12 seconds, to make room"), mode == "log");
         assert_eq!(page.contains("Closing abandoned streams is off"), mode == "off");
     }
+}
+
+#[tokio::test]
+async fn jellyfin_refreshes_when_the_guide_changed() {
+    let r = Rig::new(&[("REFRESH_GUIDE", "true")]).await;
+    let mut last = None;
+    let asked = || r.fake.lock().unwrap().refreshes;
+    // Dispatcharr is still reading its guide.
+    r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    assert!(last.is_none());
+    r.fake.lock().unwrap().guide_time = "2027-01-05T01:00:00Z".into();
+    // A second look makes sure it settled.
+    r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    assert_eq!(asked(), 0);
+    r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    assert_eq!(asked(), 1);
+    let get = async |agent: &str| {
+        let http = reqwest::Client::builder().user_agent(agent).build().unwrap();
+        http.get(format!("{}/output/epg", r.at)).send().await.unwrap().text().await.unwrap();
+        // The page is updated just after the last piece goes out.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    get("Mozilla/5.0").await;
+    assert!(r.text("/").await.contains("Jellyfin is refreshing its guide"));
+    get("Jellyfin-Server/12.4.0").await;
+    assert!(!r.text("/").await.contains("Jellyfin is refreshing its guide"));
+    r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    assert!(r.app.refresher.note().is_none());
+    // A new guide has to wait, because Jellyfin still has the last one.
+    r.fake.lock().unwrap().guide_time = "2027-01-05T02:00:00Z".into();
+    for _ in 0..3 {
+        r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    }
+    assert_eq!(asked(), 1);
+    assert!(r.text("/").await.contains("Jellyfin will refresh its guide, because Dispatcharr has a new guide, around"));
 }

@@ -70,6 +70,8 @@ pub struct Config {
     pub abandoned_secs: u64,
     pub jellyfin_url: String,
     pub jellyfin_key: String,
+    /// Have Jellyfin refresh its guide when something changed.
+    pub refresh_guide: bool,
     /// Try channels with streams nobody is using.
     pub check_channels: bool,
     /// Streams those checks always leave alone.
@@ -123,12 +125,14 @@ impl Config {
         };
         let jellyfin_url = text("JELLYFIN_URL", "").trim_end_matches('/').to_string();
         let jellyfin_key = text("JELLYFIN_API_KEY", "");
-        if close_abandoned != Close::Off {
+        let refresh_guide = yes("REFRESH_GUIDE", "false");
+        if close_abandoned != Close::Off || refresh_guide {
+            let what = if refresh_guide { "REFRESH_GUIDE" } else { "CLOSE_ABANDONED" };
             if !jellyfin_url.starts_with("http://") && !jellyfin_url.starts_with("https://") {
-                return Err("CLOSE_ABANDONED needs JELLYFIN_URL, like http://my-server:8096".into());
+                return Err(format!("{what} needs JELLYFIN_URL, like http://my-server:8096"));
             }
             if jellyfin_key.is_empty() {
-                return Err("CLOSE_ABANDONED needs JELLYFIN_API_KEY, from Jellyfin's dashboard".into());
+                return Err(format!("{what} needs JELLYFIN_API_KEY, from Jellyfin's dashboard"));
             }
         }
         let streams = text("PROVIDER_STREAMS", "");
@@ -179,6 +183,7 @@ impl Config {
             abandoned_secs: number::<u64>("ABANDONED_SECONDS", text("ABANDONED_SECONDS", "20"))?.clamp(10, 600),
             jellyfin_url,
             jellyfin_key,
+            refresh_guide,
             check_channels: yes("CHECK_CHANNELS", "false"),
             check_keep_free: number::<i64>("CHECK_KEEP_FREE", text("CHECK_KEEP_FREE", "1"))?.max(1),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,

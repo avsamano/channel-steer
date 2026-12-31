@@ -25,10 +25,11 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `CHANNEL_NUMBERS` | None | Numbers you choose, like `4=NBC (Springfield),11=PBS`. Needs `CHANNEL_ORDER` |
 | `HIDE_EMPTY` | `false` | `true` hides dividers, and game channels with no game |
 | `HIDE_OTHER_LOCALS` | `false` | `true` hides [stations from other cities](channels.md#stations-from-other-cities). Needs `CHANNEL_ORDER` and `LOCAL_ZIP` |
-| `CLOSE_ABANDONED` | `off` | `close` closes [streams nobody is watching](streams.md). `log` only records them. Needs the two Jellyfin settings below |
+| `CLOSE_ABANDONED` | `off` | `close` closes [streams nobody is watching](streams.md). `log` only records them. Needs the two Jellyfin settings |
 | `JELLYFIN_URL` | None | Jellyfin's address, like `http://my-server:8096` |
 | `JELLYFIN_API_KEY` | None | An API key from Jellyfin's dashboard |
 | `ABANDONED_SECONDS` | `20` | How long a channel has to start playing once its video arrives, from 10 to 600 |
+| `REFRESH_GUIDE` | `false` | `true` has Jellyfin [refresh its guide](guide.md#refreshing-by-itself) when something changed. Needs the two Jellyfin settings |
 | `CHECK_CHANNELS` | `false` | `true` uses idle streams to [try your channels](checks.md) and records which ones work. Uses a lot of data |
 | `CHECK_KEEP_FREE` | `1` | Provider streams the checks always leave free, at least 1 |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
@@ -36,7 +37,7 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
 | `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
 | `PORT` | `9292` | The port inside the container |
-| `DATA_DIR` | `/data` | Where the decision log, stream log, channel checks, event schedule, channel numbers, and local stations are kept inside the container |
+| `DATA_DIR` | `/data` | Where the decision log, stream log, channel checks, event schedule, last guide refresh, channel numbers, and local stations are kept inside the container |
 | `TZ` | `Etc/UTC` | Your time zone, for log times |
 | `PUID` / `PGID` | `1000` | The user and group that own the data files |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
