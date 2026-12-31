@@ -2,6 +2,7 @@
 
 use crate::abandoned::Cleaner;
 use crate::config::{Close, Config, Mode};
+use crate::copies::{self, Finder, Picture, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
 use crate::events::{self, Event, Schedule};
 use crate::guide::{self, Finished, ROWS, Repairer, Summary};
@@ -29,7 +30,7 @@ const STYLE: &str = ":root{color-scheme:light dark}body{font:15px/1.5 system-ui;
 nav{position:sticky;top:0;background:Canvas;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:.75rem 0;border-bottom:1px solid #8885}\
 nav a[aria-current]{color:inherit;font-weight:600;text-decoration:none}nav span{opacity:.7}nav span[hidden]{display:none}h1,h2{scroll-margin-top:4rem}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #8885;vertical-align:top}\
-.jumps a{margin-right:.75rem;white-space:nowrap}.even{table-layout:fixed}.even th:nth-child(2){width:50%}@media(max-width:600px){.even{font-size:.85em}}.hit{background:#2a92}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
+.jumps a{margin-right:.75rem;white-space:nowrap}.even{table-layout:fixed}.even th:nth-child(2){width:50%}@media(max-width:600px){.even{font-size:.85em}}.hit{background:#2a92}.sets tbody{border-top:3px solid #8888}footer{margin-top:2rem;opacity:.7}h3{margin-bottom:0}h3::first-letter{text-transform:uppercase}ul{margin-top:.25rem}small{opacity:.7}";
 
 pub struct App {
     pub cfg: Arc<Config>,
@@ -44,6 +45,7 @@ pub struct App {
     pub cleaner: Arc<Cleaner>,
     pub prober: Arc<Prober>,
     pub refresher: Arc<Refresher>,
+    pub finder: Arc<Finder>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -69,6 +71,10 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         };
         if !look_only {
             app.prober.make_way(&target).await;
+            // An event's channels come from the guide's teams, and home and away cameras differ.
+            if events::slot_of(&wanted).is_none() {
+                app.prober.doubt(&wanted, &target);
+            }
             app.cleaner.picked(&app, &wanted, &target).await;
         }
         let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
@@ -93,6 +99,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             "/channels" => channels_page(&app).await,
             "/guide" => guide_page(&app).await,
             "/streams" => Html(streams_page(&app).await).into_response(),
+            "/copies" => copies_page(&app).await,
             "/checks" => Html(checks_page(&app)).into_response(),
             "/why" => why(&app, &query).await,
             "/healthz" => "ok".into_response(),
@@ -233,14 +240,18 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
 }
 
 /// The channels Jellyfin can see, without dividers and games that aren't on.
-pub async fn worth_checking(app: &App) -> Result<Vec<(String, String)>, String> {
+pub async fn worth_checking(app: &App) -> Result<Vec<Target>, String> {
     let rows = app.api.numbered().await?;
     let channels = if app.cfg.changes_lineup() {
         app.order.apply(&app.cfg, locals(app).await.0.as_ref(), &rows)
     } else {
         order::unchanged(&rows)
     };
-    Ok(channels.into_iter().filter(|c| !c.hidden && !order::is_empty(&c.name)).map(|c| (c.id, c.name)).collect())
+    Ok(channels
+        .into_iter()
+        .filter(|c| !c.hidden && !order::is_empty(&c.name))
+        .map(|c| Target { main: c.section.is_some() && sort_number(&c.number) < 1000.0, id: c.id, name: c.name })
+        .collect())
 }
 
 /// Works out the event channels from the games found in the guide.
@@ -628,6 +639,7 @@ const PAGES: &[(&str, &str)] = &[
     ("/guide", "Guide"),
     ("/streams", "Streams"),
     ("/checks", "Checks"),
+    ("/copies", "Copies"),
     ("/why", "Compare"),
 ];
 
@@ -799,6 +811,95 @@ async fn streams_page(app: &App) -> String {
     page("/streams", "Streams", &body)
 }
 
+/// Channels that seem to be copies, and which one would be the main one.
+async fn copies_page(app: &App) -> Response {
+    let found = match app.finder.get(app).await {
+        Ok(f) => f,
+        Err(e) => {
+            log::error!("couldn't look for copies: {e}");
+            return problem("/copies", "Copies", StatusCode::BAD_GATEWAY, &format!("Couldn't look for copies: {e}"));
+        }
+    };
+    let (results, compared) = (app.prober.results(), app.prober.compared());
+    let groups = app.api.groups().await.unwrap_or_default();
+    let of = |id: &str| groups.get(id).map_or("", String::as_str);
+    let (mut sure, mut unsure, mut wrong) = (String::new(), String::new(), String::new());
+    let mut count = [0; 3];
+    for group in found.iter() {
+        let first = &group[0].id;
+        let look = |id: &str| copies::picture(compared.get(&probe::pair_key(id, first)));
+        // The guide says they're the same, but the picture may not.
+        let (mut ranked, others): (Vec<_>, Vec<_>) =
+            group.iter().enumerate().partition(|(_, m)| look(&m.id) != Picture::Differs);
+        ranked.sort_by_key(|(i, m)| copies::rank(&app.cfg, of(&m.id), results.get(&m.id), *i));
+        let line = |m: &copies::Member, role: &str| {
+            let why = match (m.sign, look(&m.id)) {
+                _ if &m.id == first => "",
+                (_, Picture::Differs) => "Same schedule, but a different picture",
+                (Sign::Same, Picture::Matches) => "Same schedule, name, and picture",
+                (Sign::Same, Picture::NotYet) => "Same schedule and name",
+                (Sign::Look, Picture::Matches) => "Same schedule and picture",
+                (Sign::Look, Picture::NotYet) => "Same schedule. Picture not compared yet",
+            };
+            let tries = compared.get(&probe::pair_key(&m.id, first)).map_or(0, |c| c.misses);
+            let why = match (look(&m.id), tries) {
+                (Picture::NotYet, 1..) => {
+                    format!("Same schedule. The picture didn't match in {tries} of {} tries", probe::MISSES)
+                }
+                _ => why.to_string(),
+            };
+            let found = results.get(&m.id).map(|h| &h.found).filter(|f| !f.is_empty());
+            let checks = found.map_or("Not checked yet".to_string(), |f| {
+                let last = f.iter().find(|f| f.works());
+                let picture =
+                    last.map_or(String::new(), |f| format!("<br><small>{}p, {:.1} Mbps</small>", f.height, f.rate));
+                format!("Worked {} of {}{picture}", f.iter().filter(|f| f.works()).count(), f.len())
+            });
+            format!(
+                "<tr><td>{role}<td>{}<br><small>{}</small><td>{checks}<td>{why}</tr>",
+                escape(&m.name),
+                escape(of(&m.id))
+            )
+        };
+        if ranked.len() > 1 {
+            let settled =
+                |m: &copies::Member| &m.id == first || m.sign == Sign::Same || look(&m.id) == Picture::Matches;
+            let role = |n: usize| if n == 0 { "<b>Main</b>" } else { "Copy" };
+            let rows: String = ranked.iter().enumerate().map(|(n, (_, m))| line(m, role(n))).collect();
+            let (out, n) = if ranked.iter().all(|(_, m)| settled(m)) { (&mut sure, 0) } else { (&mut unsure, 1) };
+            let _ = write!(out, "<tbody>{rows}</tbody>");
+            count[n] += 1;
+        }
+        if !others.is_empty() {
+            let rows: String = others.iter().map(|(_, m)| line(m, "Not a copy")).collect();
+            let _ = write!(wrong, "<tbody>{}{rows}</tbody>", line(&group[0], ""));
+            count[2] += 1;
+        }
+    }
+    let mut body = "<p>These channels show the same programs at the same times for the next day. This is only a list. No channel is combined or hidden because of it.</p>".to_string();
+    if app.cfg.preferred_groups.is_empty() {
+        body += "<p>To have the main one come from your best group, list your groups in <code>PREFERRED_GROUPS</code>, best first.</p>";
+    }
+    let sections = [
+        ("Copies", "", &sure),
+        (
+            "Need a Look",
+            "<p>These have different names, so they wait for their pictures to be compared. <code>CHECK_CHANNELS</code> does that.</p>",
+            &unsure,
+        ),
+        ("Not Copies After All", "<p>These may have the wrong guide in Dispatcharr.</p>", &wrong),
+    ];
+    for ((title, note, rows), n) in sections.into_iter().zip(count) {
+        let _ = write!(body, "<h2>{title} <small>({n})</small></h2>");
+        if rows.is_empty() {
+            body += "<p>None right now.</p>";
+        } else {
+            let _ = write!(body, "{note}<table class=sets><tr><th><th>Channel<th>Checks<th>Why</tr>{rows}</table>");
+        }
+    }
+    Html(page("/copies", "Copies", &body)).into_response()
+}
+
 /// What trying the channels has found.
 fn checks_page(app: &App) -> String {
     if !app.cfg.check_channels {
@@ -822,6 +923,15 @@ fn checks_page(app: &App) -> String {
         },
         now.others
     );
+    let waiting: String = probe::REASONS
+        .iter()
+        .zip(now.waiting)
+        .filter(|(_, n)| *n > 0)
+        .map(|(why, n)| format!("<li>{n}: {why}"))
+        .collect();
+    if !waiting.is_empty() {
+        let _ = write!(body, "<p>Waiting, in this order:</p><ul>{waiting}</ul>");
+    }
     let share = |n: usize, of: usize| (n * 100 + of / 2).checked_div(of).map_or(String::new(), |p| format!("{p}%"));
     let secs = |s: Option<f32>| s.map_or(String::new(), |s| format!("{s:.1} seconds"));
     let table = |title: &str, first: &str, rows: &[Tally]| {
@@ -847,6 +957,28 @@ fn checks_page(app: &App) -> String {
     if !groups.is_empty() {
         body += &table("By Group", "Group<th>Channels", &groups);
         body += &table("By Login", "Login", &logins);
+    }
+    let mut steered: Vec<probe::Compared> = app.prober.compared().into_values().filter(|c| c.steered).collect();
+    steered.sort_by_key(|c| std::cmp::Reverse(c.at));
+    if !steered.is_empty() {
+        body += "<h2>Steering Decisions</h2><p>These compare the channel someone picked with the one they were sent to. Two broadcasts of one game can have different cameras, so a different picture isn't always a mistake.</p>\
+                 <table><tr><th>Picked<th>Sent to<th>Picture<th>Last compared</tr>";
+        for c in steered.iter().take(50) {
+            let name = |id: &str| escape(&app.api.name(id).unwrap_or_default());
+            let answer = match copies::picture(Some(c)) {
+                Picture::Matches => "The same",
+                Picture::Differs => "Different",
+                Picture::NotYet => "Not sure yet",
+            };
+            let _ = write!(
+                body,
+                "<tr><td>{}<td>{}<td>{answer}<td><time datetime=\"{t}\">{t}</time></tr>",
+                name(&c.a),
+                name(&c.b),
+                t = probe::when(c.at).to_rfc3339()
+            );
+        }
+        body += "</table>";
     }
     let mut list: Vec<(&History, &Found)> = results.values().filter_map(|h| Some((h, h.found.front()?))).collect();
     list.sort_by_cached_key(|(h, _)| {

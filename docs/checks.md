@@ -8,7 +8,19 @@ It only collects results for now. No channel is moved, hidden, or changed becaus
 
 Set `CHECK_CHANNELS` to `true` and recreate the container. The results are at `http://my-server:9292/checks`.
 
-Checks use a lot of data. Each one plays a channel for about 12 seconds, usually 10 to 20 MB. A thousand channels can use around 15 GB, and each channel is checked again after 4 hours. Leave this off if your connection has a data limit, or if your provider doesn't allow frequent channel changes.
+Checks use a lot of data. Each one plays a channel for about 12 seconds, usually 10 to 20 MB. A thousand channels can use around 15 GB, and most channels are checked again after 4 hours. Leave this off if your connection has a data limit, or if your provider doesn't allow frequent channel changes.
+
+## What It Checks First
+
+1. Channels that let someone down in the last day, if [Abandoned Streams](streams.md) is on
+2. Steering decisions. When someone picks one channel and is sent to another, it compares the two while the program is on
+3. Channels for games on now or in the next 90 minutes, starting with each game's first choice
+4. Channels people picked lately
+5. Possible [copies](copies.md) of one channel, and whether their pictures match
+6. Channels numbered under 1000, if `CHANNEL_ORDER` is on
+7. Everything else
+
+Within each group, channels that haven't been checked go first, and then the oldest results. Game channels are checked again after 45 minutes, or 15 if they failed.
 
 ## Staying Out of the Way
 

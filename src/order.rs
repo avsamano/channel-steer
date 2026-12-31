@@ -151,7 +151,7 @@ fn clean(channel: &str) -> String {
 }
 
 /// The same for two copies of one channel. The East Coast feed is the ordinary one.
-fn copy_of(channel: &str) -> String {
+pub(crate) fn copy_of(channel: &str) -> String {
     clean(channel).split(' ').filter(|w| *w != "east").collect::<Vec<_>>().join(" ")
 }
 

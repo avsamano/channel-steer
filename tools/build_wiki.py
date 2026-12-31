@@ -21,13 +21,14 @@ PAGES = {
     "channels.md": "Channel-Order",
     "streams.md": "Abandoned-Streams",
     "checks.md": "Channel-Checks",
+    "copies.md": "Copies",
     "matching.md": "How-Matching-Works",
     "video-check.md": "The-Video-Check",
 }
 
 SIDEBAR_GROUPS = [
     ("Setup", ["installing.md", "settings.md"]),
-    ("How It Works", ["guide.md", "events.md", "channels.md", "streams.md", "checks.md", "matching.md", "video-check.md"]),
+    ("How It Works", ["guide.md", "events.md", "channels.md", "streams.md", "checks.md", "copies.md", "matching.md", "video-check.md"]),
 ]
 
 LINK = re.compile(r"\]\(([^)\s]+)\)")

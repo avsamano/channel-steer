@@ -1,10 +1,15 @@
 //! Tries every channel with provider streams nobody is using, to learn which ones work, how fast
 //! they start, and how good they look. It always leaves some free, and gives them back at once
 //! when someone picks a channel. It only keeps results. Nothing is changed because of them.
+//!
+//! What people are about to need comes first: channels that just let someone down, games, and the
+//! program's own decisions.
 
 use crate::config::Config;
+use crate::copies::{Finder, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, Error, Stream};
 use crate::quiet::Quiet;
+use crate::verify::Checker;
 use crate::web::App;
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -38,6 +43,22 @@ const ARRIVE: Duration = Duration::from_secs(5);
 const KEEP: usize = 12;
 const AGAIN: i64 = 4 * 3600;
 const AGAIN_FAILED: i64 = 3600;
+/// Games are about to be watched, so what a channel was doing hours ago doesn't help.
+const AGAIN_GAME: i64 = 45 * 60;
+const AGAIN_GAME_FAILED: i64 = 15 * 60;
+/// Check a game's channels this long before it starts.
+const BEFORE_GAME: i64 = 90;
+/// People get the first channel, and the next ones if they pick the game again.
+const PER_GAME: usize = 4;
+/// Ads can hide a match, so one miss proves nothing.
+pub const MISSES: u32 = 3;
+const COMPARE_AGAIN: i64 = 20 * 60;
+/// A steered pair is only worth comparing while the program is on.
+const DOUBT_LASTS: Duration = Duration::from_secs(20 * 60);
+const MOST_COMPARED: usize = 3000;
+const RECENT: usize = 40;
+const CHECKS: &str = "checks.json";
+const COMPARED: &str = "compared.json";
 const SAVE_EVERY: Duration = Duration::from_secs(120);
 const GROUPS_LAST: Duration = Duration::from_secs(3600);
 const PIXELS: usize = 32 * 18;
@@ -108,11 +129,62 @@ pub struct History {
 }
 
 impl History {
-    fn due(&self, now: i64) -> bool {
+    fn due(&self, now: i64, again: (i64, i64)) -> bool {
         let Some(last) = self.found.front() else { return true };
-        now - last.at >= if last.works() { AGAIN } else { AGAIN_FAILED }
+        now - last.at >= if last.works() { again.0 } else { again.1 }
     }
 }
+
+/// What comparing two channels' pictures and sound has found.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Compared {
+    pub a: String,
+    pub b: String,
+    /// Someone picked `a` and was sent to `b`. If not, they may be copies.
+    #[serde(default)]
+    pub steered: bool,
+    pub hits: u32,
+    pub misses: u32,
+    /// The last try, even one that failed.
+    pub at: i64,
+}
+
+impl Compared {
+    fn settled(&self) -> bool {
+        self.hits > 0 || self.misses >= MISSES
+    }
+}
+
+/// The same for both orders.
+pub fn pair_key(a: &str, b: &str) -> String {
+    if a < b { format!("{a}|{b}") } else { format!("{b}|{a}") }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Job {
+    Try(String),
+    Compare { a: String, b: String, steered: bool },
+}
+
+impl Job {
+    fn ids(&self) -> Vec<String> {
+        match self {
+            Job::Try(id) => vec![id.clone()],
+            Job::Compare { a, b, .. } => vec![a.clone(), b.clone()],
+        }
+    }
+}
+
+/// Why channels are checked, most urgent first.
+pub const REASONS: [&str; 7] = [
+    "let someone down today",
+    "steering decisions",
+    "games on now or soon",
+    "picked by people",
+    "possible copies",
+    "main channels",
+    "everything else",
+];
 
 /// How many checks may run, given how many streams there are and how many other people use.
 fn allowed(limit: i64, keep: i64, others: usize) -> usize {
@@ -255,6 +327,7 @@ fn read(text: &str, pictures: &[u8], bytes: usize, steady: (usize, f32)) -> Foun
 }
 
 struct Running {
+    ids: Vec<String>,
     begun: Instant,
     /// Set once the task is spawned, which is after it's counted.
     handle: Option<AbortHandle>,
@@ -263,7 +336,14 @@ struct Running {
 
 #[derive(Default)]
 struct State {
+    /// By the first channel each one uses.
     running: HashMap<String, Running>,
+    /// What people picked lately, newest first.
+    recent: VecDeque<String>,
+    /// Pairs from steering that haven't been compared.
+    doubts: Vec<(String, String, Instant)>,
+    /// How many are due for each reason.
+    waiting: [usize; REASONS.len()],
     quiet_until: Option<Instant>,
     /// Channels whose samples are still being looked at. Their streams are closed.
     looking: HashSet<String>,
@@ -277,7 +357,9 @@ pub struct Prober {
     cfg: Arc<Config>,
     api: Arc<Dispatcharr>,
     state: Mutex<State>,
+    checker: Arc<Checker>,
     results: Mutex<HashMap<String, History>>,
+    compared: Mutex<HashMap<String, Compared>>,
     wake: tokio::sync::Notify,
     /// Looking at samples takes some work, so one at a time.
     looking: Semaphore,
@@ -287,9 +369,18 @@ pub struct Prober {
 pub struct Progress {
     pub running: Vec<String>,
     pub others: usize,
+    pub waiting: [usize; REASONS.len()],
 }
 
 impl State {
+    fn streams(&self) -> usize {
+        self.running.values().map(|r| r.ids.len()).sum()
+    }
+
+    fn uses(&self, id: &str) -> bool {
+        self.running.values().any(|r| r.ids.iter().any(|i| i == id))
+    }
+
     /// How many picks are still on their way.
     fn coming(&mut self, open: &[Stream]) -> usize {
         self.coming.retain(|(id, at)| at.elapsed() < ARRIVE && !open.iter().any(|s| s.id == *id && !s.unlisted));
@@ -298,20 +389,35 @@ impl State {
 }
 
 impl Prober {
-    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>) -> Self {
-        let results = std::fs::read(Self::path(&cfg)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>) -> Self {
+        let read = |file: &str| std::fs::read(Self::path(&cfg, file)).ok();
+        let results = read(CHECKS).and_then(|b| serde_json::from_slice(&b).ok());
+        let compared = read(COMPARED).and_then(|b| serde_json::from_slice(&b).ok());
         Self {
             cfg,
             api,
+            checker,
             state: Default::default(),
             results: Mutex::new(results.unwrap_or_default()),
+            compared: Mutex::new(compared.unwrap_or_default()),
             wake: Default::default(),
             looking: Semaphore::new(1),
         }
     }
 
-    fn path(cfg: &Config) -> PathBuf {
-        PathBuf::from(&cfg.data_dir).join("checks.json")
+    fn path(cfg: &Config, file: &str) -> PathBuf {
+        PathBuf::from(&cfg.data_dir).join(file)
+    }
+
+    pub fn compared(&self) -> HashMap<String, Compared> {
+        self.compared.lock().unwrap().clone()
+    }
+
+    /// Someone picked `a` and was sent to `b`, so see whether they really show the same thing.
+    pub fn doubt(&self, a: &str, b: &str) {
+        if self.cfg.check_channels && a != b {
+            self.state.lock().unwrap().doubts.push((a.into(), b.into(), Instant::now()));
+        }
     }
 
     pub fn results(&self) -> HashMap<String, History> {
@@ -320,35 +426,46 @@ impl Prober {
 
     pub fn progress(&self) -> Progress {
         let state = self.state.lock().unwrap();
-        let mut running: Vec<String> = state.running.keys().filter_map(|id| self.api.name(id)).collect();
+        let name = |id: &String| self.api.name(id).unwrap_or_default();
+        let mut running: Vec<String> =
+            state.running.values().map(|r| r.ids.iter().map(name).collect::<Vec<_>>().join(" with ")).collect();
         running.sort();
-        Progress { running, others: state.using }
+        Progress { running, others: state.using, waiting: state.waiting }
     }
 
     fn save(&self) {
-        let path = Self::path(&self.cfg);
-        let part = path.with_extension("part");
-        let saved = serde_json::to_vec(&*self.results.lock().unwrap())
-            .map_err(std::io::Error::other)
-            .and_then(|b| std::fs::write(&part, b))
-            .and_then(|()| std::fs::rename(&part, &path));
-        if let Err(e) = saved {
-            log::warn!("couldn't save the channel checks: {e}");
+        let checks = serde_json::to_vec(&*self.results.lock().unwrap());
+        let compared = serde_json::to_vec(&*self.compared.lock().unwrap());
+        for (file, text) in [(CHECKS, checks), (COMPARED, compared)] {
+            let path = Self::path(&self.cfg, file);
+            let part = path.with_extension("part");
+            let saved = text
+                .map_err(std::io::Error::other)
+                .and_then(|b| std::fs::write(&part, b))
+                .and_then(|()| std::fs::rename(&part, &path));
+            if let Err(e) = saved {
+                log::warn!("couldn't save {file}: {e}");
+            }
         }
     }
 
-    /// Stops the newest checks until this many are left. Says how many it stopped.
+    /// Stops the newest checks until they use no more streams than this. Says how many it freed.
     fn cut(state: &mut State, most: usize, spare: &str) -> usize {
-        let mut order: Vec<(Instant, String)> =
-            state.running.iter().filter(|(id, _)| *id != spare).map(|(id, r)| (r.begun, id.clone())).collect();
+        let mut order: Vec<(Instant, String)> = state
+            .running
+            .iter()
+            .filter(|(_, r)| !r.ids.iter().any(|i| i == spare))
+            .map(|(id, r)| (r.begun, id.clone()))
+            .collect();
         order.sort();
-        let extra = state.running.len().saturating_sub(most).min(order.len());
-        for (_, id) in order.iter().rev().take(extra) {
-            if let Some(Running { handle: Some(handle), .. }) = state.running.remove(id) {
+        let before = state.streams();
+        while state.streams() > most {
+            let Some((_, id)) = order.pop() else { break };
+            if let Some(Running { handle: Some(handle), .. }) = state.running.remove(&id) {
                 handle.abort();
             }
         }
-        extra
+        before - state.streams()
     }
 
     /// Someone picked a channel, so give a stream back now, before the pick goes through.
@@ -359,7 +476,10 @@ impl Prober {
         {
             let mut state = self.state.lock().unwrap();
             state.quiet_until = Some(Instant::now() + SETTLE);
-            let most = state.running.len().saturating_sub(1);
+            state.recent.retain(|r| r != id);
+            state.recent.push_front(id.to_string());
+            state.recent.truncate(RECENT);
+            let most = state.streams().saturating_sub(1);
             // If it's the channel being checked, they can share it until the check ends.
             Self::cut(&mut state, most, id);
         }
@@ -383,15 +503,15 @@ impl Prober {
         self.state.lock().unwrap().coming.push((id.to_string(), Instant::now()));
     }
 
-    /// Keeps the number of checks right. Says how many more could start.
-    async fn balance(&self) -> Result<usize, Error> {
+    /// Keeps the number of checks right. Says how many more streams they could use, and the most.
+    async fn balance(&self) -> Result<(usize, usize), Error> {
         let limit = self.api.stream_limit().await?;
         // The video check needs one of its own when it's on.
         let keep = self.cfg.check_keep_free.max(1) + i64::from(self.cfg.verify);
         let (streams, others, ours) = self.api.streams().await?;
         let mut state = self.state.lock().unwrap();
         // A check that just opened isn't a viewer.
-        let opening = streams.iter().filter(|s| s.unlisted && state.running.contains_key(&s.id)).count();
+        let opening = streams.iter().filter(|s| s.unlisted && state.uses(&s.id)).count();
         let others = others.saturating_sub(opening) + state.coming(&streams);
         for s in &streams {
             if let Some(r) = state.running.get_mut(&s.id) {
@@ -405,30 +525,168 @@ impl Prober {
         }
         state.using = others;
         if state.quiet_until.is_some_and(|t| t > Instant::now()) {
-            return Ok(0);
+            return Ok((0, most));
         }
         // One that was stopped may still be closing.
-        Ok(most.saturating_sub(state.running.len().max(ours + opening)))
+        Ok((most.saturating_sub(state.streams().max(ours + opening)), most))
     }
 
-    /// The channels worth checking next: new ones first, then failures, then the oldest results.
-    fn next(&self, channels: &[(String, String)], groups: &HashMap<String, String>, n: usize) -> Vec<String> {
-        let now = Utc::now().timestamp();
-        let state = self.state.lock().unwrap();
-        let mut results = self.results.lock().unwrap();
-        let mut due: Vec<(bool, i64, usize, &String)> = vec![];
-        for (i, (id, name)) in channels.iter().enumerate() {
-            let h = results.entry(id.clone()).or_default();
-            h.name.clone_from(name);
-            if let Some(group) = groups.get(id) {
-                h.group.clone_from(group);
-            }
-            if !state.running.contains_key(id) && !state.looking.contains(id) && h.due(now) {
-                due.push((!h.found.is_empty(), h.found.front().map_or(0, |f| f.at), i, id));
+    /// Channels to check for each reason, most urgent first, with how soon to check them again.
+    fn wanted(&self, app: &App, targets: &[Target], finder: &Finder) -> [(Vec<Job>, (i64, i64)); REASONS.len()] {
+        let usual = (AGAIN, AGAIN_FAILED);
+        let soon = (AGAIN_GAME, AGAIN_GAME_FAILED);
+        let one = |id: &str| Job::Try(id.to_string());
+        let now = Utc::now();
+
+        let day = now.timestamp() - 24 * 3600;
+        let sad: HashSet<String> = app
+            .cleaner
+            .rows()
+            .into_iter()
+            .filter(|r| !r.closed && r.playing.is_none())
+            .filter(|r| DateTime::parse_from_rfc3339(&r.time).is_ok_and(|t| t.timestamp() > day))
+            .map(|r| r.channel)
+            .collect();
+        let sad = targets.iter().filter(|t| sad.contains(&t.name)).map(|t| one(&t.id)).collect();
+
+        let steered = {
+            let mut state = self.state.lock().unwrap();
+            state.doubts.retain(|(_, _, at)| at.elapsed() < DOUBT_LASTS);
+            state.doubts.iter().map(|(a, b, _)| Job::Compare { a: a.clone(), b: b.clone(), steered: true }).collect()
+        };
+
+        let mut events = if self.cfg.event_channels > 0 { app.schedule.events() } else { vec![] };
+        events.retain(|e| {
+            e.stop + chrono::Duration::hours(1) > now && e.start < now + chrono::Duration::minutes(BEFORE_GAME)
+        });
+        events.sort_by_key(|e| (e.start > now, e.slot));
+        // Every game's first choice comes before any game's second.
+        let games = (0..PER_GAME)
+            .flat_map(|n| events.iter().filter_map(move |e| e.channels.get(n)))
+            .map(|(id, _)| one(id))
+            .collect();
+
+        let recent = self.state.lock().unwrap().recent.iter().map(|id| one(id)).collect();
+
+        let mut copies = vec![];
+        for group in finder.known().iter() {
+            copies.extend(group.iter().map(|m| one(&m.id)));
+            // The ones whose names don't settle it.
+            for m in group.iter().skip(1).filter(|m| m.sign == Sign::Look) {
+                copies.push(Job::Compare { a: m.id.clone(), b: group[0].id.clone(), steered: false });
             }
         }
-        due.sort();
-        due.into_iter().take(n).map(|(_, _, _, id)| id.clone()).collect()
+        // Then the rest, to catch a channel with the wrong guide.
+        for group in finder.known().iter() {
+            for m in group.iter().skip(1).filter(|m| m.sign == Sign::Same) {
+                copies.push(Job::Compare { a: m.id.clone(), b: group[0].id.clone(), steered: false });
+            }
+        }
+        let some = |main: bool| targets.iter().filter(|t| t.main == main).map(|t| one(&t.id)).collect();
+        [
+            (sad, soon),
+            (steered, usual),
+            (games, soon),
+            (recent, usual),
+            (copies, usual),
+            (some(true), usual),
+            (some(false), usual),
+        ]
+    }
+
+    fn is_due(&self, job: &Job, again: (i64, i64), now: i64) -> bool {
+        match job {
+            Job::Try(id) => self.results.lock().unwrap().get(id).is_none_or(|h| h.due(now, again)),
+            Job::Compare { a, b, .. } => {
+                // It needs two channels that work.
+                let results = self.results.lock().unwrap();
+                let works = |id: &str| results.get(id).and_then(|h| h.found.front()).is_none_or(Found::works);
+                works(a)
+                    && works(b)
+                    && self
+                        .compared
+                        .lock()
+                        .unwrap()
+                        .get(&pair_key(a, b))
+                        .is_none_or(|c| !c.settled() && now - c.at >= COMPARE_AGAIN)
+            }
+        }
+    }
+
+    /// The next jobs that fit in this many streams.
+    fn next(&self, wanted: &[(Vec<Job>, (i64, i64))], room: usize, most: usize) -> Vec<Job> {
+        let now = Utc::now().timestamp();
+        let mut waiting = [0; REASONS.len()];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut due: Vec<&Job> = vec![];
+        for (n, (jobs, again)) in wanted.iter().enumerate() {
+            let before = due.len();
+            for job in jobs {
+                if seen.insert(job.ids().join("|")) && self.is_due(job, *again, now) {
+                    due.push(job);
+                }
+            }
+            waiting[n] = due.len() - before;
+            // Ones that were never checked go first, and then the oldest results.
+            let results = self.results.lock().unwrap();
+            if !matches!(REASONS[n], "possible copies" | "games on now or soon") {
+                due[before..].sort_by_cached_key(|j| {
+                    j.ids().iter().filter_map(|id| results.get(id)?.found.front()).map(|f| f.at).max().unwrap_or(0)
+                });
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.waiting = waiting;
+        let comparing = |s: &State| s.running.values().any(|r| r.ids.len() > 1);
+        let (mut left, mut out): (usize, Vec<Job>) = (room, vec![]);
+        for job in due {
+            let ids = job.ids();
+            if left == 0 {
+                break;
+            }
+            if ids
+                .iter()
+                .any(|id| state.uses(id) || state.looking.contains(id) || out.iter().any(|j| j.ids().contains(id)))
+            {
+                continue;
+            }
+            if ids.len() > 1 {
+                // One comparison at a time, and only if two streams could ever be free.
+                if most < 2 || comparing(&state) || out.iter().any(|j| j.ids().len() > 1) {
+                    continue;
+                }
+                if left < 2 {
+                    // Hold this stream until another is free, or it would never get a turn.
+                    break;
+                }
+            }
+            left -= ids.len();
+            out.push(job.clone());
+        }
+        out
+    }
+
+    async fn compare(self: Arc<Self>, a: String, b: String, steered: bool) {
+        let score = self.checker.compare_live(&a, &b, "checks").await;
+        self.state.lock().unwrap().running.remove(&a);
+        let mut all = self.compared.lock().unwrap();
+        let c = all.entry(pair_key(&a, &b)).or_default();
+        (c.a, c.b, c.at) = (a.clone(), b.clone(), Utc::now().timestamp());
+        c.steered |= steered;
+        match score {
+            Ok(score) if score.is_match() => c.hits += 1,
+            Ok(_) => c.misses += 1,
+            Err(e) => log::debug!("checks: couldn't compare two channels: {e}"),
+        }
+        if all.len() > MOST_COMPARED {
+            let mut ages: Vec<(i64, String)> = all.iter().map(|(k, c)| (c.at, k.clone())).collect();
+            ages.sort();
+            for (_, k) in ages.into_iter().take(MOST_COMPARED / 10) {
+                all.remove(&k);
+            }
+        }
+        drop(all);
+        self.state.lock().unwrap().doubts.retain(|(x, y, _)| (x, y) != (&a, &b));
     }
 
     async fn check(self: Arc<Self>, id: String) {
@@ -465,32 +723,54 @@ impl Prober {
         self.state.lock().unwrap().looking.remove(&id);
     }
 
+    /// Keeps names and groups current, and forgets channels that are gone.
+    fn learn(&self, targets: &[Target], lineup: &[(String, String)], groups: &HashMap<String, String>) {
+        let here: HashSet<&String> = lineup.iter().map(|(id, _)| id).collect();
+        let mut results = self.results.lock().unwrap();
+        results.retain(|id, _| here.contains(id));
+        for t in targets {
+            results.entry(t.id.clone()).or_default();
+        }
+        // An event channel can use one that's hidden from the guide.
+        for (id, name) in lineup {
+            if let Some(h) = results.get_mut(id) {
+                h.name.clone_from(name);
+                h.group = groups.get(id).cloned().unwrap_or_default();
+            }
+        }
+    }
+
     pub async fn run(self: Arc<Self>, app: Arc<App>) {
         if !self.cfg.check_channels {
             return;
         }
         let mut quiet = Quiet::default();
-        let (mut channels, mut groups): (Vec<(String, String)>, HashMap<String, String>) = Default::default();
+        let mut targets: Vec<Target> = vec![];
         let mut loaded: Option<Instant> = None;
         let mut saved = Instant::now();
         loop {
             let work = async {
                 if loaded.is_none_or(|t| t.elapsed() > GROUPS_LAST) {
-                    channels = crate::web::worth_checking(&app).await?;
+                    targets = crate::web::worth_checking(&app).await?;
                     // Only for the page, so it isn't worth stopping for.
-                    groups = self.api.groups().await.unwrap_or_default();
-                    let _ = self.api.lineup(None).await;
+                    let groups = self.api.groups().await.unwrap_or_default();
                     self.api.load_logins().await;
-                    let ids: HashSet<&String> = channels.iter().map(|(id, _)| id).collect();
-                    self.results.lock().unwrap().retain(|id, _| ids.contains(id));
+                    self.learn(&targets, &self.api.lineup(None).await?, &groups);
                     loaded = Some(Instant::now());
                 }
-                let room = self.balance().await?;
-                for id in self.next(&channels, &groups, room) {
-                    let running = Running { begun: Instant::now(), handle: None, login: String::new() };
-                    self.state.lock().unwrap().running.insert(id.clone(), running);
-                    let task = tokio::spawn(self.clone().check(id.clone()));
-                    if let Some(r) = self.state.lock().unwrap().running.get_mut(&id) {
+                let (room, most) = self.balance().await?;
+                if room == 0 {
+                    return Ok(());
+                }
+                for job in self.next(&self.wanted(&app, &targets, &app.finder), room, most) {
+                    let key = job.ids()[0].clone();
+                    let running = Running { ids: job.ids(), begun: Instant::now(), handle: None, login: String::new() };
+                    self.state.lock().unwrap().running.insert(key.clone(), running);
+                    let task = match job {
+                        Job::Try(id) => tokio::spawn(self.clone().check(id)),
+                        Job::Compare { a, b, steered } => tokio::spawn(self.clone().compare(a, b, steered)),
+                    };
+                    if let Some(r) = self.state.lock().unwrap().running.get_mut(&key) {
                         r.handle = Some(task.abort_handle());
                     }
                 }
@@ -631,11 +911,18 @@ mod tests {
         let mut state = State::default();
         for (i, id) in ["a", "b", "c"].iter().enumerate() {
             let begun = begun + Duration::from_secs(i as u64);
-            state.running.insert(id.to_string(), Running { begun, handle: None, login: String::new() });
+            state.running.insert(
+                id.to_string(),
+                Running { ids: vec![id.to_string()], begun, handle: None, login: String::new() },
+            );
         }
         assert_eq!(Prober::cut(&mut state, 2, "c"), 1);
         assert!(state.running.contains_key("c") && !state.running.contains_key("b"));
         assert_eq!(Prober::cut(&mut state, 0, ""), 2);
+        // A comparison needs both of its streams, so losing one ends it.
+        let ids = vec!["d".to_string(), "e".to_string()];
+        state.running.insert("d".into(), Running { ids, begun, handle: None, login: String::new() });
+        assert_eq!((state.streams(), Prober::cut(&mut state, 1, "")), (2, 2));
     }
 
     #[test]
@@ -644,9 +931,10 @@ mod tests {
             found: [Found { at, start, height: 720, ..Default::default() }].into(),
             ..Default::default()
         };
-        assert!(History::default().due(0));
-        assert!(!h(0, Some(1.0)).due(3700) && h(0, None).due(3700));
-        assert!(h(0, Some(1.0)).due(AGAIN));
+        let (usual, game) = ((AGAIN, AGAIN_FAILED), (AGAIN_GAME, AGAIN_GAME_FAILED));
+        assert!(History::default().due(0, usual));
+        assert!(!h(0, Some(1.0)).due(3700, usual) && h(0, None).due(3700, usual));
+        assert!(h(0, Some(1.0)).due(AGAIN, usual) && h(0, Some(1.0)).due(3700, game));
     }
 
     #[test]
@@ -672,5 +960,49 @@ mod tests {
         );
         assert_eq!((groups[0].start, groups[1].worked, groups[1].troubled), (Some(2.0), 1, 1));
         assert_eq!((logins.len(), logins[0].checks, logins[0].worked), (1, 5, 4));
+    }
+
+    #[test]
+    fn urgent_checks_come_first() {
+        let cfg = Config::from_lookup(|n| match n {
+            "DISPATCHARR_URL" => Some("http://tv".into()),
+            "DATA_DIR" => Some("/nonexistent".into()),
+            _ => None,
+        });
+        let cfg = Arc::new(cfg.unwrap());
+        let api = Arc::new(Dispatcharr::new(cfg.clone()));
+        let p = Prober::new(cfg.clone(), api.clone(), Arc::new(Checker::new(cfg, api)));
+        let one = |id: &str| Job::Try(id.into());
+        let two = |a: &str, b: &str| Job::Compare { a: a.into(), b: b.into(), steered: false };
+        let (usual, soon) = ((AGAIN, AGAIN_FAILED), (AGAIN_GAME, AGAIN_GAME_FAILED));
+        let wanted = [
+            (vec![], soon),
+            (vec![], usual),
+            (vec![one("game")], soon),
+            (vec![], usual),
+            (vec![two("a", "b")], usual),
+            (vec![], usual),
+            (vec![one("game"), one("old"), one("new")], usual),
+        ];
+        let now = Utc::now().timestamp();
+        let good = |at| History {
+            found: [Found { at, start: Some(1.0), height: 720, ..Default::default() }].into(),
+            ..Default::default()
+        };
+        p.results.lock().unwrap().insert("old".into(), good(now - AGAIN - 10));
+        assert_eq!(p.next(&wanted, 3, 3), [one("game"), two("a", "b")]);
+        assert_eq!(p.state.lock().unwrap().waiting, [0, 0, 1, 0, 1, 0, 2]);
+        // An hour later the game's channel is due again, but others aren't.
+        p.results.lock().unwrap().insert("game".into(), good(now - 3600));
+        assert_eq!(p.next(&wanted, 1, 3), [one("game")]);
+        p.results.lock().unwrap().insert("game".into(), good(now));
+        // One stream isn't enough to compare, so it's held until there are two.
+        assert!(p.next(&wanted, 1, 3).is_empty());
+        // With only one to use at all, comparing never blocks the rest.
+        assert_eq!(p.next(&wanted, 1, 1), [one("new")]);
+        // Once settled, it isn't compared again.
+        let hit = Compared { hits: 1, ..Default::default() };
+        p.compared.lock().unwrap().insert(pair_key("b", "a"), hit);
+        assert_eq!(p.next(&wanted, 3, 3), [one("new"), one("old")]);
     }
 }

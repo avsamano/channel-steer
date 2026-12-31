@@ -64,7 +64,7 @@ async fn main() -> ExitCode {
     let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
     let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
     let refresher = Arc::new(Refresher::new(cfg.clone()));
-    let prober = Arc::new(Prober::new(cfg.clone(), api.clone()));
+    let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
     let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
     tokio::spawn(self_check(api.clone(), cfg.clone(), cleaner.clone()));
     if cfg.verify {
@@ -93,7 +93,9 @@ async fn main() -> ExitCode {
         cleaner: cleaner.clone(),
         prober: prober.clone(),
         refresher: refresher.clone(),
+        finder: Default::default(),
     });
+    tokio::spawn(app.finder.clone().run(app.clone()));
     tokio::spawn(refresher.run(app.clone()));
     tokio::spawn(cleaner.run(app.clone()));
     tokio::spawn(prober.run(app.clone()));

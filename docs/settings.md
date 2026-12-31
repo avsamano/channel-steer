@@ -31,13 +31,14 @@ Set these as environment variables on the container, then recreate it. A blank v
 | `ABANDONED_SECONDS` | `20` | How long a channel has to start playing once its video arrives, from 10 to 600 |
 | `REFRESH_GUIDE` | `false` | `true` has Jellyfin [refresh its guide](guide.md#refreshing-by-itself) when something changed. Needs the two Jellyfin settings |
 | `CHECK_CHANNELS` | `false` | `true` uses idle streams to [try your channels](checks.md) and records which ones work. Uses a lot of data |
+| `PREFERRED_GROUPS` | None | Channel groups with the best versions, best first, separated by commas. Used to choose the main [copy](copies.md) of a channel |
 | `CHECK_KEEP_FREE` | `1` | Provider streams the checks always leave free, at least 1 |
 | `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
 | `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
 | `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
 | `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
 | `PORT` | `9292` | The port inside the container |
-| `DATA_DIR` | `/data` | Where the decision log, stream log, channel checks, event schedule, last guide refresh, channel numbers, and local stations are kept inside the container |
+| `DATA_DIR` | `/data` | Where the decision log, stream log, channel checks, picture comparisons, event schedule, last guide refresh, channel numbers, and local stations are kept inside the container |
 | `TZ` | `Etc/UTC` | Your time zone, for log times |
 | `PUID` / `PGID` | `1000` | The user and group that own the data files |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |

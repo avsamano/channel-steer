@@ -74,6 +74,8 @@ pub struct Config {
     pub refresh_guide: bool,
     /// Try channels with streams nobody is using.
     pub check_channels: bool,
+    /// Channel groups with the best versions, best first, in `norm` form.
+    pub preferred_groups: Vec<String>,
     /// Streams those checks always leave alone.
     pub check_keep_free: i64,
 }
@@ -185,6 +187,7 @@ impl Config {
             jellyfin_key,
             refresh_guide,
             check_channels: yes("CHECK_CHANNELS", "false"),
+            preferred_groups: text("PREFERRED_GROUPS", "").split(',').map(norm).filter(|g| !g.is_empty()).collect(),
             check_keep_free: number::<i64>("CHECK_KEEP_FREE", text("CHECK_KEEP_FREE", "1"))?.max(1),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),

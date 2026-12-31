@@ -1,0 +1,425 @@
+//! Finds channels that are copies of each other, from what they show all day.
+//!
+//! Names can't settle it. Two stations can share one, and one channel can have several. So two
+//! channels have to have the same schedule first. Names can only rule a match out, or say that
+//! the picture has to be compared before anyone believes it.
+
+use crate::config::Config;
+use crate::dispatcharr::root;
+use crate::guide::{attribute, decode, element, find, path_for, time};
+use crate::listing::{Listing, norm};
+use crate::locals::{is_station, network_of};
+use crate::order::copy_of;
+use crate::probe::{Compared, History};
+use crate::web::App;
+use chrono::Utc;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How much of the guide to compare.
+const HOURS: i64 = 30;
+/// With fewer listings, or fewer different ones, a schedule is too vague to compare.
+const LISTINGS: usize = 12;
+const TITLES: usize = 8;
+/// Guides of the same channel can differ a little.
+const ALIKE: f64 = 0.9;
+/// A program on more channels than this is something like paid programming.
+const COMMON: usize = 80;
+
+/// A channel that could have copies.
+#[derive(Clone, Debug, Default)]
+pub struct Target {
+    pub id: String,
+    pub name: String,
+    /// In a section near the top of the guide, where people look first.
+    pub main: bool,
+}
+
+/// How sure the guide is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sign {
+    /// The same schedule and the same name.
+    Same,
+    /// The same schedule, but only the picture can say whether it's the same channel.
+    Look,
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+    pub sign: Sign,
+}
+
+/// Copies of one channel, in lineup order.
+pub type Group = Vec<Member>;
+
+type Schedule = Vec<(i64, u64)>;
+
+fn alike(a: &Schedule, b: &Schedule) -> bool {
+    let (mut i, mut j, mut both) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, both) = (i + 1, j + 1, both + 1),
+        }
+    }
+    both as f64 >= ALIKE * (a.len() + b.len() - both) as f64
+}
+
+/// What two names say about channels with the same schedule. None rules them out.
+fn sign(a: &str, b: &str) -> Option<Sign> {
+    let (x, y) = (norm(a), norm(b));
+    let has = |text: &str, any: &[&str]| text.split(' ').any(|w| any.contains(&w));
+    // A 4K channel is worth keeping next to the ordinary one.
+    let sharp = |t: &str| has(t, &["4k", "uhd", "3840p"]);
+    let feed = |t: &str| (has(t, &["west", "pacific"]), has(t, &["mountain"]));
+    let english = |n: &str| Listing { channel: n.to_string(), ..Default::default() }.is_english();
+    if sharp(&x) != sharp(&y) || feed(&x) != feed(&y) || english(a) != english(b) {
+        return None;
+    }
+    let (p, q) = (copy_of(a), copy_of(b));
+    // "HGTV US" is HGTV, and "SundanceTV" is Sundance TV. "A&E Canada" may not be A&E.
+    let bare = |t: &str| t.split(' ').filter(|w| !matches!(*w, "us" | "usa")).collect::<String>();
+    if bare(&p) == bare(&q) && !bare(&p).is_empty() {
+        return Some(Sign::Same);
+    }
+    // Stations of one network share most of a day.
+    let local = |n: &str| is_station(n) || network_of(n).is_some();
+    if local(a) || local(b) {
+        return None;
+    }
+    let numbers = |t: &str| -> BTreeSet<String> {
+        t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(str::to_string).collect()
+    };
+    let (m, n) = (numbers(&p), numbers(&q));
+    (m.is_empty() || n.is_empty() || m == n).then_some(Sign::Look)
+}
+
+/// Reads schedules out of a guide as it arrives.
+struct Reader {
+    from: i64,
+    held: Vec<u8>,
+    searched: usize,
+    names: HashMap<String, String>,
+    shows: HashMap<String, Schedule>,
+}
+
+impl Reader {
+    fn new(now: i64) -> Self {
+        Self { from: now, held: vec![], searched: 0, names: HashMap::new(), shows: HashMap::new() }
+    }
+
+    fn push(&mut self, piece: &[u8]) {
+        const END: &[u8] = b"</programme>";
+        self.held.extend_from_slice(piece);
+        let (mut done, mut from) = (0, self.searched);
+        while let Some(at) = find(&self.held[from..], END) {
+            let end = from + at + END.len();
+            let block = String::from_utf8_lossy(&self.held[done..end]).into_owned();
+            self.block(&block);
+            (done, from) = (end, end);
+        }
+        self.held.drain(..done);
+        self.searched = self.held.len().saturating_sub(END.len());
+    }
+
+    fn block(&mut self, text: &str) {
+        let start = text.find("<programme").unwrap_or(0);
+        for channel in text[..start].split("<channel ").skip(1) {
+            let channel = format!("<channel {channel}");
+            if let (Some(id), Some((name, _))) = (attribute(&channel, "id"), element(&channel, "display-name")) {
+                self.names.insert(id, decode(&channel[name]));
+            }
+        }
+        let show = &text[start..];
+        let Some(at) = time(attribute(show, "start")).map(|t| t.timestamp()) else { return };
+        if at < self.from || at >= self.from + HOURS * 3600 {
+            return;
+        }
+        if let (Some(id), Some((title, _))) = (attribute(show, "channel"), element(show, "title")) {
+            let mut hash = DefaultHasher::new();
+            norm(&decode(&show[title])).hash(&mut hash);
+            self.shows.entry(id).or_default().push((at / 60, hash.finish()));
+        }
+    }
+
+    /// Each lineup row's schedule. Several channels can have one name, so the number comes first.
+    fn schedules(mut self, lineup: &[(String, String, String)]) -> HashMap<String, Schedule> {
+        let mut by_number: HashMap<&str, usize> = HashMap::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        for (i, (number, _, name)) in lineup.iter().enumerate() {
+            by_number.insert(number, i);
+            by_name.entry(norm(name)).or_insert(i);
+        }
+        let mut out = HashMap::new();
+        for (guide_id, mut shows) in std::mem::take(&mut self.shows) {
+            let name = self.names.get(&guide_id).map(|n| norm(n)).unwrap_or_default();
+            let number = by_number.get(guide_id.as_str()).filter(|i| name.is_empty() || norm(&lineup[**i].2) == name);
+            let Some(row) = number.or_else(|| by_name.get(&name)) else { continue };
+            shows.sort_unstable();
+            shows.dedup();
+            let titles: HashSet<u64> = shows.iter().map(|(_, t)| *t).collect();
+            if shows.len() >= LISTINGS && titles.len() >= TITLES {
+                out.insert(lineup[*row].1.clone(), shows);
+            }
+        }
+        out
+    }
+}
+
+/// Puts copies together. Every channel in a group has to match all the others.
+fn group(targets: &[Target], schedules: &HashMap<String, Schedule>) -> Vec<Group> {
+    let mut on: HashMap<(i64, u64), Vec<usize>> = HashMap::new();
+    for (i, t) in targets.iter().enumerate() {
+        for show in schedules.get(&t.id).into_iter().flatten() {
+            on.entry(*show).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![];
+    let mut group_of: HashMap<usize, usize> = HashMap::new();
+    for (i, t) in targets.iter().enumerate() {
+        let Some(mine) = schedules.get(&t.id) else { continue };
+        let shared = |show| on.get(show).filter(|c| c.len() <= COMMON).into_iter().flatten();
+        let near: BTreeSet<usize> = mine.iter().flat_map(shared).filter_map(|j| group_of.get(j)).copied().collect();
+        let fits = |g: &&usize| {
+            groups[**g]
+                .iter()
+                .all(|j| alike(mine, &schedules[&targets[*j].id]) && sign(&targets[*j].name, &t.name).is_some())
+        };
+        let g = near.iter().find(fits).copied().unwrap_or_else(|| {
+            groups.push(vec![]);
+            groups.len() - 1
+        });
+        groups[g].push(i);
+        group_of.insert(i, g);
+    }
+    groups
+        .into_iter()
+        .filter(|g| g.len() > 1)
+        .map(|g| {
+            let first = &targets[g[0]].name;
+            let member = |i: usize| {
+                let t = &targets[i];
+                Member { id: t.id.clone(), name: t.name.clone(), sign: sign(first, &t.name).unwrap_or(Sign::Look) }
+            };
+            g.into_iter().map(member).collect()
+        })
+        .collect()
+}
+
+/// What the pictures said about a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picture {
+    NotYet,
+    Matches,
+    Differs,
+}
+
+pub fn picture(compared: Option<&Compared>) -> Picture {
+    match compared {
+        Some(c) if c.hits > 0 => Picture::Matches,
+        Some(c) if c.misses >= crate::probe::MISSES => Picture::Differs,
+        _ => Picture::NotYet,
+    }
+}
+
+/// Which copy should be the main one: one that works, from the best group, with the best picture.
+/// Smaller is better.
+pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) -> (bool, usize, usize, u32, usize) {
+    let none = History::default();
+    let h = history.unwrap_or(&none);
+    let worked = h.found.iter().filter(|f| f.works()).count();
+    // One failure says little.
+    let broken = h.found.len() >= 2 && worked * 2 < h.found.len();
+    let group = norm(group);
+    let liked = cfg.preferred_groups.iter().position(|g| *g == group).unwrap_or(usize::MAX);
+    let last = h.found.iter().find(|f| f.works());
+    let troubles = last.map_or(0, |f| f.problems().len());
+    (broken, liked, troubles, u32::MAX - last.map_or(0, |f| f.height), place)
+}
+
+pub struct Finder {
+    found: Mutex<Option<Arc<Vec<Group>>>>,
+    reading: tokio::sync::Mutex<()>,
+}
+
+impl Default for Finder {
+    fn default() -> Self {
+        Self { found: Mutex::new(None), reading: Default::default() }
+    }
+}
+
+impl Finder {
+    /// The copies found last.
+    pub fn known(&self) -> Arc<Vec<Group>> {
+        self.found.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    /// The copies, reading the guide first if that hasn't been done.
+    pub async fn get(&self, app: &App) -> Result<Arc<Vec<Group>>, String> {
+        let _one_at_a_time = self.reading.lock().await;
+        if let Some(found) = self.found.lock().unwrap().clone() {
+            return Ok(found);
+        }
+        self.read(app).await
+    }
+
+    async fn read(&self, app: &App) -> Result<Arc<Vec<Group>>, String> {
+        let (targets, lineup) = tokio::try_join!(crate::web::worth_checking(app), app.api.numbered())?;
+        let mut from = app.api.guide(&path_for(&app.cfg.lineup_path)).await?;
+        let mut reader = Reader::new(Utc::now().timestamp());
+        while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
+            reader.push(&piece);
+        }
+        if find(&reader.held, b"</tv>").is_none() {
+            return Err("the guide was cut short".into());
+        }
+        let work = move || group(&targets, &reader.schedules(&lineup));
+        let found = Arc::new(tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?);
+        log::info!("copies: {} channels have at least one", found.len());
+        *self.found.lock().unwrap() = Some(found.clone());
+        Ok(found)
+    }
+
+    /// Reads the guide again whenever Dispatcharr has a new one.
+    pub async fn run(self: Arc<Self>, app: Arc<App>) {
+        if !app.cfg.check_channels {
+            return;
+        }
+        let mut quiet = crate::quiet::Quiet::default();
+        let mut last: Option<(String, Instant)> = None;
+        loop {
+            let work = async {
+                let Some(guide) = app.api.guide_updated().await? else { return Ok(()) };
+                let old = |(g, at): &(String, Instant)| *g != guide || at.elapsed() > Duration::from_secs(6 * 3600);
+                if last.as_ref().is_none_or(old) {
+                    let _one_at_a_time = self.reading.lock().await;
+                    self.read(&app).await?;
+                    last = Some((guide, Instant::now()));
+                }
+                Ok::<_, String>(())
+            };
+            match work.await {
+                Err(e) if quiet.failed(&e, Instant::now()) => log::warn!("couldn't look for copies: {e}"),
+                Ok(()) if quiet.worked() => log::info!("looking for copies works again"),
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Found;
+
+    #[test]
+    fn what_names_can_say() {
+        assert_eq!(sign("HBO", "US: HBO HD"), Some(Sign::Same));
+        assert_eq!(sign("HGTV US", "HGTV"), Some(Sign::Same));
+        assert_eq!(sign("SundanceTV", "US - Sundance TV"), Some(Sign::Same));
+        assert_eq!(sign("A&E", "A&E Canada"), Some(Sign::Look));
+        assert_eq!(sign("ActionMax", "Cinemax Action"), Some(Sign::Look));
+        assert_eq!(sign("TCM", "Turner Classic Movies"), Some(Sign::Look));
+        for (a, b) in [
+            ("HBO", "HBO West"),
+            ("ESPN", "ESPN 4K"),
+            ("Sky Sports 1", "Sky Sports 2"),
+            ("FOX (Springfield)", "FOX (Shelbyville)"),
+            ("FOX", "FOX (Springfield)"),
+            ("CNN", "CNN en Español"),
+        ] {
+            assert_eq!(sign(a, b), None, "{a} and {b}");
+        }
+        assert_eq!(sign("FOX (Springfield)", "FOX (Springfield) HD"), Some(Sign::Same));
+    }
+
+    /// A number, a name, and what's on each hour.
+    type Shown<'a> = (&'a str, &'a str, &'a dyn Fn(i64) -> String);
+
+    fn guide(channels: &[Shown]) -> Reader {
+        let now = 1_800_000_000;
+        let at = |h: i64| {
+            chrono::DateTime::from_timestamp(now + h * 3600, 0).unwrap().format("%Y%m%d%H%M%S +0000").to_string()
+        };
+        let mut text = "<tv>".to_string();
+        for (id, name, _) in channels {
+            text += &format!("<channel id=\"{id}\"><display-name>{name}</display-name></channel>\n");
+        }
+        for (id, _, title) in channels {
+            for h in 0..24 {
+                let title = title(h);
+                text += &format!(
+                    "<programme start=\"{}\" stop=\"{}\" channel=\"{id}\"><title>{title}</title></programme>\n",
+                    at(h),
+                    at(h + 1)
+                );
+            }
+        }
+        text += "</tv>";
+        let mut reader = Reader::new(now);
+        // Pieces that end anywhere.
+        text.as_bytes().chunks(97).for_each(|p| reader.push(p));
+        reader
+    }
+
+    #[test]
+    fn copies_have_the_same_day() {
+        let drama = |h: i64| format!("Drama {h}");
+        let shifted = |h: i64| format!("Drama {}", h - 3);
+        let close = |h: i64| if h == 5 { "Special".into() } else { format!("Drama {h}") };
+        let news = |_: i64| "News".to_string();
+        let channels: &[Shown] = &[
+            ("1", "Harbor TV", &drama),
+            ("2", "Harbor TV", &close),
+            ("3", "Harbor TV", &shifted),
+            ("4", "HTV Classics", &drama),
+            ("5", "All News", &news),
+            ("6", "All News", &news),
+            ("7", "FOX (Springfield)", &drama),
+        ];
+        let lineup: Vec<_> =
+            channels.iter().map(|(n, name, _)| (n.to_string(), format!("id{n}"), name.to_string())).collect();
+        let targets: Vec<Target> =
+            lineup.iter().map(|(_, id, name)| Target { id: id.clone(), name: name.clone(), main: true }).collect();
+        let found = group(&targets, &guide(channels).schedules(&lineup));
+        let ids: Vec<Vec<(&str, Sign)>> =
+            found.iter().map(|g| g.iter().map(|m| (m.id.as_str(), m.sign)).collect()).collect();
+        // The third is another feed, the news is too vague, and the station could be from anywhere.
+        assert_eq!(ids, [[("id1", Sign::Same), ("id2", Sign::Same), ("id4", Sign::Look)]]);
+    }
+
+    #[test]
+    fn the_best_copy_is_the_main_one() {
+        let cfg = Config::from_lookup(|n| match n {
+            "DISPATCHARR_URL" => Some("http://tv".into()),
+            "PREFERRED_GROUPS" => Some("Hand Picked, Sports".into()),
+            _ => None,
+        })
+        .unwrap();
+        let h = |works: &[bool], height: u32| History {
+            found: works
+                .iter()
+                .map(|w| Found {
+                    start: w.then_some(2.0),
+                    height: if *w { height } else { 0 },
+                    fps: 30,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let good = rank(&cfg, "hand picked", Some(&h(&[true, true], 720)), 5);
+        assert!(good < rank(&cfg, "Sports", Some(&h(&[true], 1080)), 0));
+        assert!(rank(&cfg, "Sports", None, 9) < rank(&cfg, "Other", Some(&h(&[true], 1080)), 0));
+        // One failure isn't enough to lose its place, but failing most of the time is.
+        assert!(rank(&cfg, "Hand Picked", Some(&h(&[false], 0)), 5) < rank(&cfg, "Other", None, 0));
+        assert!(rank(&cfg, "Hand Picked", Some(&h(&[false, false, true], 720)), 5) > rank(&cfg, "Other", None, 0));
+        assert!(rank(&cfg, "Other", Some(&h(&[true], 1080)), 5) < rank(&cfg, "Other", Some(&h(&[true], 720)), 0));
+    }
+}

@@ -184,7 +184,7 @@ impl Checker {
                 return Ok(());
             }
             let score = tokio::select! {
-                s = self.compare_live(&id, &partner.id) => match s {
+                s = self.compare_live(&id, &partner.id, "watching") => match s {
                     Ok(score) => score,
                     Err(e) => {
                         self.ledger.lock().unwrap().postpone(partner.pair.clone(), Instant::now());
@@ -248,9 +248,9 @@ impl Checker {
             .collect())
     }
 
-    async fn compare_live(&self, a: &str, b: &str) -> Result<Score, Error> {
-        // The name stays the same, so anything left by a crash is replaced by the next check.
-        let dir = Scratch::new(&format!("channel-steer-{}", self.cfg.port)).map_err(|e| e.to_string())?;
+    /// `job` names the folder. It stays the same, so anything left by a crash is replaced later.
+    pub async fn compare_live(&self, a: &str, b: &str, job: &str) -> Result<Score, Error> {
+        let dir = Scratch::new(&format!("channel-steer-{}-{job}", self.cfg.port)).map_err(|e| e.to_string())?;
         let (a, b) = tokio::try_join!(self.record(a, &dir.0, "a"), self.record(b, &dir.0, "b"))?;
         drop(dir);
         tokio::task::spawn_blocking(move || fingerprint::compare(&a, &b)).await.map_err(|e| e.to_string())

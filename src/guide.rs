@@ -96,7 +96,7 @@ fn label(raw: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     static CODE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos));").unwrap());
     if !text.contains('&') {
@@ -124,7 +124,7 @@ fn encode(text: &str) -> String {
 }
 
 /// The first `<name>text</name>` in a listing: where its text is, and where the element ends.
-fn element(xml: &str, name: &str) -> Option<(std::ops::Range<usize>, usize)> {
+pub(crate) fn element(xml: &str, name: &str) -> Option<(std::ops::Range<usize>, usize)> {
     let mut from = 0;
     loop {
         let at = from + xml[from..].find(&format!("<{name}"))?;
@@ -143,7 +143,7 @@ fn element(xml: &str, name: &str) -> Option<(std::ops::Range<usize>, usize)> {
     }
 }
 
-fn attribute(xml: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(xml: &str, name: &str) -> Option<String> {
     let tag = &xml[..xml.find('>')?];
     let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
     Some(decode(&tag[at..at + tag[at..].find('"')?]))
@@ -158,7 +158,7 @@ fn set_attribute(xml: &str, name: &str, value: &str) -> String {
     format!("{}{}{}", &xml[..from], encode(value), &xml[to..])
 }
 
-fn time(text: Option<String>) -> Option<DateTime<Utc>> {
+pub(crate) fn time(text: Option<String>) -> Option<DateTime<Utc>> {
     let text = text?;
     DateTime::parse_from_str(&text, "%Y%m%d%H%M%S %z").ok().map(|t| t.with_timezone(&Utc))
 }
@@ -657,7 +657,7 @@ impl Repairer {
     }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut from = 0;
     while let Some(i) = hay[from..].iter().position(|b| *b == first) {

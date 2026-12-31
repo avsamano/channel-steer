@@ -7,6 +7,7 @@
 
 pub mod abandoned;
 pub mod config;
+pub mod copies;
 pub mod dispatcharr;
 pub mod events;
 pub mod fingerprint;

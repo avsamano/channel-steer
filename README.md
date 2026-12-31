@@ -23,6 +23,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 - Can close streams that Jellyfin leaves open with nobody watching (off by default)
 - Can use idle streams to learn which channels work, how fast they start, and how good they look (off by default)
+- Has a page that finds several copies of one channel by what they show, not by name, and picks the best one
 
 ## Example
 
@@ -53,6 +54,7 @@ The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki).
 | [Channel Order](https://github.com/avsamano/channel-steer/wiki/Channel-Order) | Sorting channels into sections, choosing numbers, and hiding empty channels |
 | [Abandoned Streams](https://github.com/avsamano/channel-steer/wiki/Abandoned-Streams) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
 | [Channel Checks](https://github.com/avsamano/channel-steer/wiki/Channel-Checks) | Using idle streams to learn which channels work |
+| [Copies](https://github.com/avsamano/channel-steer/wiki/Copies) | Finding several versions of one channel, and which is best |
 | [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
@@ -82,6 +84,7 @@ cargo run
 | `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
 | `abandoned.rs` | Closing streams nobody is watching |
 | `refresh.rs` | Having Jellyfin refresh its guide |
+| `copies.rs` | Finding copies of a channel by what they show |
 | `probe.rs` | Trying channels with idle streams |
 | `dispatcharr.rs`, `jellyfin.rs` | Dispatcharr's and Jellyfin's APIs |
 

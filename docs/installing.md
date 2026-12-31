@@ -98,10 +98,11 @@ Most setups only need the first two settings above. [Settings](settings.md) list
 | The decision log in `/data` | About 10 MB, in two files |
 | The stream log in `/data` | About 2 MB, in two files |
 | The channel checks in `/data` | A few MB. Each channel keeps its last 12 results |
+| Picture comparisons in `/data` | Under 1 MB. It keeps the last 3,000 |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Your local stations in `/data` | A few KB. Each lookup replaces it |
-| Recordings for the video check | A few MB, deleted after each check |
+| Recordings for comparing pictures | A few MB, deleted after each comparison |
 | The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
 
 If you create the container in a Docker app, look for a log size setting there, or set a limit for all containers in Docker's own settings.
