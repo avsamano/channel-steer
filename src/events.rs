@@ -53,12 +53,12 @@ pub struct Event {
 }
 
 impl Event {
-    /// The title with its sport, like "🏒 NHL: Rangers at Bruins". Jellyfin's TV guide shows nothing else.
+    /// The title with its sport, like "NHL: Rangers at Bruins". Jellyfin's TV guide shows nothing
+    /// else. The symbol stays out, because some TV apps, like Roku's, show a square for it.
     pub fn full_title(&self) -> String {
         let named =
             self.sport.is_empty() || format!(" {} ", norm(&self.title)).contains(&format!(" {} ", norm(&self.sport)));
-        let title = if named { self.title.clone() } else { format!("{}: {}", self.sport, self.title) };
-        format!("{} {title}", self.symbol).trim().to_string()
+        if named { self.title.clone() } else { format!("{}: {}", self.sport, self.title) }
     }
 }
 
@@ -239,8 +239,8 @@ pub fn plan(
                 stop,
                 title,
                 label,
-                sport: sport.map_or("", |s| s.name).into(),
-                symbol: sport.map_or("", |s| s.symbol).into(),
+                symbol: sport.as_ref().map_or("", |s| s.symbol).into(),
+                sport: sport.map(|s| s.name).unwrap_or_default(),
                 about: g
                     .members
                     .iter()
@@ -318,6 +318,17 @@ pub fn current(events: &[Event], slot: usize, now: DateTime<Utc>) -> Option<&Eve
         .or_else(|| mine().filter(|e| e.stop <= now && now - e.stop <= Duration::minutes(LATE)).max_by_key(|e| e.stop))
 }
 
+/// Without emoji, which some TV apps show as squares.
+fn plain(text: &str) -> String {
+    static EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"[\x{1F000}-\x{1FAFF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{FE0F}\x{200D}\x{20E3}\x{E0020}-\x{E007F}]",
+        )
+        .unwrap()
+    });
+    EMOJI.replace_all(text, "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn encode(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -346,8 +357,8 @@ pub fn xml(events: &[Event], numbers: &[Option<String>]) -> String {
             "  <programme start=\"{}\" stop=\"{}\" channel=\"{number}\">\n    <title>{}</title>\n    <desc>{}</desc>\n    <category>Sports</category>\n",
             time(e.start),
             time(e.stop),
-            encode(&e.full_title()),
-            encode(&about)
+            encode(&plain(&e.full_title())),
+            encode(&plain(&about))
         );
         if let Some(icon) = &e.icon {
             let _ = writeln!(out, "    <icon src=\"{}\" />", encode(icon));
@@ -651,10 +662,16 @@ mod tests {
         let mut events = planned(evening(), &[], 1, &["Cavaliers"]);
         events[0].title = "Q&A <Live>".into();
         let out = xml(&events, &[Some("0.01".into())]);
-        assert!(
-            out.contains("<title>🏀 NBA: Q&amp;A &lt;Live&gt;</title>") && out.contains("channel=\"0.01\""),
-            "{out}"
-        );
+        assert!(out.contains("<title>NBA: Q&amp;A &lt;Live&gt;</title>") && out.contains("channel=\"0.01\""), "{out}");
         assert!(out.contains("NBA Basketball. A game. On Hoops."), "{out}");
+    }
+
+    #[test]
+    fn emoji_stay_out_of_the_guide() {
+        assert_eq!(
+            plain("🏀 College basketball • Women | 🏟️ Harbor Coliseum | 📺 ESPN+"),
+            "College basketball • Women | Harbor Coliseum | ESPN+"
+        );
+        assert_eq!(plain("Montréal at Atlético – 7½ points"), "Montréal at Atlético – 7½ points");
     }
 }

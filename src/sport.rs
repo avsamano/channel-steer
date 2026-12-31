@@ -5,9 +5,9 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 /// A short name to put before the teams, and a symbol that's quick to spot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sport {
-    pub name: &'static str,
+    pub name: String,
     pub symbol: &'static str,
 }
 
@@ -87,39 +87,23 @@ const SPORTS: &[(&str, &str, &str)] = &[
 /// The leagues whose teams are in the built-in list.
 const PRO: &[(&str, &str, &str)] =
     &[("nfl", "NFL", "🏈"), ("nba", "NBA", "🏀"), ("nhl", "NHL", "🏒"), ("mlb", "MLB", "⚾")];
-/// A college game in one of the sports above.
-const COLLEGE: &[(&str, &str, &str)] = &[
-    ("basketball", "College", "🏀"),
-    ("football", "College", "🏈"),
-    ("hockey", "College", "🏒"),
-    ("softball", "College", "🥎"),
-    ("baseball", "College", "⚾"),
-    ("soccer", "College", "⚽"),
-    ("volleyball", "College", "🏐"),
-    ("lacrosse", "College", "🥍"),
-    ("wrestling", "College", "🤼"),
-];
-
 type Rules = Vec<(Regex, Sport)>;
 
 fn rules(list: &[(&str, &'static str, &'static str)]) -> Rules {
     list.iter()
-        .map(|(words, name, symbol)| (Regex::new(&format!(r"\b(?:{words})\b")).unwrap(), Sport { name, symbol }))
+        .map(|(words, name, symbol)| {
+            (Regex::new(&format!(r"\b(?:{words})\b")).unwrap(), Sport { name: name.to_string(), symbol })
+        })
         .collect()
 }
 
 /// `league` is known from the teams. The texts go from the most trustworthy to the least.
 pub fn sport_of(league: Option<&str>, texts: &[String]) -> Option<Sport> {
-    static RULES: LazyLock<[Rules; 4]> = LazyLock::new(|| [rules(PRO), rules(LEAGUES), rules(COLLEGE), rules(SPORTS)]);
-    static IS_COLLEGE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"\b(college|ncaa\w*|cfp|cfb|cbb|big ten|big 12|big east|sec|acc|atlantic 10|mountain west|pac 12|sun belt|missouri valley|coastal athletic|conference usa|ivy league|nonconference|\w+ bowl)\b",
-        )
-        .unwrap()
-    });
+    static RULES: LazyLock<[Rules; 3]> = LazyLock::new(|| [rules(PRO), rules(LEAGUES), rules(SPORTS)]);
     static WOMEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(women|womens|lady)\b").unwrap());
-    let [pro, leagues, college, sports] = &*RULES;
-    let first = |rules: &Rules, text: &str| rules.iter().find(|(words, _)| words.is_match(text)).map(|(_, s)| *s);
+    let [pro, leagues, sports] = &*RULES;
+    let first =
+        |rules: &Rules, text: &str| rules.iter().find(|(words, _)| words.is_match(text)).map(|(_, s)| s.clone());
     if let Some(league) = league {
         return first(pro, league);
     }
@@ -129,13 +113,10 @@ pub fn sport_of(league: Option<&str>, texts: &[String]) -> Option<Sport> {
         if let Some(found) = first(leagues, text) {
             return Some(found);
         }
-        if let Some(found) = first(college, text) {
-            if !IS_COLLEGE.is_match(&all) {
-                return first(sports, text);
+        if let Some(mut found) = first(sports, text) {
+            if WOMEN.is_match(&all) {
+                found.name = format!("Women's {}", found.name);
             }
-            return Some(if WOMEN.is_match(&all) { Sport { name: "Women's College", ..found } } else { found });
-        }
-        if let Some(found) = first(sports, text) {
             return Some(found);
         }
     }
@@ -150,13 +131,13 @@ mod tests {
     fn names_the_sport() {
         for (league, texts, want) in [
             (Some("nhl"), vec!["Sabres at Panthers"], Some("🏒 NHL")),
-            (None, vec!["College Basketball", "Duke at Georgia Tech"], Some("🏀 College")),
-            (None, vec!["Live: Women's College Basketball"], Some("🏀 Women's College")),
-            (None, vec!["", "🏀 College basketball • Women | ASU 15-0"], Some("🏀 Women's College")),
-            (None, vec!["Las Vegas Bowl: USC vs. Ole Miss", "College Football"], Some("🏈 College")),
+            (None, vec!["College Basketball", "Duke at Georgia Tech"], Some("🏀 Basketball")),
+            (None, vec!["Live: Women's College Basketball"], Some("🏀 Women's Basketball")),
+            (None, vec!["", "🏀 College basketball • Women | ASU 15-0"], Some("🏀 Women's Basketball")),
+            (None, vec!["Las Vegas Bowl: USC vs. Ole Miss", "College Football"], Some("🏈 Football")),
             (None, vec!["🔴 LIVE: Basketball. NBL"], Some("🏀 NBL")),
             (None, vec!["Saudi League Soccer"], Some("⚽ Saudi League")),
-            (None, vec!["", "A Big Ten men's basketball matchup"], Some("🏀 College")),
+            (None, vec!["", "A Big Ten men's basketball matchup"], Some("🏀 Basketball")),
             (None, vec!["Horse Racing"], Some("🏇 Horse Racing")),
             (None, vec!["PWHL Hockey"], Some("🏒 PWHL")),
             (None, vec!["Harbor vs. Lakeside"], None),

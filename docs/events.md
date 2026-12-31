@@ -1,6 +1,6 @@
 # Event Channels
 
-A big game can be on dozens of your channels at once, and the rest of the guide hides it. Event channels are a few extra channels at the top of the guide, named "Live Event 1", "Live Event 2", and so on. Each live game is listed on them once, with its sport or league and its teams, like "🏒 NHL: Boston Bruins at Ottawa Senators".
+A big game can be on dozens of your channels at once, and the rest of the guide hides it. Event channels are a few extra channels at the top of the guide, named "Live Event 1", "Live Event 2", and so on. Each live game is listed on them once, with its sport or league and its teams, like "NHL: Boston Bruins at Ottawa Senators".
 
 Opening one takes you to a real channel that has the game. If someone is already watching it on any of its channels, you join theirs, so it uses one stream. This works in every Jellyfin app, because they look like ordinary channels.
 
