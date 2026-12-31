@@ -3,6 +3,7 @@
 use crate::combined::{DAYS, Tie, tie};
 use crate::config::{Close, Config, Mode};
 use crate::copies::{self, Picture, Sign};
+use crate::doubts::Level;
 use crate::events::{self, Event};
 use crate::export;
 use crate::guide::{self, ROWS, Summary};
@@ -134,6 +135,20 @@ pub async fn post(host: &Arc<Host>, path: &str, body: &str) -> Response {
         if sent("check").is_some() {
             app.prober.ask(id);
             return see(format!("/channel/{id}?done=check"));
+        }
+        if let Some(answer) = sent("guide") {
+            let right = match answer.as_str() {
+                "right" => Some(true),
+                "wrong" => Some(false),
+                _ => None,
+            };
+            if let Err(e) = app.doubts.say(&app, id, right).await {
+                return problem(path, &name, StatusCode::BAD_GATEWAY, &format!("Couldn't read the guide sources: {e}"));
+            }
+            if let Err(e) = app.combined.update(&app).await {
+                log::warn!("couldn't combine copies: {e}");
+            }
+            return see(format!("/channel/{id}?done=guide"));
         }
         if let Some(number) = sent("number") {
             return match host.change(settings::with_number(&now, &name, &number)).await {
@@ -722,6 +737,7 @@ async fn copies_page(app: &App) -> Response {
     let (results, compared) = (app.prober.results(), app.checker.pairs.all());
     let groups = app.api.groups().await.unwrap_or_default();
     let of = |id: &str| groups.get(id).map_or("", String::as_str);
+    let doubts = app.doubts.all();
     let (mut sure, mut unsure, mut wrong) = (String::new(), String::new(), String::new());
     let mut totals = [0; 3];
     for group in found.iter() {
@@ -731,7 +747,9 @@ async fn copies_page(app: &App) -> Response {
         // The guide says they're the same, but the picture may not.
         let (mut ranked, others): (Vec<_>, Vec<_>) =
             group.iter().enumerate().partition(|(_, m)| look(&m.id) != Picture::Differs);
-        ranked.sort_by_cached_key(|(_, m)| copies::rank(&app.cfg, &m.name, of(&m.id), results.get(&m.id), true));
+        ranked.sort_by_cached_key(|(_, m)| {
+            copies::rank(&app.cfg, &m.name, of(&m.id), results.get(&m.id), doubts.contains_key(&m.id), true)
+        });
         let line = |m: &copies::Member, role: &str| {
             let why = match (m.sign, look(&m.id)) {
                 _ if m.id == first => "",
@@ -775,6 +793,10 @@ async fn copies_page(app: &App) -> Response {
                 _ if m.id == first => why,
                 Some(true) => "You said they're the same channel".into(),
                 Some(false) => "You said they aren't the same channel".into(),
+                None => why,
+            };
+            let why = match doubts.get(&m.id) {
+                Some(d) => format!("{} {}<br>{why}", pill("bad", "Guide may be wrong"), escape(&d.why)),
                 None => why,
             };
             let button =
@@ -1226,6 +1248,7 @@ async fn channels_page(app: &App) -> Response {
         groups = app.api.known_groups();
     }
     let (results, copies, dead) = (app.prober.results(), app.combined.would_hide(), app.prober.dead());
+    let doubts = app.doubts.all();
     let line = |c: &Channel| {
         let (flag, label, detail) = health(results.get(&c.id));
         let (mut flags, mut notes) = (vec![flag], vec![]);
@@ -1240,6 +1263,10 @@ async fn channels_page(app: &App) -> Response {
             flags.push("dead");
             gone |= app.cfg.hide_dead;
             notes.push(format!("Failed for days{}", if app.cfg.hide_dead { ", so it's hidden" } else { "" }));
+        }
+        if let Some(d) = doubts.get(&c.id) {
+            flags.push("guide");
+            notes.push(escape(&d.why));
         }
         if c.hidden {
             let (on, why) = match c.away {
@@ -1297,6 +1324,7 @@ async fn channels_page(app: &App) -> Response {
         ("dead", "Failed for days"),
         ("off", "Off the air"),
         ("hidden", "Hidden"),
+        ("guide", "Guide may be wrong"),
     ];
     let _ = write!(body, "{}<div id=list>{lists}</div>", search("#list", "names, groups, or numbers", &choices));
     ok("/channels", "Channels", &body)
@@ -1327,6 +1355,9 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
     let mut body = String::new();
     if query.contains("done=check") {
         body += &note("good", "It's checked next, once a stream is free.");
+    }
+    if query.contains("done=guide") {
+        body += &note("good", "Saved, and in use right away.");
     }
     if query.contains("done=number") {
         body += &note("good", "Saved. Jellyfin gets the new number the next time it refreshes its guide.");
@@ -1376,6 +1407,18 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
             }),
         ));
     }
+    let (doubt, answer) = (app.doubts.of(id), app.doubts.answer(id));
+    if let Some(d) = &doubt {
+        let (label, what) = match d.level {
+            Level::Wrong => ("Wrong guide", "It isn't used for events, steering, or copies."),
+            Level::Unsure => {
+                ("Guide may be wrong", "Events and copies use other channels first, and steering leaves it alone.")
+            }
+        };
+        facts.push(("Guide check", format!("{} {}. {what}", pill("bad", label), escape(&d.why))));
+    } else if answer.is_some() {
+        facts.push(("Guide check", format!("{} You said its guide is right.", pill("good", "Right guide"))));
+    }
     facts.push(("Checks", format!("{label} {detail}")));
     body += "<table class=stack>";
     for (name, value) in facts {
@@ -1394,6 +1437,17 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
     } else {
         body += "<p class=dim>Numbers need sorting, which is off. <a href=\"/settings/channels#CHANNEL_ORDER\">Turn it on in Settings</a></p>";
     }
+    let button = |value: &str, text: &str| format!("<button class=plain name=guide value={value}>{text}</button> ");
+    let buttons = match (&answer, &doubt) {
+        (Some(_), _) => button("undo", "Undo your answer about its guide"),
+        (None, Some(_)) => button("wrong", "Wrong guide") + &button("right", "Guide is right"),
+        (None, None) => button("wrong", "Wrong guide"),
+    };
+    let _ = write!(
+        body,
+        "<form method=post action=\"{path}\">{buttons}</form>\
+         <p class=dim>Use Wrong guide if the guide lists something other than what's on. Nothing changes in Dispatcharr. Your answer lasts until Dispatcharr gives the channel a different guide.</p>"
+    );
     if app.cfg.check_channels {
         let _ = write!(
             body,

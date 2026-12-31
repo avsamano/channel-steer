@@ -9,7 +9,7 @@ It can take a minute or two, because it reads the whole guide. The page shows ho
 | File | What it has |
 | --- | --- |
 | `summary.json` | The version, your settings, how many streams are in use, and anything that couldn't be read |
-| `channels.json` | Every channel, with its group, section, and number, whether it's hidden, and which guide entry Dispatcharr gives it |
+| `channels.json` | Every channel, with its group, section, and number, whether it's hidden, and which guide entry Dispatcharr gives it and whether it looks wrong |
 | `sources.json` | Dispatcharr's guide sources, and when each was last updated |
 | `guide.xml` | The guide for the last 3 hours and the next 2 days, as Dispatcharr sends it, before channel-steer changes anything |
 | `now.json` | What the guide says each channel is showing |

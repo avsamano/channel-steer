@@ -379,12 +379,13 @@ pub fn liked(cfg: &Config, group: &str) -> usize {
 }
 
 /// How a channel compares with others that show the same thing. Smaller is better.
-pub type Rank = (u8, bool, bool, Reverse<(u32, bool, i32)>, usize);
+pub type Rank = (bool, u8, bool, bool, Reverse<(u32, bool, i32)>, usize);
 
 /// The ones that work come first, then the steady ones, and then the ones with the best picture.
 /// PREFERRED_GROUPS settles ties. For something hours away, one failure just now says little.
+/// One that may have the wrong guide is only used when nothing else is left.
 /// 4K that's kept apart comes after the rest that work, since some players can't show it.
-pub fn rank(cfg: &Config, name: &str, group: &str, history: Option<&History>, now: bool) -> Rank {
+pub fn rank(cfg: &Config, name: &str, group: &str, history: Option<&History>, doubted: bool, now: bool) -> Rank {
     let none = History::default();
     let h = history.unwrap_or(&none);
     let least = if now { 1 } else { 2 };
@@ -392,7 +393,7 @@ pub fn rank(cfg: &Config, name: &str, group: &str, history: Option<&History>, no
     let picture = h.picture();
     // Some don't say so in their names.
     let uhd = cfg.separate_4k && (named_uhd(name) || picture.0 >= 2160);
-    (trouble, uhd, h.is_shaky(), Reverse(picture), liked(cfg, group))
+    (doubted, trouble, uhd, h.is_shaky(), Reverse(picture), liked(cfg, group))
 }
 
 /// How long two channels have been showing the same things.
@@ -630,7 +631,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let rank = |group, h: Option<History>| super::rank(&cfg, "HGTV", group, h.as_ref(), true);
+        let rank = |group, h: Option<History>| super::rank(&cfg, "HGTV", group, h.as_ref(), false, true);
         // The picture comes before the group.
         let known = |height, fps, rate| {
             let mut h = h(&[true, true], height);
@@ -657,6 +658,9 @@ mod tests {
         // 4K is last of the ones that work, even if its name doesn't say so.
         assert!(rank("Hand Picked", known(2160, 60, 20.0)) > rank("Other", known(720, 30, 3.0)));
         assert!(rank("Hand Picked", known(2160, 60, 20.0)) < rank("Other", Some(h(&[false, false], 0))));
+        // The wrong guide is worse than anything.
+        let best = known(1080, 60, 9.0);
+        assert!(super::rank(&cfg, "HGTV", "", best.as_ref(), true, true) > rank("", Some(h(&[false, false], 0))));
         // HEVC needs less video for the same picture.
         let mut hevc = known(1080, 30, 4.0);
         hevc.as_mut().unwrap().found.iter_mut().for_each(|f| f.hevc = true);

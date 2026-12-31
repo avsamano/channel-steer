@@ -1017,3 +1017,37 @@ async fn the_best_picture_that_works_is_used() {
         assert_eq!(r.tune("SKY").await, want);
     }
 }
+
+#[tokio::test]
+async fn a_wrong_guide_is_not_trusted() {
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    let page = format!("/channel/{}", id("ESPN"));
+    r.text("/output/epg?games").await;
+    assert!(r.text(&page).await.contains("Wrong guide</button>"));
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "ESPN");
+
+    // Someone says its guide is wrong, so nobody is sent there, and the event uses another.
+    assert_eq!(r.send(&page, "guide=wrong").await.0, 200);
+    assert!(r.app.doubts.is_wrong(&id("ESPN")));
+    r.age(600).await;
+    assert_eq!(r.tune("SKY").await, "SKY");
+    assert_eq!(r.open(0).await, Some("SKY"));
+    r.text("/output/epg?games").await;
+    assert!(r.app.schedule.events()[0].channels.iter().all(|(_, n)| n != "ESPN"));
+    let text = r.text(&page).await;
+    assert!(text.contains("You said its guide is wrong") && text.contains("Undo your answer"), "{text}");
+    assert!(r.text("/channels").await.contains("You said its guide is wrong"));
+    // Someone who picks it still gets it.
+    r.playing(&[("SKY", "active", 1, "Jellyfin")]);
+    r.age(600).await;
+    assert_eq!(r.tune("ESPN").await, "ESPN");
+    // It's kept through a restart.
+    let saved = std::fs::read_to_string(format!("{}/guides.json", r.app.cfg.data_dir)).unwrap();
+    assert!(saved.contains("\"entry\":\"espn.us\""), "{saved}");
+
+    assert_eq!(r.send(&page, "guide=undo").await.0, 200);
+    assert!(r.app.doubts.of(&id("ESPN")).is_none());
+    r.age(600).await;
+    assert_eq!(r.tune("ESPN").await, "SKY");
+}

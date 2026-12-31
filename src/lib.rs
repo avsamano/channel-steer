@@ -11,6 +11,7 @@ pub mod config;
 pub mod copies;
 pub mod digest;
 pub mod dispatcharr;
+pub mod doubts;
 pub mod events;
 pub mod export;
 pub mod fingerprint;

@@ -38,6 +38,7 @@ const SAVED: &[&str] = &[
     "copies.json",
     "combined.json",
     "learned.json",
+    "guides.json",
     "events.json",
     "channels.json",
     "locals.json",
@@ -175,9 +176,10 @@ async fn channels(
 ) -> Result<Value, String> {
     let rows = app.api.numbered().await?;
     let channels = web::arranged(app, &rows).await;
+    let doubts = app.doubts.all();
     let row = |c: &order::Channel| {
         json!({
-            "id": c.id, "name": c.name, "group": groups.get(&c.id), "guide": guides.get(&c.id), "dispatcharr_number": c.old,
+            "id": c.id, "name": c.name, "group": groups.get(&c.id), "guide": guides.get(&c.id), "guide_doubt": doubts.get(&c.id), "dispatcharr_number": c.old,
             "number": c.number, "hidden": c.hidden, "other_city": c.away,
             "section": c.section.map(|s| SECTIONS[s].name),
         })

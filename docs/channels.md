@@ -106,3 +106,23 @@ The numbers are saved in `channels.json` in the data folder. If you delete that 
 It checks each time Jellyfin refreshes its guide, so a channel comes back once its name has a game. If your provider adds games during the day, have Jellyfin refresh its guide every few hours.
 
 [Event channels](events.md) can still use a hidden channel if the guide has a game on it.
+
+## Channels With the Wrong Guide
+
+Guides are often matched to channels automatically, and a few end up with another channel's. channel-steer goes by the guide, so it looks for these and works around them. Nothing changes in Dispatcharr.
+
+| What it sees | What it does |
+| --- | --- |
+| **Wrong guide.** The guide is for a different team, or you said it's wrong | The channel isn't used for events, steering, or copies |
+| **Guide may be wrong.** The guide's name has nothing in common with the channel's, or the picture doesn't match other channels with the same guide | Events and copies only use it when nothing else is left. Steering doesn't send anyone to it, or away from it |
+
+These channels stay in your lineup, and picking one still opens it. Jellyfin still shows the guide Dispatcharr gave it, because channel-steer can't tell which one is right.
+
+To see them, choose **Guide may be wrong** in the list next to the search box on the Channels page. Each channel's own page has two buttons:
+
+- **Wrong guide** is for one it missed.
+- **Guide is right** is for one it doubts by mistake, such as a channel that changed its name.
+
+It looks again every 10 minutes, and reads which guide each channel has when Dispatcharr's guide updates, or every hour. When a channel gets a different guide, your answer is dropped and it's judged again.
+
+Games' own channels, empty channels, and local stations whose guide goes by call letters aren't judged by name.

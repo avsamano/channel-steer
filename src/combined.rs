@@ -42,6 +42,7 @@ pub fn tie(app: &App, a: (&str, &str), b: (&str, &str)) -> Tie {
         _ if apart(a.1) || apart(b.1) || picture == Picture::Differs => Tie::No,
         // Someone looked at them both, so there's nothing to wait for.
         _ if compared.is_some_and(|c| c.said == Some(true)) => Tie::Sure,
+        _ if app.doubts.is_wrong(a.0) || app.doubts.is_wrong(b.0) => Tie::No,
         None => Tie::No,
         Some(days) if days >= DAYS && picture == Picture::Matches => Tie::Sure,
         Some(_) => Tie::Maybe,

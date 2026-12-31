@@ -952,7 +952,7 @@ impl Prober {
 }
 
 /// True for a channel named after a game, like "Hawks @ Bears" or "Vikings vs. Lions".
-fn is_for_a_game(name: &str) -> bool {
+pub fn is_for_a_game(name: &str) -> bool {
     static GAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\S\s+(?:@|vs?\.?|at)\s+\S").unwrap());
     GAME.is_match(name)
 }

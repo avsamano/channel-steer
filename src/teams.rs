@@ -138,3 +138,42 @@ pub fn full_school_name(name: &str) -> String {
     }
     name.to_string()
 }
+
+/// The teams a name could be about.
+pub struct Named {
+    pub teams: BTreeSet<String>,
+    /// It has a team's whole name, not only a nickname other teams or shows could share.
+    pub full: bool,
+}
+
+/// Finds teams by nickname in a normalized name. Cities and short forms like "LA" say too little.
+pub fn named(text: &str) -> Option<Named> {
+    static NICKNAMES: LazyLock<HashMap<String, BTreeSet<String>>> = LazyLock::new(|| {
+        let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (league, blob) in TEAMS {
+            for entry in blob.split([';', '\n']) {
+                let names: Vec<&str> = entry.split('|').map(str::trim).collect();
+                let full =
+                    if names[0] == names[1] { names[0].to_string() } else { format!("{} {}", names[0], names[1]) };
+                out.entry(names[1].into()).or_default().insert(format!("{league}:{full}"));
+            }
+        }
+        out
+    });
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut found = Named { teams: BTreeSet::new(), full: false };
+    for (nickname, teams) in NICKNAMES.iter() {
+        let n = nickname.split(' ').count();
+        for at in 0..(words.len() + 1).saturating_sub(n) {
+            if words[at..at + n].join(" ") != *nickname {
+                continue;
+            }
+            // A city in front settles which one it is.
+            let city = |k: usize| at.checked_sub(k).map(|from| format!("{} {nickname}", words[from..at].join(" ")));
+            let exact = (1..=3).filter_map(city).find_map(|name| INDEX.get(&name));
+            found.full |= exact.is_some();
+            found.teams.extend(exact.unwrap_or(teams).iter().cloned());
+        }
+    }
+    (!found.teams.is_empty()).then_some(found)
+}

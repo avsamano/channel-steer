@@ -3,6 +3,7 @@
 use crate::config::{Confidence, Config, Mode};
 use crate::copies;
 use crate::dispatcharr::{Dispatcharr, Error};
+use crate::doubts::Doubts;
 use crate::matcher::{Verdict, compare};
 use crate::pairs::{Pair, Pairs, Standing, is_event};
 use crate::probe::Prober;
@@ -56,6 +57,7 @@ pub struct Steerer {
     api: Arc<Dispatcharr>,
     checker: Arc<Checker>,
     prober: Arc<Prober>,
+    doubts: Arc<Doubts>,
     state: tokio::sync::Mutex<State>,
     history: Mutex<VecDeque<Decision>>,
     /// Channels someone was sent to and didn't want.
@@ -72,7 +74,13 @@ pub fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()>
 }
 
 impl Steerer {
-    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>, prober: Arc<Prober>) -> Self {
+    pub fn new(
+        cfg: Arc<Config>,
+        api: Arc<Dispatcharr>,
+        checker: Arc<Checker>,
+        prober: Arc<Prober>,
+        doubts: Arc<Doubts>,
+    ) -> Self {
         let saved = std::fs::read_to_string(Path::new(&cfg.data_dir).join(LOG)).unwrap_or_default();
         let history = saved.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(KEEP).collect();
         Self {
@@ -80,6 +88,7 @@ impl Steerer {
             api,
             checker,
             prober,
+            doubts,
             state: Default::default(),
             history: Mutex::new(history),
             unwanted: Default::default(),
@@ -215,7 +224,10 @@ impl Steerer {
         let mut active = self.api.playing().await.map(|p| p.channels).unwrap_or_default();
         active.extend(state.pending.keys().map(|id| (id.clone(), 0)));
         let what = if kind == Kind::Copies { "channel" } else { "event" };
-        if let Some((id, channel)) = channels.iter().find(|(id, _)| active.contains_key(id)) {
+        // One that may have the wrong guide only counts if they all do.
+        let trusted = |id: &str| self.doubts.of(id).is_none();
+        let any = channels.iter().any(|(id, _)| trusted(id));
+        if let Some((id, channel)) = channels.iter().find(|(id, _)| active.contains_key(id) && (!any || trusted(id))) {
             return Some((id.clone(), channel.clone(), format!("someone is already watching this {what}")));
         }
         if active.is_empty() {
@@ -242,12 +254,17 @@ impl Steerer {
         }
     }
 
+    /// Whether people can be sent to this channel. What it's showing has to be certain.
+    fn may_join(&self, id: &str, name: &str) -> bool {
+        !self.cfg.never_steer(name) && self.doubts.of(id).is_none()
+    }
+
     /// Puts the playing channels that work and look best first, and then the ones with the most viewers.
     fn best_first(&self, playing: &mut [(String, String)], active: &HashMap<String, i64>) {
         let (results, groups) = (self.prober.results(), self.api.known_groups());
         playing.sort_by_cached_key(|(id, name)| {
             let group = groups.get(id).map_or("", String::as_str);
-            (copies::rank(&self.cfg, name, group, results.get(id), true), std::cmp::Reverse(active[id]))
+            (copies::rank(&self.cfg, name, group, results.get(id), false, true), std::cmp::Reverse(active[id]))
         });
     }
 
@@ -259,8 +276,7 @@ impl Steerer {
     ) -> Result<Option<(String, String)>, Error> {
         let lineup = self.api.lineup(Some(&channel.0)).await?;
         let mut channels = vec![channel.clone()];
-        channels
-            .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
+        channels.extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && self.may_join(id, name)).cloned());
         self.best_first(&mut channels[1..], active);
         let rules = self.cfg.rules();
         let mut listings = self.api.listings(&channels).await?;
@@ -310,9 +326,11 @@ impl Steerer {
         if self.cfg.never_steer(&me.1) {
             return stay("channel is in NEVER_STEER");
         }
+        if self.doubts.of(wanted).is_some() {
+            return stay("its guide may be for another channel");
+        }
         let mut channels = vec![me.clone()];
-        channels
-            .extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && !self.cfg.never_steer(name)).cloned());
+        channels.extend(lineup.iter().filter(|(id, name)| active.contains_key(id) && self.may_join(id, name)).cloned());
         self.best_first(&mut channels[1..], &active);
         if channels.len() == 1 {
             return stay("no other channel in the lineup is playing");

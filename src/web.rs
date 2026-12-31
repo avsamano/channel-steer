@@ -6,8 +6,10 @@ use crate::config::Config;
 use crate::copies::{self, Finder, Target};
 use crate::digest::Guide;
 use crate::dispatcharr::{Dispatcharr, root, row, stream_channel};
+use crate::doubts::Doubts;
 use crate::events::{self, Event, Schedule};
 use crate::guide::{self, Finished, Repairer, Summary};
+use crate::listing::norm;
 use crate::locals::{Locals, Lookup};
 use crate::order::{self, Channel, Order, Renumber};
 use crate::pages;
@@ -45,6 +47,7 @@ pub struct App {
     pub cleaner: Arc<Cleaner>,
     pub checker: Arc<Checker>,
     pub prober: Arc<Prober>,
+    pub doubts: Arc<Doubts>,
     pub refresher: Arc<Refresher>,
     pub finder: Arc<Finder>,
     pub combined: Combined,
@@ -57,9 +60,10 @@ impl App {
         let api = Arc::new(Dispatcharr::new(cfg.clone()));
         let pairs = before.map_or_else(|| Arc::new(Pairs::load(&cfg)), |b| b.checker.pairs.clone());
         let checker = Arc::new(Checker::new(cfg.clone(), api.clone(), pairs));
+        let doubts = Arc::new(Doubts::load(&cfg));
         let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
         Arc::new(Self {
-            steerer: Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone(), prober.clone())),
+            steerer: Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone(), prober.clone(), doubts.clone())),
             scanned: Default::default(),
             guide: Guide::load(&cfg),
             repaired: Mutex::new(before.and_then(|b| b.repaired.lock().unwrap().clone())),
@@ -68,6 +72,7 @@ impl App {
             locals: Lookup::load(&cfg),
             cleaner: Arc::new(Cleaner::new(cfg.clone(), api.clone())),
             prober,
+            doubts,
             checker,
             refresher: Arc::new(Refresher::new(cfg.clone())),
             finder: Arc::new(Finder::load(&cfg)),
@@ -81,6 +86,7 @@ impl App {
     fn spawn(self: &Arc<Self>) -> Vec<AbortHandle> {
         let mut tasks = vec![
             tokio::spawn(self.finder.clone().run(self.clone())),
+            tokio::spawn(self.doubts.clone().run(self.clone())),
             tokio::spawn(self.refresher.clone().run(self.clone())),
             tokio::spawn(self.cleaner.clone().run(self.clone())),
             tokio::spawn(self.prober.clone().run(self.clone())),
@@ -293,9 +299,16 @@ async fn choose(app: &App, wanted: &str, look_only: bool) -> Option<String> {
 /// Channels with the same thing on, starting with the one most likely to work and look good. `now`
 /// is false for something hours away.
 pub fn best_first(app: &App, mut channels: Vec<(String, String)>, now: bool) -> Vec<(String, String)> {
-    let (results, groups) = (app.prober.results(), app.api.known_groups());
+    let (results, groups, doubts) = (app.prober.results(), app.api.known_groups(), app.doubts.all());
     channels.sort_by_cached_key(|(id, name)| {
-        copies::rank(&app.cfg, name, groups.get(id).map_or("", String::as_str), results.get(id), now)
+        copies::rank(
+            &app.cfg,
+            name,
+            groups.get(id).map_or("", String::as_str),
+            results.get(id),
+            doubts.contains_key(id),
+            now,
+        )
     });
     channels
 }
@@ -309,7 +322,11 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
         return None;
     };
     // The guide put the best ones first. Checks since then may know better.
-    let channels = best_first(app, event.channels.clone(), true);
+    let mut channels = best_first(app, event.channels.clone(), true);
+    // It may have been found out since the guide was sent.
+    if channels.iter().any(|(id, _)| !app.doubts.is_wrong(id)) {
+        channels.retain(|(id, _)| !app.doubts.is_wrong(id));
+    }
     if look_only {
         return channels.first().map(|(id, _)| id.clone());
     }
@@ -471,9 +488,16 @@ pub async fn worth_checking(app: &App) -> Result<Vec<Target>, String> {
 }
 
 /// Works out the event channels from the games found in the guide.
-pub async fn plan(app: &App, found: Vec<events::Candidate>, slots: usize) -> Result<Vec<Event>, String> {
+pub async fn plan(app: &App, mut found: Vec<events::Candidate>, slots: usize) -> Result<Vec<Event>, String> {
     let mut lineup = app.api.numbered().await?;
-    lineup.retain(|(_, _, name)| !app.cfg.never_steer(name));
+    // Several channels can have one name, so drop the listings of the ones with a wrong guide too.
+    let wrong: HashSet<(String, String)> = lineup
+        .iter()
+        .filter(|(_, id, _)| app.doubts.is_wrong(id))
+        .map(|(number, _, name)| (number.clone(), norm(name)))
+        .collect();
+    found.retain(|c| !wrong.contains(&(c.guide_id.clone(), norm(&c.item.channel))));
+    lineup.retain(|(_, id, name)| !app.cfg.never_steer(name) && !app.doubts.is_wrong(id));
     // The best groups first. The order decides which channel's words describe a game.
     let groups = app.api.groups().await.unwrap_or_default();
     lineup.sort_by_cached_key(|(_, id, _)| copies::liked(&app.cfg, groups.get(id).map_or("", String::as_str)));

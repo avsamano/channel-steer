@@ -10,6 +10,8 @@ A missed match costs one extra stream. A wrong match puts someone on something t
 
 When several channels already playing are the same, people join [the best one](copies.md#the-best-one). An open stream that matches is used even if the channel picked has a better picture, because it saves a stream.
 
+Channels whose [guide looks wrong](channels.md#channels-with-the-wrong-guide) are left out of steering.
+
 ## Copies of One Channel
 
 "NFL Network", "NFL Network (Backup)", and "NFL Network 1080p" are treated as one channel, as long as their listings don't disagree.

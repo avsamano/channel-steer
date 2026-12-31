@@ -49,6 +49,8 @@ These always count as different channels: East and West feeds, 4K and ordinary o
 
 A channel needs at least 12 listings with 8 different titles to be compared. That leaves out channels with no guide, game channels, and channels that list the same thing all day.
 
+A channel with [the wrong guide](channels.md#channels-with-the-wrong-guide) is never combined, unless you say it's the same channel.
+
 ## Comparing the Pictures
 
 With [channel checks](checks.md) on, two idle streams record both channels at once and compare the picture and sound, the same way as [the video check](video-check.md). It only counts while the guide has a real program on both, since two channels that are off the air can show the same card. Matches during two different programs confirm a copy. After three tries without one, the page lists it under Pictures Didn't Match. That usually means a channel has the wrong guide in Dispatcharr, or that one runs too far behind the other to line them up.
@@ -81,4 +83,4 @@ Event channels and steering use the same order. The first rule that tells two ch
 7. **Its group comes first** in **Preferred groups**.
 8. **Its number is lowest.** For steering, the one with the most viewers comes first instead.
 
-This needs [channel checks](checks.md). Channels that haven't been checked come after steady ones that work.
+This needs [channel checks](checks.md). Channels that haven't been checked come after steady ones that work. A channel whose [guide may be wrong](channels.md#channels-with-the-wrong-guide) comes after all of them.

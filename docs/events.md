@@ -50,6 +50,8 @@ If nobody is watching the game yet, it opens the best channel that has it. With 
 
 Without checks, channels from your **Preferred groups** come first, then the order in your lineup. 4K and backup channels come last.
 
+Channels with [the wrong guide](channels.md#channels-with-the-wrong-guide) aren't used, and ones that may have it come last.
+
 If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game, and the one you left gets checked.
 
 An event channel opens up to 30 minutes before the game, and for an hour after it's scheduled to end.
