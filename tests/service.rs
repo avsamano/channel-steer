@@ -4,14 +4,9 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use channel_steer::abandoned::Cleaner;
-use channel_steer::config::Config;
-use channel_steer::dispatcharr::Dispatcharr;
-use channel_steer::probe::Prober;
-use channel_steer::refresh::Refresher;
+use channel_steer::settings::Store;
 use channel_steer::steer::Steerer;
-use channel_steer::verify::Checker;
-use channel_steer::web::{App, router};
+use channel_steer::web::{App, Host, router};
 use chrono::{Duration as Mins, Utc};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -215,6 +210,7 @@ struct Rig {
     fake: Shared,
     steerer: Arc<Steerer>,
     app: Arc<App>,
+    host: Arc<Host>,
 }
 
 impl Rig {
@@ -227,44 +223,30 @@ impl Rig {
         let dir = std::env::temp_dir().join("channel-steer-tests").join(n.to_string());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = Config::from_lookup(|n| match n {
-            "DISPATCHARR_URL" => Some(up.clone()),
-            "DISPATCHARR_API_KEY" => Some("k".into()),
-            "DATA_DIR" => Some(dir.display().to_string()),
-            "JELLYFIN_URL" => Some(up.clone()),
-            "JELLYFIN_API_KEY" => Some("j".into()),
-            "LOCAL_SITE" => Some(format!("{up}/zip")),
-            _ => {
-                vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()).or((n == "MODE").then(|| "steer".into()))
-            }
-        });
-        let cfg = Arc::new(cfg.unwrap());
-        let api = Arc::new(Dispatcharr::new(cfg.clone()));
-        let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
-        let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
-        let schedule = channel_steer::events::Schedule::load(&cfg);
-        let order = channel_steer::order::Order::load(&cfg);
-        let locals = channel_steer::locals::Lookup::load(&cfg);
-        let refresher = Arc::new(Refresher::new(cfg.clone()));
-        let finder = Arc::new(channel_steer::copies::Finder::load(&cfg));
-        let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
-        let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
-        let app = Arc::new(App {
-            cfg,
-            api,
-            steerer: steerer.clone(),
-            scanning: Default::default(),
-            repaired: Default::default(),
-            schedule,
-            order,
-            locals,
-            cleaner,
-            prober: prober.clone(),
-            refresher,
-            finder,
-        });
-        let at = serve(router(app.clone())).await;
-        Self { at, fake: fake_state, steerer, app }
+        let mut env: std::collections::HashMap<String, String> = [
+            ("DISPATCHARR_URL", up.clone()),
+            ("DISPATCHARR_API_KEY", "k".into()),
+            ("JELLYFIN_URL", up.clone()),
+            ("JELLYFIN_API_KEY", "j".into()),
+            ("LOCAL_SITE", format!("{up}/zip")),
+            ("DATA_DIR", dir.display().to_string()),
+            ("MODE", "steer".into()),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .into();
+        env.extend(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let host = Host::new(Store::load(&dir.display().to_string(), env), false);
+        let app = host.app().expect("the settings are fine");
+        let at = serve(router(host.clone())).await;
+        Self { at, fake: fake_state, steerer: app.steerer.clone(), app, host }
+    }
+
+    /// Sends a form from one of the pages.
+    async fn send(&self, path: &str, body: &str) -> (u16, String) {
+        let http = reqwest::Client::new();
+        let res = http.post(format!("{}{path}", self.at)).header("Origin", &self.at).body(body.to_string());
+        let res = res.send().await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
     }
 
     fn playing(&self, rows: &[(&str, &str, i64, &str)]) {
@@ -419,15 +401,15 @@ async fn never_steer_list() {
 
 #[tokio::test]
 async fn guide_scan_sorts_sure_from_likely() {
-    let page = Rig::new(&[]).await.text("/on-now").await;
+    let page = Rig::new(&[]).await.text("/live").await;
     let (same, likely) = page.split_once("Probably the Same").unwrap();
     assert!(
-        ["ESPN", "SKY", "TSN"].iter().all(|c| same.contains(&format!("<b>{c}</b>"))) && !same.contains("Friends"),
+        ["ESPN", "SKY", "TSN"].iter().all(|c| same.contains(&format!(">{c}</a></b>"))) && !same.contains("Friends"),
         "{page}"
     );
     assert!(
-        likely.contains("<b>TBS</b>")
-            && likely.contains("<b>CW</b>")
+        likely.contains(">TBS</a></b>")
+            && likely.contains(">CW</a></b>")
             && !page.contains("House Hunters")
             && !page.contains("NFLN"),
         "{page}"
@@ -437,9 +419,11 @@ async fn guide_scan_sorts_sure_from_likely() {
 #[tokio::test]
 async fn why_page_explains_a_miss() {
     let r = Rig::new(&[]).await;
-    let page = r.text("/why?a=espn&b=NFLN").await;
+    let page = r.text("/live/compare?a=espn&b=NFLN").await;
     assert!(page.contains("<h2>Different</h2><p>same teams, but one is a replay</p>"), "{page}");
-    assert!(r.text("/why?a=espn&b=%3Cb%3Enope").await.contains("No channel in the lineup is named &lt;b&gt;nope"));
+    assert!(
+        r.text("/live/compare?a=espn&b=%3Cb%3Enope").await.contains("No channel in the lineup is named &lt;b&gt;nope")
+    );
 }
 
 #[tokio::test]
@@ -468,7 +452,7 @@ async fn half_a_guide_never_looks_whole() {
 #[tokio::test]
 async fn guide_page_shows_each_row() {
     let r = Rig::new(&[]).await;
-    let page = r.text("/guide").await;
+    let page = r.text("/settings/guide").await;
     assert!(page.contains("<td>Movies<td>0<td>1</tr>") && page.contains("<td>Kids<td>0<td>1</tr>"), "{page}");
     assert!(page.contains("<b>Harbor Lights</b> <small>Film One</small>"), "{page}");
 }
@@ -542,7 +526,7 @@ async fn event_channels_are_off_unless_asked_for() {
     let r = Rig::new(&[]).await;
     assert!(!r.text("/hdhr/lineup.json").await.contains("Live Event"));
     assert!(!r.text("/output/epg?games").await.contains("Live Event"));
-    assert!(r.text("/events").await.contains("Event channels are off"));
+    assert!(r.text("/live/events").await.contains("Event channels are off"));
 }
 
 #[tokio::test]
@@ -573,7 +557,11 @@ async fn channels_in_order_with_a_guide_to_match() {
     r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
     assert_eq!(r.tune("SKY").await, "ESPN");
     let page = r.text("/channels").await;
-    assert!(page.contains("<td>8<td>SKY<td>2</tr>") && page.contains(">Locals <small>(2)</small>"), "{page}");
+    assert!(
+        page.contains(&format!("<td>8<td><a href=\"/channel/{}\">SKY</a>", id("SKY")))
+            && page.contains(">Locals <small>(2)</small>"),
+        "{page}"
+    );
     // A guide with the old numbers would be wrong, so there's none.
     r.fake.lock().unwrap().broken = true;
     assert_eq!(reqwest::get(format!("{}/output/epg", r.at)).await.unwrap().status(), 502);
@@ -583,8 +571,13 @@ async fn channels_in_order_with_a_guide_to_match() {
 async fn the_channels_page_is_a_preview_until_turned_on() {
     let r = Rig::new(&[("CHANNEL_NUMBERS", "9=Nowhere")]).await;
     let page = r.text("/channels").await;
-    assert!(page.contains("The channel order is off") && page.contains("<td>100<td>ESPN<td>1</tr>"), "{page}");
-    assert!(page.contains("No channel has the name in <code>CHANNEL_NUMBERS</code> for 9 (nowhere)."), "{page}");
+    assert!(
+        page.contains("Sorting is off")
+            && page.contains(&format!("<td>100<td><a href=\"/channel/{}\">ESPN</a>", id("ESPN"))),
+        "{page}"
+    );
+    let home = r.text("/").await;
+    assert!(home.contains("No channel has the name you chose for 9 (nowhere)."), "{home}");
     let lineup: Vec<Value> = serde_json::from_str(&r.text("/hdhr/lineup.json").await).unwrap();
     assert_eq!((&lineup[0]["GuideName"], &lineup[0]["GuideNumber"]), (&json!("ESPN"), &json!("1")));
 }
@@ -614,9 +607,12 @@ async fn a_zip_code_sets_the_local_numbers() {
 async fn a_guide_update_during_a_scan_only_costs_that_channel() {
     let r = Rig::new(&[]).await;
     r.fake.lock().unwrap().gone = Some(1);
-    let page = r.text("/on-now").await;
+    let page = r.text("/live").await;
     assert!(page.contains("Channels left out: 1."), "{page}");
-    assert!(page.contains("<b>ESPN</b>") && page.contains("<b>TSN</b>") && !page.contains("<b>SKY</b>"), "{page}");
+    assert!(
+        page.contains(">ESPN</a></b>") && page.contains(">TSN</a></b>") && !page.contains(">SKY</a></b>"),
+        "{page}"
+    );
     // It can't tell whether SKY has a replay, so nobody is moved.
     r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
     assert_eq!(r.tune("SKY").await, "SKY");
@@ -626,16 +622,19 @@ async fn a_guide_update_during_a_scan_only_costs_that_channel() {
 async fn every_page_has_a_way_to_the_others() {
     let r = Rig::new(&[]).await;
     let menu = |page: &str| {
-        for to in ["/", "/on-now", "/events", "/channels", "/guide", "/why", "/export"] {
+        for to in ["/", "/live", "/channels", "/activity", "/settings"] {
             assert!(page.contains(&format!("<a href=\"{to}\"")), "{to} is missing from {page}");
         }
     };
-    for path in ["/", "/on-now", "/events?games", "/channels", "/guide", "/why", "/export", "/nowhere"] {
+    for path in
+        ["/", "/on-now", "/live/events?games", "/channels/copies", "/activity/checks", "/guide", "/export", "/nowhere"]
+    {
         menu(&r.text(path).await);
     }
     // Errors too, since that's where someone would be stuck.
+    let r = Rig::new(&[]).await;
     r.fake.lock().unwrap().broken = true;
-    for path in ["/on-now", "/guide"] {
+    for path in ["/live", "/settings/guide"] {
         let page = r.text(path).await;
         menu(&page);
         assert!(page.contains("Try again"), "{page}");
@@ -672,7 +671,7 @@ async fn the_export_has_everything_but_secrets() {
     assert!(!files["sources.json"].contains("hush"));
     assert!(files["guide.xml"].contains("Harbor Lights") && files["guide.xml"].ends_with("</tv>\n"));
     assert!(json("now.json").as_array().unwrap().iter().any(|c| c["title"] == "House Hunters"));
-    assert_eq!(json("summary.json")["settings"]["EVENT_CHANNELS"], 2);
+    assert_eq!(json("summary.json")["settings"]["EVENT_CHANNELS"], "2");
     assert!(files["data/decisions.jsonl"].contains(&id("SKY")));
     assert!(files["pages/on-now.html"].contains("The Same") && files.contains_key("pages/checks.html"));
     // It still helps when Dispatcharr is down, and says what's missing.
@@ -695,8 +694,8 @@ async fn abandoned_streams_are_closed() {
     assert!(r.sweep_after(50).await.is_empty());
     assert!(r.sweep_after(19).await.is_empty());
     assert_eq!(r.sweep_after(2).await, ["TBS"]);
-    let page = r.text("/streams").await;
-    assert!(page.contains("<td>TBS<td>Login 3<td>Closed: nobody started watching for 21 seconds"), "{page}");
+    let page = r.text("/activity/streams").await;
+    assert!(page.contains("TBS</a><td>Login 3<td>Closed: nobody started watching for 21 seconds"), "{page}");
 
     // Someone who was sent to another channel is watching it.
     r.playing(&[("SKY", "active", 1, JELLYFIN)]);
@@ -704,7 +703,7 @@ async fn abandoned_streams_are_closed() {
     r.watching(&["ESPN"]);
     assert!(r.sweep_after(0).await.is_empty());
     assert!(r.sweep_after(60).await.is_empty());
-    assert!(r.text("/streams").await.contains("Watching: Jellyfin Roku"));
+    assert!(r.text("/activity/streams").await.contains("Watching: Jellyfin Roku"));
     // They leave, but it's being recorded.
     r.watching(&[]);
     r.fake.lock().unwrap().recording = Some("SKY");
@@ -713,7 +712,7 @@ async fn abandoned_streams_are_closed() {
     // Jellyfin stops answering.
     r.fake.lock().unwrap().sessions = None;
     assert!(r.sweep_after(60).await.is_empty());
-    assert!(r.text("/streams").await.contains("Nothing is closed until it answers"));
+    assert!(r.text("/activity/streams").await.contains("Nothing is closed until it answers"));
     r.watching(&[]);
     // Another app is on it too.
     r.playing(&[("SKY", "active", 1, "VLC")]);
@@ -741,7 +740,7 @@ async fn a_pick_makes_room_when_every_stream_is_in_use() {
         r.watching(&["HGTV"]);
         assert_eq!(r.tune("ESPN").await, "ESPN");
         assert_eq!(r.fake.lock().unwrap().stopped, closes, "{mode}");
-        let page = r.text("/streams").await;
+        let page = r.text("/activity/streams").await;
         assert_eq!(page.contains("Would close: nobody started watching for 12 seconds, to make room"), mode == "log");
         assert_eq!(page.contains("Closing abandoned streams is off"), mode == "off");
     }
@@ -780,4 +779,146 @@ async fn jellyfin_refreshes_when_the_guide_changed() {
     }
     assert_eq!(asked(), 1);
     assert!(r.text("/").await.contains("Jellyfin will refresh its guide, because Dispatcharr has a new guide, around"));
+}
+
+#[tokio::test]
+async fn settings_change_without_a_restart() {
+    let r = Rig::new(&[("MODE", "log")]).await;
+    let page = r.text("/settings").await;
+    assert!(page.contains("These come from the container's variables") && !page.contains("value=\"k\""), "{page}");
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("SKY").await, "SKY");
+    let url = r.host.store.values()["DISPATCHARR_URL"].clone();
+    let form = format!(
+        "DISPATCHARR_URL={url}&JELLYFIN_URL={url}&MODE=steer&EVENT_CHANNELS=3&CONFIDENCE=certain&CLOSE_ABANDONED=off"
+    );
+    let (code, page) = r.send("/settings", &form).await;
+    assert!(code == 200 && page.contains("Saved.") && page.contains("Refresh Guide"), "{page}");
+    // The same address now steers, and has the event channels.
+    assert_eq!(r.tune("SKY").await, "ESPN");
+    assert!(r.text("/hdhr/lineup.json").await.contains("Live Event 3"));
+    // What was decided before is still there.
+    assert!(r.text("/activity").await.contains("SKY"));
+
+    // Mistakes save nothing, and keys never go to a new address by themselves.
+    let (code, page) = r.send("/settings", &format!("DISPATCHARR_URL={url}&LOCAL_ZIP=12")).await;
+    assert!(code == 422 && page.contains("&quot;Your ZIP code&quot; must be a five-digit"), "{page}");
+    let (code, page) = r.send("/settings", "DISPATCHARR_URL=http://elsewhere").await;
+    assert!(code == 422 && page.contains("enter &quot;Dispatcharr API key&quot; again"), "{page}");
+    assert_eq!(r.host.store.values()["MODE"], "steer");
+
+    // The buttons try what's in the form.
+    let (code, text) = r.send("/settings/test/dispatcharr", &format!("DISPATCHARR_URL={url}")).await;
+    assert_eq!((code, text.as_str()), (200, "It works. The lineup has 7 channels."));
+    let (code, text) =
+        r.send("/settings/test/dispatcharr", &format!("DISPATCHARR_URL={url}&DISPATCHARR_API_KEY=bad")).await;
+    assert!(code == 502 && text.contains("\"Dispatcharr API key\" must be an admin"), "{text}");
+
+    // Another site can't send the form.
+    let http = reqwest::Client::new();
+    for origin in [None, Some("http://evil.example")] {
+        let mut ask = http.post(format!("{}/settings", r.at)).body("MODE=log");
+        if let Some(o) = origin {
+            ask = ask.header("Origin", o);
+        }
+        assert_eq!(ask.send().await.unwrap().status(), 403);
+    }
+}
+
+#[tokio::test]
+async fn it_can_be_set_up_from_the_page() {
+    let r = Rig::new(&[]).await;
+    let dir = std::env::temp_dir().join("channel-steer-setup-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = dir.display().to_string();
+    let host = Host::new(Store::load(&data, [("DATA_DIR".to_string(), data.clone())].into()), false);
+    let at = serve(router(host.clone())).await;
+    let get = async |path: &str| {
+        let res = reqwest::get(format!("{at}{path}")).await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
+    };
+    assert_eq!(get("/healthz").await.0, 200);
+    assert_eq!(get("/hdhr/lineup.json").await.0, 503);
+    assert!(get("/").await.1.contains("Welcome."));
+    let url = r.host.store.values()["DISPATCHARR_URL"].clone();
+    let send = reqwest::Client::new().post(format!("{at}/settings")).header("Origin", &at);
+    let res = send.body(format!("DISPATCHARR_URL={url}&DISPATCHARR_API_KEY=k")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(get("/hdhr/lineup.json").await.1.contains("ESPN"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_channel_has_its_own_page() {
+    let r = Rig::new(&[("CHANNEL_ORDER", "true"), ("CHECK_CHANNELS", "true")]).await;
+    let path = format!("/channel/{}", id("ESPN"));
+    let page = r.text(&path).await;
+    for part in ["Number 100", "Sports", "My Guide", "espn.us", "NFL Football", "Not checked yet"] {
+        assert!(page.contains(part), "{part} is missing from {page}");
+    }
+    assert!(r.send(&path, "check=1").await.1.contains("checked next"));
+    let (code, page) = r.send(&path, "number=7").await;
+    assert!(code == 200 && page.contains("Number 7"), "{page}");
+    assert_eq!(r.host.store.values()["CHANNEL_NUMBERS"], "7=ESPN");
+    assert_eq!(reqwest::get(format!("{}/channel/nope", r.at)).await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn copies_are_listed_once_and_open_the_best() {
+    let r = Rig::new(&[("COMBINE_COPIES", "true")]).await;
+    // CW and TBS stand in for copies of HGTV.
+    let (face, cw, tbs) = (id("HGTV"), id("CW"), id("TBS"));
+    r.app.combined.set(&face, &[&cw, &tbs]);
+    let lineup = r.text("/hdhr/lineup.json").await;
+    assert!(lineup.contains("HGTV") && !lineup.contains("CW") && !lineup.contains("TBS"), "{lineup}");
+    let page = r.text("/channels").await;
+    assert!(page.contains("Combined with"), "{page}");
+    assert_eq!(r.tune("HGTV").await, "HGTV");
+    assert!(r.steerer.history()[0].reason.contains("the best of 3 copies"));
+    // The first one was bad, so each try gives another, and then they start over.
+    let mut got = vec![];
+    for _ in 0..3 {
+        r.age(30).await;
+        got.push(r.tune("HGTV").await);
+    }
+    assert!(got[0] != "HGTV" && got[1] != "HGTV" && got[0] != got[1], "{got:?}");
+    assert_ne!(got[2], got[1]);
+    // Someone else's copy is as good as any.
+    r.age(500).await;
+    r.playing(&[("CW", "active", 1, "Jellyfin")]);
+    assert_eq!(r.tune("HGTV").await, "CW");
+    // Off, they're all back.
+    let r = Rig::new(&[]).await;
+    r.app.combined.set(&face, &[&cw]);
+    assert!(r.text("/hdhr/lineup.json").await.contains("CW"));
+}
+
+#[tokio::test]
+async fn events_open_a_channel_that_works() {
+    use channel_steer::listing::Listing;
+    use channel_steer::pairs::Purpose;
+    let r = Rig::new(&[("EVENT_CHANNELS", "2")]).await;
+    r.text("/output/epg?games").await;
+    let now = Utc::now().timestamp();
+    let failed = json!({"at": now, "start": null, "aired": true});
+    r.app.prober.set(&id("ESPN"), serde_json::from_value(json!({"name": "ESPN", "found": [failed]})).unwrap());
+    assert_eq!(r.open(0).await, Some("SKY"));
+
+    // A match that the picture keeps disproving isn't used again, unless it's a game.
+    let r = Rig::new(&[("CONFIDENCE", "likely")]).await;
+    let item = |name: &str| Listing {
+        program_id: GUIDE.iter().position(|g| g.0 == name).unwrap() as i64 + 1,
+        ..Default::default()
+    };
+    let disprove = |a: &str, b: &str| {
+        for _ in 0..4 {
+            r.steerer.pairs().note((&id(a), &item(a)), (&id(b), &item(b)), Some(false), Purpose::Steered, now);
+        }
+    };
+    r.playing(&[("TBS", "active", 1, "Jellyfin"), ("ESPN", "active", 1, "Jellyfin")]);
+    disprove("CW", "TBS");
+    disprove("SKY", "ESPN");
+    assert_eq!(r.tune("CW").await, "CW");
+    assert_eq!(r.tune("SKY").await, "ESPN");
 }

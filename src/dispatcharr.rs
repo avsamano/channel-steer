@@ -78,6 +78,8 @@ pub struct Dispatcharr {
     lineup: Mutex<Lineup>,
     details: Mutex<HashMap<i64, Value>>,
     logins: Mutex<HashMap<i64, String>>,
+    /// Each channel's group, from the last time they were read.
+    known_groups: Mutex<Arc<HashMap<String, String>>>,
 }
 
 const NOT_FOUND: &str = "404";
@@ -98,7 +100,14 @@ impl Dispatcharr {
             .timeout(Duration::from_secs(90))
             .build()
             .expect("HTTP client");
-        Self { cfg, http, lineup: Mutex::default(), details: Mutex::default(), logins: Mutex::default() }
+        Self {
+            cfg,
+            http,
+            lineup: Mutex::default(),
+            details: Mutex::default(),
+            logins: Mutex::default(),
+            known_groups: Mutex::default(),
+        }
     }
 
     async fn call(&self, path: &str, body: Option<Value>) -> Result<Value, Error> {
@@ -281,7 +290,14 @@ impl Dispatcharr {
         let of = |c: &Value| {
             Some((c["uuid"].as_str()?.to_lowercase(), names.get(&c["channel_group_id"].as_i64()?)?.to_string()))
         };
-        Ok(channels.iter().filter_map(of).collect())
+        let found: HashMap<String, String> = channels.iter().filter_map(of).collect();
+        *self.known_groups.lock().unwrap() = Arc::new(found.clone());
+        Ok(found)
+    }
+
+    /// The same, from the last time they were read, so nobody waits.
+    pub fn known_groups(&self) -> Arc<HashMap<String, String>> {
+        self.known_groups.lock().unwrap().clone()
     }
 
     /// Where guide data comes from, and which entry each channel uses.

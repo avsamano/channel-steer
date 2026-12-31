@@ -116,10 +116,13 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA::7}"
           docker pull -q "$image"
 
-          echo "Starts and asks for an address:"
-          out="$(docker run --rm "$image" 2>&1 || true)"
-          echo "$out"
-          echo "$out" | grep -q "DISPATCHARR_URL isn't set" || { echo "::error::The image didn't start as expected."; exit 1; }
+          echo "Starts without settings, and asks for them:"
+          docker run -d --name setup -p 9293:9292 "$image"
+          for _ in $(seq 20); do curl -fs localhost:9293/healthz && break; sleep 1; done
+          curl -fs localhost:9293/ | grep -q "Welcome." || { docker logs setup; echo "::error::The Settings page didn't open."; exit 1; }
+          curl -fs -o /dev/null -L -H "Origin: http://localhost:9293" -d "DISPATCHARR_URL=http://tv.invalid:9191" localhost:9293/settings
+          docker exec setup test -s /data/settings.json || { echo "::error::The settings weren't saved."; exit 1; }
+          docker rm -f setup
 
           echo "Answers requests, reads its settings, and writes to /data:"
           docker run -d --name check -p 9292:9292 -e DISPATCHARR_URL=http://tv.invalid:9191 "$image"
@@ -144,18 +147,18 @@ jobs:
           docker inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' | grep -x "AGPL-3.0-only"
 
           echo "Runs on ARM:"
-          docker run --rm --platform linux/arm64 "$image" 2>&1 | grep "DISPATCHARR_URL isn't set"
+          docker run --rm --platform linux/arm64 "$image" timeout 5 channel-steer 2>&1 | grep "DISPATCHARR_URL isn't set"
 
-          echo "Leaves only the required variables blank:"
+          echo "Leaves no variables blank:"
           blank="$(docker inspect "$image" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '=$' | sort | tr '\n' ' ')"
           echo "Found: $blank"
-          [ "$blank" = "DISPATCHARR_API_KEY= DISPATCHARR_URL= " ] || { echo "::error::An optional variable is blank."; exit 1; }
+          [ -z "$blank" ] || { echo "::error::A variable is blank."; exit 1; }
 
           echo "Declares only the expected variables:"
           names="$(docker buildx imagetools inspect "$image" --format '{{range (index .Image "linux/amd64").Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | sed '/^$/d' | sort | tr '\n' ' ')"
           echo "Found: $names"
-          if [ "$names" != "CHANNEL_ORDER CHECK_CHANNELS CLOSE_ABANDONED DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY HIDE_OTHER_LOCALS LINEUP_PATH LIST_PROGRAMS_ONCE MODE PATH PGID PUID REFRESH_GUIDE TZ VERIFY " ]; then
-            echo "Expected: CHANNEL_ORDER CHECK_CHANNELS CLOSE_ABANDONED DISPATCHARR_API_KEY DISPATCHARR_URL EVENT_CHANNELS HIDE_EMPTY HIDE_OTHER_LOCALS LINEUP_PATH LIST_PROGRAMS_ONCE MODE PATH PGID PUID REFRESH_GUIDE TZ VERIFY"
+          if [ "$names" != "PATH PGID PUID TZ " ]; then
+            echo "Expected: PATH PGID PUID TZ"
             exit 1
           fi
 

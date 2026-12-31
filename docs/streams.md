@@ -7,25 +7,18 @@ channel-steer can close them. It compares the streams open in Dispatcharr with w
 ## Turning It On
 
 1. In Jellyfin's dashboard, open **API Keys** and create one.
-2. Add these settings to the container, then recreate it:
+2. On the [Settings page](settings.md), enter Jellyfin's address and the key, and select **Test Jellyfin**.
+3. Set **Abandoned streams** to **Only record what it would close**, and save.4. Use Jellyfin as usual for a day or two. Then open `http://my-server:9292/activity/streams` and check that nobody was watching the streams it would have closed.
+5. Change it to **Close them**.
 
-| Variable | Value |
-| --- | --- |
-| `JELLYFIN_URL` | Jellyfin's address, like `http://my-server:8096` |
-| `JELLYFIN_API_KEY` | The key |
-| `CLOSE_ABANDONED` | `log` |
-
-3. Use Jellyfin as usual for a day or two. Then open `http://my-server:9292/streams` and check that nobody was watching the streams it would have closed.
-4. Set `CLOSE_ABANDONED` to `close`.
-
-Jellyfin's API keys can do anything an administrator can, so keep it private. channel-steer uses it only to read who's playing what, and which channels are being recorded.
+Jellyfin's API keys can do anything an administrator can, so keep it private. channel-steer uses it only to read who's playing what, which channels are being recorded, and to start its Refresh Guide task if you turn that on.
 
 ## When Streams Close
 
 | What happens | When it closes |
 | --- | --- |
 | Someone stops watching or changes channels, and Jellyfin doesn't close the old one | About 10 seconds later |
-| The video arrived, but nobody started watching | After 20 seconds, or the number in `ABANDONED_SECONDS` |
+| The video arrived, but nobody started watching | After 20 seconds, or the **Time to start playing** in Settings |
 | No video has arrived | Dispatcharr gives up by itself, after a minute unless you changed its settings |
 | The player crashed or lost power | 5 to 10 minutes later, when Jellyfin notices |
 
@@ -44,10 +37,10 @@ A phone that puts Jellyfin to sleep for more than 5 minutes looks like it stoppe
 
 ## The Streams Page
 
-`http://my-server:9292/streams` shows what's open now and what was closed. It also times each channel from the pick to the first video, and to playing:
+`http://my-server:9292/activity/streams` shows what's open now and what was closed. It also times each channel from the pick to the first video, and to playing:
 
 - **No first video** means nothing arrived from the provider.
 - **A long wait for the first video** means the channel or the provider login was slow.
 - **A long wait between the first video and playing** is Jellyfin or the player.
 
-If an app's longest time from video to playing is close to 20 seconds, raise `ABANDONED_SECONDS` so its channels don't close just before they start.
+If an app's longest time from video to playing is close to 20 seconds, raise **Time to start playing** so its channels don't close just before they start.

@@ -70,6 +70,6 @@ Movies need the same title, start time, and release year or movie ID. Live speci
 
 ## Fixing a Wrong or Missed Match
 
-The decision log at `http://my-server:9292/` says why each choice was made. On the `/on-now` page, the small text under each channel shows what the guide says about it.
+The Activity page says why each choice was made. On the Live page, the small text under each channel shows what the guide says about it.
 
-To see why two channels didn't match, open `http://my-server:9292/why` and enter their names. To keep a channel out of matching, add part of its name to `NEVER_STEER`. For a listing it should have understood, open an issue with both channels' names, titles, and that small text.
+To see why two channels didn't match, open `http://my-server:9292/live/compare` and enter their names. To keep a channel out of matching, add part of its name to **Channels to leave alone** in Settings. For a listing it should have understood, open an issue with both channels' names, titles, and that small text.

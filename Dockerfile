@@ -28,22 +28,9 @@ LABEL org.opencontainers.image.title="channel-steer" \
       org.opencontainers.image.source="https://github.com/avsamano/channel-steer" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
-# The settings a person fills in when creating the container. Only required ones may be blank
-# here, because some Docker apps refuse to create a container with a blank value.
-ENV DISPATCHARR_URL="" \
-    DISPATCHARR_API_KEY="" \
-    MODE="log" \
-    VERIFY="false" \
-    EVENT_CHANNELS="0" \
-    CHANNEL_ORDER="false" \
-    HIDE_EMPTY="false" \
-    HIDE_OTHER_LOCALS="false" \
-    LIST_PROGRAMS_ONCE="false" \
-    REFRESH_GUIDE="false" \
-    CHECK_CHANNELS="false" \
-    CLOSE_ABANDONED="off" \
-    LINEUP_PATH="/hdhr/lineup.json" \
-    TZ="Etc/UTC" \
+# Only what the container itself needs. Everything else is on the Settings page. None may be
+# blank here, because some Docker apps refuse to create a container with a blank value.
+ENV TZ="Etc/UTC" \
     PUID="1000" \
     PGID="1000"
 

@@ -4,9 +4,9 @@ Sometimes the guide can't prove that two channels show the same thing. The video
 
 ## Turning It On
 
-`/on-now` has a list called Probably the Same. If channels you care about keep landing there, set `VERIFY` to `true` and recreate the container.
+The On Now page has a list called Probably the Same. If channels you care about keep landing there, turn on **Video check** on the [Settings page](settings.md).
 
-The check opens a second channel for about 45 seconds, which uses one of your provider's streams. It waits until enough streams are free, and stops as soon as someone opens a channel. Dispatcharr's tuner count tells it how many streams you have. If that number is higher than your provider allows, set `PROVIDER_STREAMS` to the real limit.
+The check opens a second channel for about 45 seconds, which uses one of your provider's streams. It waits until enough streams are free, and stops as soon as someone opens a channel. Dispatcharr's tuner count tells it how many streams you have. If that number is higher than your provider allows, set **Provider streams** to the real limit.
 
 ## How It Works
 

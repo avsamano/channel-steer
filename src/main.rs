@@ -1,15 +1,7 @@
-use channel_steer::abandoned::Cleaner;
-use channel_steer::config::{Close, Config};
-use channel_steer::copies::Finder;
-use channel_steer::dispatcharr::Dispatcharr;
-use channel_steer::probe::Prober;
-use channel_steer::refresh::Refresher;
-use channel_steer::steer::Steerer;
-use channel_steer::verify::Checker;
-use channel_steer::web::{App, router};
+use channel_steer::settings::{Store, fields};
+use channel_steer::web::{Host, router};
 use std::io::{Read, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 struct Logger;
 
@@ -42,68 +34,36 @@ fn healthy(port: u16) -> bool {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cfg = match Config::from_env() {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("{e}");
+    let get = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let port = match get("PORT").unwrap_or_else(|| "9292".into()).parse::<u16>() {
+        Ok(p) => p,
+        Err(_) => {
+            eprintln!("PORT must be a number");
             return ExitCode::FAILURE;
         }
     };
     if std::env::args().nth(1).as_deref() == Some("health") {
-        return if healthy(cfg.port) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if healthy(port) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let level = std::env::var("LOG_LEVEL").unwrap_or_default().to_lowercase().replace("warning", "warn");
     log::set_max_level(level.parse().unwrap_or(log::LevelFilter::Info));
     let _ = log::set_logger(&Logger);
-    log::info!(
-        "mode={:?} confidence={:?} verify={} dispatcharr={}",
-        cfg.mode,
-        cfg.confidence,
-        cfg.verify,
-        cfg.internal
-    );
 
-    let api = Arc::new(Dispatcharr::new(cfg.clone()));
-    let checker = Arc::new(Checker::new(cfg.clone(), api.clone()));
-    let steerer = Arc::new(Steerer::new(cfg.clone(), api.clone(), checker.clone()));
-    let refresher = Arc::new(Refresher::new(cfg.clone()));
-    let finder = Arc::new(Finder::load(&cfg));
-    let prober = Arc::new(Prober::new(cfg.clone(), api.clone(), checker.clone()));
-    let cleaner = Arc::new(Cleaner::new(cfg.clone(), api.clone()));
-    tokio::spawn(self_check(api.clone(), cfg.clone(), cleaner.clone()));
-    if cfg.verify {
-        tokio::spawn(checker.run());
-    }
-
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", cfg.port)).await {
+    let names = fields().map(|f| f.name).chain(["PORT", "DATA_DIR", "LOCAL_SITE"]);
+    let env = names.filter_map(|n| Some((n.to_string(), get(n)?))).collect();
+    let store = Store::load(&get("DATA_DIR").unwrap_or_else(|| "/data".into()), env);
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(l) => l,
         Err(e) => {
-            log::error!("couldn't open port {}: {e}", cfg.port);
+            log::error!("couldn't open port {port}: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let schedule = channel_steer::events::Schedule::load(&cfg);
-    let locals = channel_steer::locals::Lookup::load(&cfg);
-    let order = channel_steer::order::Order::load(&cfg);
-    let app = Arc::new(App {
-        cfg,
-        api,
-        steerer,
-        scanning: Default::default(),
-        repaired: Default::default(),
-        schedule,
-        order,
-        locals,
-        cleaner: cleaner.clone(),
-        prober: prober.clone(),
-        refresher: refresher.clone(),
-        finder: finder.clone(),
-    });
-    tokio::spawn(app.finder.clone().run(app.clone()));
-    tokio::spawn(refresher.run(app.clone()));
-    tokio::spawn(cleaner.run(app.clone()));
-    tokio::spawn(prober.run(app.clone()));
-    let app = router(app);
+    let host = Host::new(store, true);
+    if host.app().is_none() {
+        log::warn!("nothing runs until that's fixed on the Settings page, on port {port}");
+    }
+    let app = router(host);
     let stop = async {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
@@ -114,22 +74,4 @@ async fn main() -> ExitCode {
         _ = stop => log::info!("stopping"),
     }
     ExitCode::SUCCESS
-}
-
-/// Say at startup whether Dispatcharr's address and key work.
-async fn self_check(api: Arc<Dispatcharr>, cfg: Arc<Config>, cleaner: Arc<Cleaner>) {
-    let report = |what: &str, r: Result<String, String>| match r {
-        Ok(note) => log::info!("check: {what} ok{note}"),
-        Err(e) => log::error!("check: {what} FAILED: {e}"),
-    };
-    let lineup = api.lineup(None).await;
-    let first = lineup.as_ref().ok().and_then(|l| l.first().cloned());
-    report("lineup", lineup.map(|l| format!(" ({} channels)", l.len())));
-    report("active streams", api.playing().await.map(|_| String::new()));
-    if let Some(first) = first {
-        report("guide", api.listings(&[first]).await.map(|_| String::new()));
-    }
-    if cfg.close_abandoned != Close::Off || cfg.refresh_guide {
-        report("Jellyfin", cleaner.check().await);
-    }
 }

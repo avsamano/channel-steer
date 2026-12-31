@@ -76,6 +76,12 @@ pub struct Config {
     pub check_channels: bool,
     /// Channel groups with the best versions, best first, in `norm` form.
     pub preferred_groups: Vec<String>,
+    /// List copies of a channel once.
+    pub combine_copies: bool,
+    /// Parts of channel names never to combine.
+    pub keep_apart: Vec<String>,
+    /// Leave out channels that have failed for days.
+    pub hide_dead: bool,
     /// Streams those checks always leave alone.
     pub check_keep_free: i64,
 }
@@ -83,7 +89,7 @@ pub struct Config {
 impl Config {
     /// True if Jellyfin gets a different lineup than Dispatcharr's.
     pub fn changes_lineup(&self) -> bool {
-        self.channel_order || self.hide_empty
+        self.channel_order || self.hide_empty || self.combine_copies || self.hide_dead
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -188,6 +194,9 @@ impl Config {
             refresh_guide,
             check_channels: yes("CHECK_CHANNELS", "false"),
             preferred_groups: text("PREFERRED_GROUPS", "").split(',').map(norm).filter(|g| !g.is_empty()).collect(),
+            combine_copies: yes("COMBINE_COPIES", "false"),
+            keep_apart: list("KEEP_APART"),
+            hide_dead: yes("HIDE_DEAD", "false"),
             check_keep_free: number::<i64>("CHECK_KEEP_FREE", text("CHECK_KEEP_FREE", "1"))?.max(1),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),

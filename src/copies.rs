@@ -5,12 +5,12 @@
 //! the picture has to be compared before anyone believes it.
 
 use crate::config::Config;
-use crate::dispatcharr::root;
-use crate::guide::{attribute, decode, element, find, path_for, time};
+use crate::guide::{attribute, decode, element, find, time};
 use crate::listing::{Listing, norm};
 use crate::locals::{is_station, network_of};
-use crate::order::{REGIONAL, copy_of, section_of};
-use crate::probe::{Compared, History, pair_key};
+use crate::order::{REGIONAL, SPORTS, copy_of, section_of};
+use crate::pairs::{Compared, HITS, MISSES, pair_key};
+use crate::probe::History;
 use crate::web::App;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -64,10 +64,8 @@ pub struct Member {
 /// Copies of one channel, in lineup order.
 pub type Group = Vec<Member>;
 
-type Schedule = Vec<(i64, u64)>;
-
-/// National Sports, in `SECTIONS`.
-const SPORTS: usize = 1;
+/// When each program starts, in minutes, and what it is.
+pub type Schedule = Vec<(i64, u64)>;
 
 /// True if it reaches far enough ahead that not matching means something. Guides run short just before
 /// they refresh, and that shouldn't erase what's known.
@@ -137,7 +135,7 @@ fn sign(a: &str, b: &str) -> Option<Sign> {
 }
 
 /// Reads schedules out of a guide as it arrives.
-struct Reader {
+pub struct Reader {
     from: i64,
     held: Vec<u8>,
     searched: usize,
@@ -146,11 +144,11 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(now: i64) -> Self {
+    pub fn new(now: i64) -> Self {
         Self { from: now, held: vec![], searched: 0, names: HashMap::new(), shows: HashMap::new() }
     }
 
-    fn push(&mut self, piece: &[u8]) {
+    pub fn push(&mut self, piece: &[u8]) {
         const END: &[u8] = b"</programme>";
         self.held.extend_from_slice(piece);
         let (mut done, mut from) = (0, self.searched);
@@ -185,7 +183,7 @@ impl Reader {
     }
 
     /// Each lineup row's schedule. Several channels can have one name, so the number comes first.
-    fn schedules(mut self, lineup: &[(String, String, String)]) -> HashMap<String, Schedule> {
+    pub fn schedules(mut self, lineup: &[(String, String, String)]) -> HashMap<String, Schedule> {
         let mut by_number: HashMap<&str, usize> = HashMap::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for (i, (number, _, name)) in lineup.iter().enumerate() {
@@ -258,26 +256,29 @@ pub enum Picture {
 
 pub fn picture(compared: Option<&Compared>) -> Picture {
     match compared {
-        Some(c) if c.hits > 0 => Picture::Matches,
-        Some(c) if c.misses >= crate::probe::MISSES => Picture::Differs,
+        Some(c) if c.hits >= HITS => Picture::Matches,
+        Some(c) if c.misses >= MISSES => Picture::Differs,
         _ => Picture::NotYet,
     }
 }
 
+/// A group's place in PREFERRED_GROUPS. Smaller is better.
+pub fn liked(cfg: &Config, group: &str) -> usize {
+    let group = norm(group);
+    cfg.preferred_groups.iter().position(|g| *g == group).unwrap_or(usize::MAX)
+}
+
 /// Which copy should be the main one: one that works, from the best group, with the best picture.
 /// Smaller is better.
-pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) -> (bool, usize, usize, u32, usize) {
+pub fn rank(cfg: &Config, group: &str, history: Option<&History>, place: usize) -> (u8, usize, usize, u32, usize) {
     let none = History::default();
     let h = history.unwrap_or(&none);
-    let worked = h.found.iter().filter(|f| f.works()).count();
-    let failed = h.found.iter().filter(|f| f.failed()).count();
-    // One failure says little, and one with nothing on says nothing.
-    let broken = worked + failed >= 2 && failed > worked;
-    let group = norm(group);
-    let liked = cfg.preferred_groups.iter().position(|g| *g == group).unwrap_or(usize::MAX);
+    // Small problems matter less than the group does. Not working matters more.
+    let trouble = Some(h.trouble(Utc::now().timestamp())).filter(|t| *t > 1).unwrap_or(0);
+    let liked = liked(cfg, group);
     let last = h.found.iter().find(|f| f.works());
     let troubles = last.map_or(0, |f| f.problems().len());
-    (broken, liked, troubles, u32::MAX - last.map_or(0, |f| f.height), place)
+    (trouble, liked, troubles, u32::MAX - last.map_or(0, |f| f.height), place)
 }
 
 /// How long two channels have been showing the same things.
@@ -339,6 +340,12 @@ impl Finder {
         self.together.lock().unwrap().get(&pair_key(a, b)).map_or(0, |t| (t.last - t.since) / 86_400)
     }
 
+    /// The same, or None if their schedules don't match.
+    pub fn matched(&self, a: &str, b: &str) -> Option<i64> {
+        let together = self.together.lock().unwrap();
+        together.get(&pair_key(a, b)).map(|t| (t.last - t.since) / 86_400)
+    }
+
     /// The copies found last.
     pub fn known(&self) -> Arc<Vec<Group>> {
         self.found.lock().unwrap().clone().unwrap_or_default()
@@ -354,19 +361,12 @@ impl Finder {
     }
 
     async fn read(&self, app: &App) -> Result<Arc<Vec<Group>>, String> {
-        let (targets, lineup) = tokio::try_join!(crate::web::worth_checking(app), app.api.numbered())?;
-        let mut from = app.api.guide(&path_for(&app.cfg.lineup_path)).await?;
-        let mut reader = Reader::new(Utc::now().timestamp());
-        while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
-            reader.push(&piece);
-        }
-        if find(&reader.held, b"</tv>").is_none() {
-            return Err("the guide was cut short".into());
-        }
+        let targets = crate::web::worth_checking(app).await?;
+        let digest = app.guide.get(app).await?;
         let work = move || {
-            let schedules = reader.schedules(&lineup);
+            let schedules = &digest.schedules;
             let here = schedules.iter().filter(|(_, s)| far(s)).map(|(id, _)| id.clone()).collect::<HashSet<_>>();
-            (group(&targets, &schedules), here)
+            (group(&targets, schedules), here)
         };
         let (found, here) = tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?;
         let found = Arc::new(found);
@@ -399,6 +399,7 @@ impl Finder {
                     self.read(&app).await?;
                     last = Some((guide, Instant::now()));
                 }
+                app.combined.update(&app).await?;
                 Ok::<_, String>(())
             };
             match work.await {

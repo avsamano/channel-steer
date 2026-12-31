@@ -5,7 +5,9 @@ use crate::config::Config;
 use crate::dispatcharr::root;
 use crate::guide::{self, attribute, find, time};
 use crate::order::{self, SECTIONS};
-use crate::web::{self, App};
+use crate::settings::{self, Values};
+use crate::web::{self, App, Host};
+use crate::{pages, ui};
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -32,6 +34,7 @@ const SAVED: &[&str] = &[
     "checks.json",
     "compared.json",
     "copies.json",
+    "combined.json",
     "events.json",
     "channels.json",
     "locals.json",
@@ -117,7 +120,7 @@ impl Cleaner {
             let quoted = serde_json::to_string(from).unwrap_or_default();
             for (before, was, after) in [
                 ("\"login\":", quoted.as_str(), ""),
-                ("<td>", web::escape(from).as_str(), "<"),
+                ("<td>", ui::escape(from).as_str(), "<"),
                 ("login=", from.as_str(), " "),
             ] {
                 let mark =
@@ -132,80 +135,22 @@ impl Cleaner {
     }
 }
 
-/// The settings, by name. Listing every field means a new one can't be forgotten, or slip out.
-fn settings(cfg: &Config) -> Value {
-    let Config {
-        internal: _,
-        public: _,
-        jellyfin_url: _,
-        local_site: _,
-        data_dir: _,
-        api_key,
-        jellyfin_key,
-        local_zip,
-        mode,
-        confidence,
-        lineup_path,
-        never,
-        tolerance_min,
-        separate_4k,
-        override_secs,
-        lookup_secs,
-        port,
-        verify,
-        verify_secs,
-        verify_gap_secs,
-        keep_free,
-        provider_streams,
-        event_channels,
-        event_first_number,
-        favorite_teams,
-        channel_order,
-        channel_numbers,
-        hide_empty,
-        hide_other_locals,
-        list_once,
-        close_abandoned,
-        abandoned_secs,
-        refresh_guide,
-        check_channels,
-        preferred_groups,
-        check_keep_free,
-    } = cfg;
-    let is_set = |text: &String| if text.is_empty() { "not set" } else { "set" };
-    json!({
-        "DISPATCHARR_API_KEY": is_set(api_key),
-        "JELLYFIN_API_KEY": is_set(jellyfin_key),
-        "LOCAL_ZIP": is_set(local_zip),
-        "MODE": format!("{mode:?}").to_lowercase(),
-        "CONFIDENCE": format!("{confidence:?}").to_lowercase(),
-        "LINEUP_PATH": lineup_path,
-        "NEVER_STEER": never,
-        "START_TOLERANCE_MINUTES": tolerance_min,
-        "SEPARATE_4K": separate_4k,
-        "OVERRIDE_SECONDS": override_secs,
-        "LOOKUP_TIMEOUT": lookup_secs,
-        "PORT": port,
-        "VERIFY": verify,
-        "VERIFY_SECONDS": verify_secs,
-        "VERIFY_GAP_SECONDS": verify_gap_secs,
-        "VERIFY_KEEP_FREE": keep_free,
-        "PROVIDER_STREAMS": provider_streams,
-        "EVENT_CHANNELS": event_channels,
-        "EVENT_FIRST_NUMBER": event_first_number,
-        "FAVORITE_TEAMS": favorite_teams,
-        "CHANNEL_ORDER": channel_order,
-        "CHANNEL_NUMBERS": channel_numbers,
-        "HIDE_EMPTY": hide_empty,
-        "HIDE_OTHER_LOCALS": hide_other_locals,
-        "LIST_PROGRAMS_ONCE": list_once,
-        "CLOSE_ABANDONED": format!("{close_abandoned:?}").to_lowercase(),
-        "ABANDONED_SECONDS": abandoned_secs,
-        "REFRESH_GUIDE": refresh_guide,
-        "CHECK_CHANNELS": check_channels,
-        "PREFERRED_GROUPS": preferred_groups,
-        "CHECK_KEEP_FREE": check_keep_free,
-    })
+/// The settings, by name, with only whether the private ones are set.
+fn shown_settings(values: &Values) -> Value {
+    let private = |name: &str, kind: &settings::Kind| {
+        matches!(kind, settings::Kind::Secret(_)) || name == "LOCAL_ZIP" || name.ends_with("_URL")
+    };
+    let mut out = serde_json::Map::new();
+    for f in settings::fields() {
+        let value = values.get(f.name).map_or("", String::as_str);
+        let value = match value {
+            "" => "not set",
+            _ if private(f.name, &f.kind) => "set",
+            v => v,
+        };
+        out.insert(f.name.into(), value.into());
+    }
+    out.into()
 }
 
 /// Keeps going when something can't be read, and says what it was.
@@ -226,7 +171,7 @@ async fn channels(
     guides: &HashMap<String, Value>,
 ) -> Result<Value, String> {
     let rows = app.api.numbered().await?;
-    let channels = web::ordered(app, &rows).await;
+    let channels = web::arranged(app, &rows).await;
     let row = |c: &order::Channel| {
         json!({
             "id": c.id, "name": c.name, "group": groups.get(&c.id), "guide": guides.get(&c.id), "dispatcharr_number": c.old,
@@ -265,7 +210,7 @@ async fn copies(app: &App) -> Result<Value, String> {
 }
 
 /// The whole file, as a ZIP archive.
-pub async fn make(app: &App) -> Result<Vec<u8>, String> {
+pub async fn make(host: &Host, app: &App) -> Result<Vec<u8>, String> {
     static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _busy = ONE_AT_A_TIME.lock().await;
     let mut problems = Problems(vec![]);
@@ -287,8 +232,9 @@ pub async fn make(app: &App) -> Result<Vec<u8>, String> {
     ] {
         files.push((name.into(), problems.or_default(name, got).to_string()));
     }
-    for (path, title) in web::PAGES.iter().filter(|(path, _)| !matches!(*path, "/why" | "/export")) {
-        let Some(page) = web::show(app, path).await else { continue };
+    let skip = ["/live/compare", "/settings", "/settings/export"];
+    for (path, title) in ui::PARTS.iter().flat_map(|p| p.pages).filter(|(path, _)| !skip.contains(path)) {
+        let Some(page) = pages::show(app, path).await else { continue };
         if !page.status().is_success() {
             problems.0.push(format!("the {title} page: {}", page.status()));
         }
@@ -310,7 +256,7 @@ pub async fn make(app: &App) -> Result<Vec<u8>, String> {
         "made": Utc::now(),
         "local_time": Local::now().to_rfc3339(),
         "started": *STARTED,
-        "settings": settings(&app.cfg),
+        "settings": shown_settings(&host.store.values()),
         "streams": {"limit": limit, "kept_free": kept_free, "in_use_by_others": progress.others, "most_for_checks": most},
         "checks_running": progress.running,
         "checks_waiting": progress.waiting,
@@ -430,8 +376,10 @@ mod tests {
         let want = r#"{"login":"Login 1","name":"News","program_id":12345,"zip":"[zip]","k":"[key]"}"#;
         assert_eq!(c.clean("data/checks.json", data), want);
         assert_eq!(c.clean("pages/checks.html", "<td>Pat &amp; Co<td>5"), "<td>Login 3<td>5");
-        let s = settings(&cfg).to_string();
-        assert!(!s.contains("secret") && !s.contains("my-server") && !s.contains("12345"), "{s}");
+        let private = ["DISPATCHARR_URL", "DISPATCHARR_API_KEY", "JELLYFIN_API_KEY", "LOCAL_ZIP"];
+        let values = private.map(|n| (n.to_string(), "secret".to_string())).into();
+        let s = shown_settings(&values).to_string();
+        assert!(!s.contains("secret") && s.contains("\"LOCAL_ZIP\":\"set\""), "{s}");
     }
 
     #[test]

@@ -5,7 +5,13 @@ services:
     # replace the image line above with:  build: .
     container_name: channel-steer
     restart: unless-stopped
-    env_file: .env
+    environment:
+      TZ: Etc/UTC
+      # The user and group that own the files in the data folder.
+      PUID: 1000
+      PGID: 1000
+    # Settings are on the page at port 9292. To use variables instead, remove the # below.
+    # env_file: .env
     ports:
       - "9292:9292"
     volumes:

@@ -1,8 +1,33 @@
 # Copies
 
-Many lineups have the same channel several times, from different groups. The page at `http://my-server:9292/copies` finds them and shows which copy would be the main one.
+Many lineups have the same channel several times, from different groups. channel-steer can list each one once, and open the copy that works best when someone picks it.
 
-It's only a list for now. No channel is combined or hidden because of it.
+`http://my-server:9292/channels/copies` shows what it found and which copy is best. Nothing is combined until you turn it on.
+
+## Turning It On
+
+1. Turn on [channel checks](checks.md), and give them a few days.
+2. Look through the Copies page. If two channels don't belong together, add part of a name to **Channels never to combine** on the [Settings page](settings.md).
+3. Turn on **Combine copies**. If you have hand-picked groups, list them under **Preferred groups**, best first.
+4. Run Jellyfin's **Refresh Guide** task, unless channel-steer does that for you.
+
+Jellyfin's tuner and guide both have to come from channel-steer, as in [The Guide Repair](guide.md).
+
+## When Copies Are Combined
+
+Three things have to agree:
+
+| | What it takes |
+| --- | --- |
+| Names | They don't say the channels are different |
+| Guide | The same schedule, for at least 3 days in a row |
+| Picture | The video and sound match during two different programs |
+
+The channel with the lowest number stays in the guide, and the others are hidden. It keeps standing in for them even if a better copy turns up, because Jellyfin ties favorites and recordings to it. Only what it opens changes.
+
+When someone picks it, they join a copy that's already playing, or get the best one. If that one is bad, pick the channel again between 10 seconds and 2 minutes later to get the next copy.
+
+A copy goes back in the guide if its schedule stops matching, or if you turn this off. If the guide is only missing for a while, copies stay together for 3 days.
 
 ## How It Finds Them
 
@@ -16,8 +41,8 @@ After that, the names can do one of three things:
 
 | The names | What happens |
 | --- | --- |
-| Are the same, apart from words like HD or US | They're listed as copies |
-| Are different | They wait until their pictures are compared |
+| Are the same, apart from words like HD or US | They're listed under Copies |
+| Are different | They're listed under Need a Look until their pictures match |
 | Say they're different channels | They're never copies |
 
 These always count as different channels: East and West feeds, 4K and ordinary ones, different languages, different numbers, like Sky Sports 1 and Sky Sports 2, and local stations with different names. So do sports and team channels with different names, because out of season they can show the same filler for weeks and still have different games later.
@@ -26,16 +51,16 @@ A channel needs at least 12 listings with 8 different titles to be compared. Tha
 
 ## Comparing the Pictures
 
-With [`CHECK_CHANNELS`](checks.md) on, two idle streams record both channels at once and compare the picture and sound, the same way as [the video check](video-check.md). It only counts while the guide has a real program on both, since two channels that are off the air can show the same card. One match confirms a copy. After three tries without one, the page lists it under Not Copies After All. That usually means a channel has the wrong guide in Dispatcharr.
+With [channel checks](checks.md) on, two idle streams record both channels at once and compare the picture and sound, the same way as [the video check](video-check.md). It only counts while the guide has a real program on both, since two channels that are off the air can show the same card. Matches during two different programs confirm a copy. After three tries without one, the page lists it under Not Copies After All. That usually means a channel has the wrong guide in Dispatcharr.
 
 Copies with the same name are compared last, to catch wrong guides there too.
 
-## The Main One
+## The Best One
 
 The first rule that tells two copies apart decides:
 
-1. It works most of the time. One failure isn't held against it, and neither are ones when [nothing was on](checks.md#channels-that-arent-always-on).
-2. Its group comes first in `PREFERRED_GROUPS`. List your groups there, best first, like `Favorites,Sports`.
+1. It works. A failure in the last 3 hours, or more failures than not, puts it last. Failures when [nothing was on](checks.md#channels-that-arent-always-on) don't count.
+2. Its group comes first in **Preferred groups**.
 3. It had fewer problems in its last check.
 4. It has a higher resolution.
-5. It comes first in your lineup.
+5. It has the lowest number.

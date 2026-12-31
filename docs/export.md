@@ -1,6 +1,6 @@
 # Export
 
-The page at `http://my-server:9292/export` puts everything channel-steer knows into one ZIP file. Use it to share your results, or to get help with a problem.
+The page at `http://my-server:9292/settings/export` puts everything channel-steer knows into one ZIP file. Use it to share your results, or to get help with a problem.
 
 It reads the whole guide first, so the download can take a minute or two to start.
 
@@ -16,7 +16,7 @@ It reads the whole guide first, so the download can take a minute or two to star
 | `copies.json` | The channels that look like [copies](copies.md), and how many days they've matched |
 | `log.txt` | The latest 2,000 log lines since channel-steer started |
 | `data/` | The files channel-steer saves, with every decision, stream, and [channel check](checks.md) it still has |
-| `pages/` | The pages in the menu, except Compare. Open them in a browser |
+| `pages/` | The pages in the menu, except Compare, Settings, and Export. Open them in a browser |
 
 If Dispatcharr doesn't answer, you still get the rest. `summary.json` says what's missing.
 

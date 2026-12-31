@@ -130,16 +130,19 @@ def main():
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"))
                 page = browser.new_page(viewport={"width": 1000, "height": 400}, device_scale_factor=2)
-                for path, name in (("/", "decisions"), ("/on-now", "on-now"), ("/guide", "guide"), ("/events", "events"),
-                                   ("/channels", "channels")):
+                for path, name in (("/activity", "decisions"), ("/live", "on-now"), ("/settings/guide", "guide"),
+                                   ("/live/events", "events"), ("/channels", "channels"), ("/settings", "settings")):
                     showing_order = name == "channels"
+                    page.set_viewport_size({"width": 1000, "height": 900 if name == "settings" else 400})
                     page.goto(at + path)
                     # The same times every run, so a picture only changes when the page does.
                     page.evaluate("""document.querySelectorAll('time').forEach(
                         (t, i) => t.textContent = `1/3/2027, 1:${20 - i}:00 PM`)""")
                     page.evaluate("""document.querySelectorAll('small').forEach(
                         t => t.textContent = t.textContent.replace(/started \\d\\d:(\\d\\d)/, 'started 13:00'))""")
-                    page.screenshot(path=ROOT / f"docs/images/{name}.png", full_page=True)
+                    page.evaluate("""document.querySelectorAll('#DISPATCHARR_URL').forEach(f => f.value = 'http://my-server:9191')""")
+                    page.evaluate("""document.querySelectorAll('details').forEach((d, i) => d.open = i < 12)""")
+                    page.screenshot(path=ROOT / f"docs/images/{name}.png", full_page=name != "settings")
                 browser.close()
         finally:
             app.terminate()

@@ -33,6 +33,9 @@ const LOG_LIMIT: u64 = 1_000_000;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     pub time: String,
+    /// The channel's ID. Missing from rows saved before it was kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// True for a stream that was closed, or would have been.
     pub closed: bool,
     pub channel: String,
@@ -97,6 +100,7 @@ fn since(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
 impl Track {
     fn row(&self, note: &str) -> Row {
         Row {
+            id: self.stream.id.clone(),
             channel: self.stream.name.clone(),
             login: self.stream.login.clone(),
             video: since(self.picked, self.video),
@@ -173,7 +177,12 @@ impl Board {
         }
         self.picks.retain(|p| {
             if !p.seen && now - p.at > PICKED {
-                rows.push(Row { channel: p.opened.clone(), note: "Never opened".into(), ..Default::default() });
+                rows.push(Row {
+                    id: p.opened.clone(),
+                    channel: p.opened.clone(),
+                    note: "Never opened".into(),
+                    ..Default::default()
+                });
             }
             if p.seen { ids.contains(&p.opened) } else { now - p.at <= PICKED }
         });

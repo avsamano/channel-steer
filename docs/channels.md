@@ -14,12 +14,12 @@ Decide on this before anyone makes favorites or sets recordings. Jellyfin treats
 
 1. Point Jellyfin's tuner at channel-steer, as in [Installing](installing.md).
 2. Point Jellyfin's guide at channel-steer, as in [The Guide Repair](guide.md).
-3. Set `CHANNEL_ORDER` to `true`, and `LOCAL_ZIP` to your ZIP code. To hide empty channels too, set `HIDE_EMPTY` to `true`. Recreate the container.
+3. On the [Settings page](settings.md), turn on **Sort channels** and enter **Your ZIP code**. To hide empty channels too, turn on **Hide empty channels**. Then save.
 4. Run the **Refresh Guide** scheduled task.
 
 Both the tuner and the guide have to come from channel-steer. If the guide comes straight from Dispatcharr, it has the old numbers, and channels show the wrong listings.
 
-To go back, set both to `false`, recreate the container, and run Refresh Guide again.
+To go back, turn both off and run Refresh Guide again.
 
 ## The Sections
 
@@ -46,18 +46,18 @@ If a section is full, channels numbered 1000 and up keep their numbers. Others g
 
 ## Your Local Stations
 
-In the US, set `LOCAL_ZIP` to your ZIP code. ABC, CBS, NBC, FOX, The CW, and PBS then get the numbers they have on an antenna in your area, like NBC on 4.
+In the US, enter **Your ZIP code** on the Settings page. ABC, CBS, NBC, FOX, The CW, and PBS then get the numbers they have on an antenna in your area, like NBC on 4.
 
 - **If your own station is in the lineup,** it gets the number. channel-steer looks for your city or the station's call letters in the channel's name.
 - **If it isn't,** the same network from another city gets it. Stations in your time zone come first, so shows air at the usual hour. Your own station takes over if you add it later.
 
-The `/channels` page lists your stations and which channel got each number. Two stations can't share a number, so the second one stays with the other locals.
+The Channels page lists your stations and which channel got each number. Two stations can't share a number, so the second one stays with the other locals.
 
 The numbers come from the station list on [Where's It On](https://wheresiton.com/local-channels), which is shared under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). channel-steer sends your ZIP code there, saves the answer, and checks again after 30 days. If the site can't be reached, it keeps using the last answer. channel-steer isn't affiliated with the site.
 
 ### Stations From Other Cities
 
-Some lineups have hundreds of stations from all over the country. Set `HIDE_OTHER_LOCALS` to `true` to hide the ones that aren't yours, and other areas' versions of Spectrum News and News 12. A station standing in for one of yours stays.
+Some lineups have hundreds of stations from all over the country. Turn on **Hide stations from other cities** to hide the ones that aren't yours, and other areas' versions of Spectrum News and News 12. A station standing in for one of yours stays.
 
 [Event channels](events.md) can still use the hidden ones, so a game that's only on another city's station is still listed.
 
@@ -65,15 +65,24 @@ Nothing is hidden until your stations have been looked up.
 
 ## Choose Your Own Numbers
 
-This is optional. Set `CHANNEL_NUMBERS` to put any channel on the number you want. It wins over `LOCAL_ZIP`:
+This is optional. Open a channel from the Channels page and give it a number from 1 to 999, or list them all under **Numbers you choose** on the Settings page. They win over your local stations' numbers.
 
-```
-CHANNEL_NUMBERS=4=NBC (Springfield),7=ABC (Springfield),11=PBS
-```
+They go by the channel's full name in Dispatcharr. If two channels have the same name, the first one gets the number. This also works for channels numbered 1000 and up, and for ones it couldn't sort.
 
-Use each channel's full name from Dispatcharr, with numbers from 1 to 999. Capital letters and punctuation don't matter. A name with a comma in it won't work. If two channels have the same name, the first one gets the number. This also works for channels numbered 1000 and up, and for ones it couldn't sort.
+If another channel has that number, it moves to the next open one in its section. Home says so if a name isn't found, such as after a channel was renamed.
 
-If another channel has that number, it moves to the next open one in its section. The `/channels` page says so if a name isn't found.
+## Hiding Dead Channels
+
+With [channel checks](checks.md) on, **Hide dead channels** leaves out ones that don't work. A channel is hidden after it has failed for 3 days, at least 12 times, while the guide had something on. It keeps being checked, and comes back the next time it works.
+
+These are never hidden for being dead:
+
+- National sports channels, and regional sports and team channels. Some only work during games
+- Anything, if more than a quarter of the checked channels are failing. That's a problem with the provider
+
+## Finding a Channel
+
+The Channels page has every channel in its section, with how it did in its last checks. Search by name, group, or number, or show only channels with problems, copies, or hidden ones. Select a channel to see its number, group, guide source, latest checks, and copies.
 
 ## When Channels Change
 

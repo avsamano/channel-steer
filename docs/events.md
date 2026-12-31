@@ -6,22 +6,22 @@ Opening one takes you to a real channel that has the game. If someone is already
 
 ## See What They Would Show
 
-Open `http://my-server:9292/events`. It lists the games for the next day, which event channel each one is on, and which real channels have it. This works before you turn them on.
+Open `http://my-server:9292/live/events`. It lists the games for the next day, which event channel each one is on, and which real channels have it. This works before you turn them on.
 
 ![The Live Events page, with two live games, their event channels, and the real channels showing each one](images/events.png)
 
 ## Turn Them On
 
-1. Set `EVENT_CHANNELS` to how many you want. Between 10 and 20 covers a busy evening. Recreate the container.
+1. On the [Settings page](settings.md), set **Event channels** to how many you want, and save. Between 10 and 20 covers a busy evening.
 2. Point Jellyfin's tuner at channel-steer, as in [Installing](installing.md).
 3. Point Jellyfin's guide at channel-steer, as in [The Guide Repair](guide.md).
 4. Run the **Refresh Guide** scheduled task.
 
 Both the tuner and the guide have to come from channel-steer. The tuner adds the channels, and the guide fills them in.
 
-To remove them, set `EVENT_CHANNELS` to `0`, recreate the container, and run Refresh Guide again.
+To remove them, set it to 0 and run Refresh Guide again.
 
-`MODE` doesn't affect event channels. They join a game that's already open in `log` mode too, since nobody is being moved off a channel they picked.
+Steering doesn't affect event channels. They join a game that's already open even when steering only records, since nobody is being moved off a channel they picked.
 
 ## Which Games Go First
 
@@ -48,7 +48,9 @@ If someone is already watching the game on any channel, it joins them, so it doe
 
 If nobody is watching the game yet, it opens the first channel in your lineup that has it. 4K and backup channels come last.
 
-If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game.
+When nobody is watching a game yet, an event channel opens the best channel that has it. Channels from your **Preferred groups** come first, and 4K and backup channels come last. If [channel checks](checks.md) are on, ones that just failed or had problems go to the end.
+
+If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game, and the one you left gets checked.
 
 An event channel opens up to 30 minutes before the game, and for an hour after it's scheduled to end.
 
@@ -58,6 +60,6 @@ The rest of the time it has nothing to open, and Jellyfin shows a playback error
 
 ## Channel Numbers
 
-Event channels are numbered 0.01, 0.02, and so on, which puts them above channel 1 without using any of your numbers. To use others, set `EVENT_FIRST_NUMBER`. [Channel Order](channels.md) never gives their numbers to a real channel. With `900`, they're 900, 901, and up. An event channel whose number a real channel already has is left out.
+Event channels are numbered 0.01, 0.02, and so on, which puts them above channel 1 without using any of your numbers. To use others, change **First event channel's number** on the Settings page. [Channel Order](channels.md) never gives their numbers to a real channel. With `900`, they're 900, 901, and up. An event channel whose number a real channel already has is left out.
 
 Choose the numbers before anyone makes these channels favorites. Jellyfin treats a channel with a new number as a new channel.

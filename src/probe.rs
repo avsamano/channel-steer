@@ -10,7 +10,8 @@ use crate::copies::{Finder, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, Error, Stream};
 use crate::listing::{Listing, norm};
 use crate::matcher::nothing_on;
-use crate::order::is_empty;
+use crate::order::{REGIONAL, SPORTS, is_empty, section_of};
+use crate::pairs::{Pair, Purpose, Standing};
 use crate::quiet::Quiet;
 use crate::verify::Checker;
 use crate::web::App;
@@ -53,15 +54,20 @@ const AGAIN_GAME_FAILED: i64 = 15 * 60;
 const BEFORE_GAME: i64 = 90;
 /// People get the first channel, and the next ones if they pick the game again.
 const PER_GAME: usize = 4;
-/// Ads can hide a match, so one miss proves nothing.
-pub const MISSES: u32 = 3;
 const COMPARE_AGAIN: i64 = 20 * 60;
+/// It has to be a different program before another match counts.
+const COMPARE_NEXT: i64 = 2 * 3600;
 /// A steered pair is only worth comparing while the program is on.
-const DOUBT_LASTS: Duration = Duration::from_secs(20 * 60);
-const MOST_COMPARED: usize = 3000;
+const DOUBT_LASTS: Duration = Duration::from_secs(40 * 60);
+const DOUBT_AGAIN: Duration = Duration::from_secs(240);
+const MOST_DOUBTS: usize = 20;
+/// A failure this recent says a channel probably still does not work.
+const JUST: i64 = 3 * 3600;
+/// How long a channel has to keep failing before it is dead, and how many times.
+const DEAD_AFTER: i64 = 3 * 24 * 3600;
+const DEAD_FAILS: u32 = 12;
 const RECENT: usize = 40;
 const CHECKS: &str = "checks.json";
-const COMPARED: &str = "compared.json";
 const SAVE_EVERY: Duration = Duration::from_secs(120);
 const GROUPS_LAST: Duration = Duration::from_secs(3600);
 const PIXELS: usize = 32 * 18;
@@ -145,38 +151,50 @@ pub struct History {
     #[serde(default)]
     pub group: String,
     pub found: VecDeque<Found>,
+    /// When it started failing, if it hasn't worked since, and how many times it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fails: u32,
 }
 
 impl History {
+    /// Takes in a result. Ones with nothing on say nothing either way.
+    pub fn add(&mut self, found: Found) {
+        if found.works() {
+            (self.failing, self.fails) = (None, 0);
+        } else if found.failed() {
+            self.failing.get_or_insert(found.at);
+            self.fails += 1;
+        }
+        self.found.push_front(found);
+        self.found.truncate(KEEP);
+    }
+
+    /// How likely it is to let someone down: 0 if it's fine or unknown, 1 if it had problems,
+    /// 2 if it just failed, and 3 if it usually does.
+    pub fn trouble(&self, now: i64) -> u8 {
+        let mut found = self.found.iter().filter(|f| !f.off_air() && (f.works() || f.failed()));
+        let worked = found.clone().filter(|f| f.works()).count();
+        let failed = found.clone().count() - worked;
+        match found.next() {
+            _ if worked + failed >= 2 && failed > worked => 3,
+            Some(f) if !f.works() && now - f.at < JUST => 2,
+            Some(f) if f.works() && !f.problems().is_empty() => 1,
+            _ => 0,
+        }
+    }
+
+    /// It has kept failing for days while the guide had something on.
+    pub fn is_dead(&self, now: i64) -> bool {
+        let current = self.found.front().is_some_and(|f| now - f.at < 24 * 3600);
+        current && self.fails >= DEAD_FAILS && self.failing.is_some_and(|t| now - t >= DEAD_AFTER)
+    }
+
     fn due(&self, now: i64, again: (i64, i64)) -> bool {
         let Some(last) = self.found.front() else { return true };
         now - last.at >= if last.works() && !last.off_air() { again.0 } else { again.1 }
     }
-}
-
-/// What comparing two channels' pictures and sound has found.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Compared {
-    pub a: String,
-    pub b: String,
-    /// Someone picked `a` and was sent to `b`. If not, they may be copies.
-    #[serde(default)]
-    pub steered: bool,
-    pub hits: u32,
-    pub misses: u32,
-    /// The last try, even one that failed.
-    pub at: i64,
-}
-
-impl Compared {
-    fn settled(&self) -> bool {
-        self.hits > 0 || self.misses >= MISSES
-    }
-}
-
-/// The same for both orders.
-pub fn pair_key(a: &str, b: &str) -> String {
-    if a < b { format!("{a}|{b}") } else { format!("{b}|{a}") }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,7 +213,8 @@ impl Job {
 }
 
 /// Why channels are checked, most urgent first.
-pub const REASONS: [&str; 7] = [
+pub const REASONS: [&str; 8] = [
+    "picked again or asked for",
     "let someone down today",
     "steering decisions",
     "games on now or soon",
@@ -353,14 +372,23 @@ struct Running {
     login: String,
 }
 
+struct Doubt {
+    a: String,
+    b: String,
+    begun: Instant,
+    last: Option<Instant>,
+}
+
 #[derive(Default)]
 struct State {
     /// By the first channel each one uses.
     running: HashMap<String, Running>,
     /// What people picked lately, newest first.
     recent: VecDeque<String>,
-    /// Pairs from steering that haven't been compared.
-    doubts: Vec<(String, String, Instant)>,
+    /// Pairs from steering that may not really match.
+    doubts: Vec<Doubt>,
+    /// Channels to check next, and when someone asked.
+    asked: VecDeque<(String, i64)>,
     /// All streams, the ones kept free, and the most that checks may use.
     math: (i64, i64, usize),
     /// How many are due for each reason.
@@ -380,7 +408,6 @@ pub struct Prober {
     state: Mutex<State>,
     checker: Arc<Checker>,
     results: Mutex<HashMap<String, History>>,
-    compared: Mutex<HashMap<String, Compared>>,
     wake: tokio::sync::Notify,
     /// Looking at samples takes some work, so one at a time.
     looking: Semaphore,
@@ -415,14 +442,12 @@ impl Prober {
     pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>) -> Self {
         let read = |file: &str| std::fs::read(Self::path(&cfg, file)).ok();
         let results = read(CHECKS).and_then(|b| serde_json::from_slice(&b).ok());
-        let compared = read(COMPARED).and_then(|b| serde_json::from_slice(&b).ok());
         Self {
             cfg,
             api,
             checker,
             state: Default::default(),
             results: Mutex::new(results.unwrap_or_default()),
-            compared: Mutex::new(compared.unwrap_or_default()),
             wake: Default::default(),
             looking: Semaphore::new(1),
         }
@@ -432,15 +457,52 @@ impl Prober {
         PathBuf::from(&cfg.data_dir).join(file)
     }
 
-    pub fn compared(&self) -> HashMap<String, Compared> {
-        self.compared.lock().unwrap().clone()
+    /// Someone wasn't happy with a channel, or wants to know about it, so it's checked next.
+    pub fn ask(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.asked.retain(|(i, _)| i != id);
+        state.asked.push_front((id.to_string(), Utc::now().timestamp()));
+        state.asked.truncate(RECENT);
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    /// Channels to leave out because they've kept failing for days.
+    pub fn dead(&self) -> HashSet<String> {
+        let results = self.results.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let checked = results.values().filter(|h| !h.found.is_empty()).count();
+        // A team's channel may only work during games, whatever its guide says.
+        let seasonal = |name: &str| matches!(section_of(name).0, SPORTS | REGIONAL);
+        let dead: HashSet<String> =
+            results.iter().filter(|(_, h)| h.is_dead(now) && !seasonal(&h.name)).map(|(id, _)| id.clone()).collect();
+        // With this many, it's the provider that's down.
+        if dead.len() * 4 > checked { HashSet::new() } else { dead }
+    }
+
+    /// Ends every check and saves, so another copy of this can take over.
+    pub fn stop(&self) {
+        Self::cut(&mut self.state.lock().unwrap(), 0, "");
+        if self.cfg.check_channels {
+            self.save();
+        }
     }
 
     /// Someone picked `a` and was sent to `b`, so see whether they really show the same thing.
     pub fn doubt(&self, a: &str, b: &str) {
         if self.cfg.check_channels && a != b {
-            self.state.lock().unwrap().doubts.push((a.into(), b.into(), Instant::now()));
+            let mut state = self.state.lock().unwrap();
+            state.doubts.retain(|d| (d.a.as_str(), d.b.as_str()) != (a, b));
+            state.doubts.push(Doubt { a: a.into(), b: b.into(), begun: Instant::now(), last: None });
+            if state.doubts.len() > MOST_DOUBTS {
+                state.doubts.remove(0);
+            }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set(&self, id: &str, history: History) {
+        self.results.lock().unwrap().insert(id.into(), history);
     }
 
     pub fn results(&self) -> HashMap<String, History> {
@@ -458,18 +520,16 @@ impl Prober {
 
     fn save(&self) {
         let checks = serde_json::to_vec(&*self.results.lock().unwrap());
-        let compared = serde_json::to_vec(&*self.compared.lock().unwrap());
-        for (file, text) in [(CHECKS, checks), (COMPARED, compared)] {
-            let path = Self::path(&self.cfg, file);
-            let part = path.with_extension("part");
-            let saved = text
-                .map_err(std::io::Error::other)
-                .and_then(|b| std::fs::write(&part, b))
-                .and_then(|()| std::fs::rename(&part, &path));
-            if let Err(e) = saved {
-                log::warn!("couldn't save {file}: {e}");
-            }
+        let path = Self::path(&self.cfg, CHECKS);
+        let part = path.with_extension("part");
+        let saved = checks
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&part, b))
+            .and_then(|()| std::fs::rename(&part, &path));
+        if let Err(e) = saved {
+            log::warn!("couldn't save {CHECKS}: {e}");
         }
+        self.checker.pairs.save();
     }
 
     /// Stops the newest checks until they use no more streams than this. Says how many it freed.
@@ -563,20 +623,32 @@ impl Prober {
         let now = Utc::now();
 
         let day = now.timestamp() - 24 * 3600;
-        let sad: HashSet<String> = app
+        let sad: HashSet<(String, String)> = app
             .cleaner
             .rows()
             .into_iter()
             .filter(|r| !r.closed && r.playing.is_none())
             .filter(|r| DateTime::parse_from_rfc3339(&r.time).is_ok_and(|t| t.timestamp() > day))
-            .map(|r| r.channel)
+            // Rows saved before the ID was kept have only the name.
+            .map(|r| if r.id.is_empty() { (String::new(), r.channel) } else { (r.id, String::new()) })
             .collect();
-        let sad = targets.iter().filter(|t| sad.contains(&t.name)).map(|t| one(&t.id)).collect();
+        let let_down = |t: &&Target| {
+            sad.contains(&(t.id.clone(), String::new())) || sad.contains(&(String::new(), t.name.clone()))
+        };
+        let sad = targets.iter().filter(let_down).map(|t| one(&t.id)).collect();
+
+        let asked = {
+            let results = self.results.lock().unwrap();
+            let state = self.state.lock().unwrap();
+            let done = |id: &str, at: i64| results.get(id).and_then(|h| h.found.front()).is_some_and(|f| f.at >= at);
+            state.asked.iter().filter(|(id, at)| !done(id, *at)).map(|(id, _)| one(id)).collect()
+        };
 
         let steered = {
             let mut state = self.state.lock().unwrap();
-            state.doubts.retain(|(_, _, at)| at.elapsed() < DOUBT_LASTS);
-            state.doubts.iter().map(|(a, b, _)| Job::Compare { a: a.clone(), b: b.clone(), steered: true }).collect()
+            state.doubts.retain(|d| d.begun.elapsed() < DOUBT_LASTS);
+            let due = state.doubts.iter().filter(|d| d.last.is_none_or(|t| t.elapsed() >= DOUBT_AGAIN));
+            due.map(|d| Job::Compare { a: d.a.clone(), b: d.b.clone(), steered: true }).collect()
         };
 
         let mut events = if self.cfg.event_channels > 0 { app.schedule.events() } else { vec![] };
@@ -596,18 +668,21 @@ impl Prober {
         for group in finder.known().iter() {
             copies.extend(group.iter().map(|m| one(&m.id)));
             // The ones whose names don't settle it.
-            for m in group.iter().skip(1).filter(|m| m.sign == Sign::Look) {
-                copies.push(Job::Compare { a: m.id.clone(), b: group[0].id.clone(), steered: false });
+            let first = app.combined.reference(group);
+            for m in group.iter().filter(|m| m.id != first && m.sign == Sign::Look) {
+                copies.push(Job::Compare { a: m.id.clone(), b: first.to_string(), steered: false });
             }
         }
         // Then the rest, to catch a channel with the wrong guide.
         for group in finder.known().iter() {
-            for m in group.iter().skip(1).filter(|m| m.sign == Sign::Same) {
-                copies.push(Job::Compare { a: m.id.clone(), b: group[0].id.clone(), steered: false });
+            let first = app.combined.reference(group);
+            for m in group.iter().filter(|m| m.id != first && m.sign == Sign::Same) {
+                copies.push(Job::Compare { a: m.id.clone(), b: first.to_string(), steered: false });
             }
         }
         let some = |main: bool| targets.iter().filter(|t| t.main == main).map(|t| one(&t.id)).collect();
         [
+            (asked, (0, 0)),
             (sad, soon),
             (steered, usual),
             (games, soon),
@@ -621,18 +696,17 @@ impl Prober {
     fn is_due(&self, job: &Job, again: (i64, i64), now: i64) -> bool {
         match job {
             Job::Try(id) => self.results.lock().unwrap().get(id).is_none_or(|h| h.due(now, again)),
+            // These keep their own time, because they only matter while the program is on.
+            Job::Compare { steered: true, .. } => true,
             Job::Compare { a, b, .. } => {
                 // It needs two channels that work.
                 let results = self.results.lock().unwrap();
                 let works = |id: &str| results.get(id).and_then(|h| h.found.front()).is_none_or(Found::works);
                 works(a)
                     && works(b)
-                    && self
-                        .compared
-                        .lock()
-                        .unwrap()
-                        .get(&pair_key(a, b))
-                        .is_none_or(|c| !c.settled() && now - c.at >= COMPARE_AGAIN)
+                    && self.checker.pairs.get(a, b).is_none_or(|c| {
+                        !c.settled() && now - c.at >= if c.hits > 0 { COMPARE_NEXT } else { COMPARE_AGAIN }
+                    })
             }
         }
     }
@@ -698,32 +772,40 @@ impl Prober {
     }
 
     async fn compare(self: Arc<Self>, a: String, b: String, steered: bool) {
+        let purpose = if steered { Purpose::Steered } else { Purpose::Copies };
+        let names = [&a, &b].map(|id| (id.clone(), self.api.name(id).unwrap_or_default()));
+        let items: Vec<Listing> = match self.api.listings(&names).await {
+            Ok(found) => found.into_iter().map(|(_, item)| item).collect(),
+            Err(_) => vec![Listing::default(); 2],
+        };
         // Two channels with nothing on can show the same filler.
-        let (x, y) = tokio::join!(self.aired(&a), self.aired(&b));
-        let score = if x == Some(true) && y == Some(true) {
-            self.checker.compare_live(&a, &b, "checks").await
+        let known = self.checker.standing(&Pair::new((&a, &items[0]), (&b, &items[1])));
+        let matched = if !items.iter().all(has_program) || steered && known != Standing::Unknown {
+            None
         } else {
-            Err("nothing is on".into())
+            match self.checker.compare_live(&a, &b, "checks").await {
+                Ok(score) => Some(score.is_match()),
+                Err(e) => {
+                    log::debug!("checks: couldn't compare two channels: {e}");
+                    None
+                }
+            }
         };
         self.state.lock().unwrap().running.remove(&a);
-        let mut all = self.compared.lock().unwrap();
-        let c = all.entry(pair_key(&a, &b)).or_default();
-        (c.a, c.b, c.at) = (a.clone(), b.clone(), Utc::now().timestamp());
-        c.steered |= steered;
-        match score {
-            Ok(score) if score.is_match() => c.hits += 1,
-            Ok(_) => c.misses += 1,
-            Err(e) => log::debug!("checks: couldn't compare two channels: {e}"),
+        self.checker.pairs.note((&a, &items[0]), (&b, &items[1]), matched, purpose, Utc::now().timestamp());
+        if !steered {
+            return;
         }
-        if all.len() > MOST_COMPARED {
-            let mut ages: Vec<(i64, String)> = all.iter().map(|(k, c)| (c.at, k.clone())).collect();
-            ages.sort();
-            for (_, k) in ages.into_iter().take(MOST_COMPARED / 10) {
-                all.remove(&k);
+        // Once it matches, or it's clear that it doesn't, there's nothing left to doubt.
+        let settled = matched == Some(true)
+            || self.checker.standing(&Pair::new((&a, &items[0]), (&b, &items[1]))) != Standing::Unknown;
+        self.state.lock().unwrap().doubts.retain_mut(|d| {
+            if (&d.a, &d.b) != (&a, &b) {
+                return true;
             }
-        }
-        drop(all);
-        self.state.lock().unwrap().doubts.retain(|(x, y, _)| (x, y) != (&a, &b));
+            d.last = Some(Instant::now());
+            !settled
+        });
     }
 
     async fn check(self: Arc<Self>, id: String) {
@@ -754,8 +836,7 @@ impl Prober {
                 let mut results = self.results.lock().unwrap();
                 let h = results.entry(id.clone()).or_default();
                 log::debug!("checks: {}: {:?}", h.name, found);
-                h.found.push_front(found);
-                h.found.truncate(KEEP);
+                h.add(found);
             }
             Err(e) => log::warn!("checks: {e}"),
         }
@@ -1025,11 +1106,13 @@ mod tests {
         });
         let cfg = Arc::new(cfg.unwrap());
         let api = Arc::new(Dispatcharr::new(cfg.clone()));
-        let p = Prober::new(cfg.clone(), api.clone(), Arc::new(Checker::new(cfg, api)));
+        let pairs = Arc::new(crate::pairs::Pairs::load(&cfg));
+        let p = Prober::new(cfg.clone(), api.clone(), Arc::new(Checker::new(cfg, api, pairs)));
         let one = |id: &str| Job::Try(id.into());
         let two = |a: &str, b: &str| Job::Compare { a: a.into(), b: b.into(), steered: false };
         let (usual, soon) = ((AGAIN, AGAIN_FAILED), (AGAIN_GAME, AGAIN_GAME_FAILED));
         let wanted = [
+            (vec![], (0, 0)),
             (vec![], soon),
             (vec![], usual),
             (vec![one("game")], soon),
@@ -1045,7 +1128,7 @@ mod tests {
         };
         p.results.lock().unwrap().insert("old".into(), good(now - AGAIN - 10));
         assert_eq!(p.next(&wanted, 3, 3), [one("game"), two("a", "b")]);
-        assert_eq!(p.state.lock().unwrap().waiting, [0, 0, 1, 0, 1, 0, 2]);
+        assert_eq!(p.state.lock().unwrap().waiting, [0, 0, 0, 1, 0, 1, 0, 2]);
         // An hour later the game's channel is due again, but others aren't.
         p.results.lock().unwrap().insert("game".into(), good(now - 3600));
         assert_eq!(p.next(&wanted, 1, 3), [one("game")]);
@@ -1055,8 +1138,10 @@ mod tests {
         // With only one to use at all, comparing never blocks the rest.
         assert_eq!(p.next(&wanted, 1, 1), [one("new")]);
         // Once settled, it isn't compared again.
-        let hit = Compared { hits: 1, ..Default::default() };
-        p.compared.lock().unwrap().insert(pair_key("b", "a"), hit);
+        for id in [1, 2] {
+            let item = Listing { title: format!("Show {id}"), ..Default::default() };
+            p.checker.pairs.note(("b", &item), ("a", &item), Some(true), Purpose::Copies, 0);
+        }
         assert_eq!(p.next(&wanted, 3, 3), [one("new"), one("old")]);
     }
 
@@ -1081,5 +1166,36 @@ mod tests {
         // They don't count against a group or a login either.
         let h = History { found: [dark(Some(false)), dark(Some(true))].into(), ..Default::default() };
         assert_eq!(tallies(&HashMap::from([("a".to_string(), h)])).0[0].checks, 1);
+    }
+
+    #[test]
+    fn only_days_of_failures_make_a_channel_dead() {
+        let day = 24 * 3600;
+        let fail = |at| Found { at, aired: Some(true), ..Default::default() };
+        let work = |at| Found { at, start: Some(1.0), height: 720, ..Default::default() };
+        let mut h = History::default();
+        h.add(work(0));
+        for hour in 1..=71 {
+            h.add(fail(hour * 3600));
+        }
+        assert!(!h.is_dead(71 * 3600) && h.trouble(71 * 3600) == 3);
+        // An off day doesn't count for or against it.
+        h.add(Found { at: 72 * 3600, aired: Some(false), ..Default::default() });
+        h.add(fail(73 * 3600));
+        assert!(h.is_dead(73 * 3600));
+        // Old news isn't enough, and working once clears it.
+        assert!(!h.is_dead(73 * 3600 + day));
+        h.add(work(74 * 3600));
+        assert!(!h.is_dead(74 * 3600) && h.fails == 0);
+        // One failure matters for a few hours, and only if something was on.
+        let mut h = History::default();
+        h.add(work(0));
+        h.add(work(10));
+        h.add(fail(20));
+        assert_eq!((h.trouble(30), h.trouble(20 + JUST)), (2, 0));
+        let slow = Found { start: Some(15.0), ..work(40) };
+        h.add(slow);
+        assert_eq!(h.trouble(50), 1);
+        assert_eq!(History::default().trouble(0), 0);
     }
 }

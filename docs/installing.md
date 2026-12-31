@@ -28,15 +28,17 @@ Create a container from the `latest` tag of `avsamano/channel-steer` with these 
 | Folder or volume mapping | A folder on your machine, mapped to `/data` in the container |
 | Restart policy | Always, or unless stopped |
 
-Optional settings that aren't in the app's list, like `NEVER_STEER`, can be added as new environment variables. If the app won't accept a blank value for one you don't need, remove that row.
+You can also leave out both variables and enter them on the Settings page after it starts. Every other setting is there too.
 
 Some apps choose the outside port for you. If yours isn't 9292, use that number wherever these pages say 9292.
 
 ### With Docker Compose
 
-1. Download [`docker-compose.yml`](../docker-compose.yml) and [`.env.example`](../.env.example) into a folder.
-2. Rename `.env.example` to `.env` and fill in the first two settings.
-3. Run `docker compose up -d`.
+1. Download [`docker-compose.yml`](../docker-compose.yml) into a folder.
+2. Run `docker compose up -d`.
+3. Open `http://my-server:9292` and enter Dispatcharr's address and API key.
+
+To use environment variables instead, see [Settings](settings.md#using-variables-instead). [`.env.example`](../.env.example) lists the common ones.
 
 ### With Docker on the Command Line
 
@@ -54,19 +56,19 @@ The container's log should show three lines starting with `check:` that end in `
 
 ## Connect Jellyfin
 
-1. During some live games, open `http://my-server:9292/on-now` and check that the groups make sense. Jellyfin isn't involved yet. A long channel list can take a while to scan.
+1. During some live games, open `http://my-server:9292/live` and check that the groups make sense. Jellyfin isn't involved yet. A long channel list can take a while to scan.
 
    ![The On Now page, with a live game and an episode of Friends grouped under The Same, and a listing with no episode number under Probably the Same](images/on-now.png)
 
 2. In Jellyfin's dashboard, open the Live TV settings and note your HDHomeRun tuner's address, so you can go back to it.
 3. Edit the tuner and change only the host and port. For example, `http://my-server:9191/hdhr` becomes `http://my-server:9292/hdhr`.
 4. Run the **Refresh Guide** scheduled task.
-5. Open `http://my-server:9292/` to see its decisions as people watch. Highlighted rows are matches.
-6. When the matches look right, set `MODE` to `steer` and recreate the container.
+5. Open `http://my-server:9292/activity` to see its decisions as people watch. Highlighted rows are matches.
+6. When the matches look right, open **Settings** and set **Steering** to **On**.
 
 To fill in Jellyfin's Movies, Sports, Kids, and News rows, see [The Guide Repair](guide.md). To list each live game once at the top of the guide, see [Event Channels](events.md). To sort the channels like a cable lineup, see [Channel Order](channels.md).
 
-If the tuner address includes a channel profile, like `/hdhr/Family`, set `LINEUP_PATH` to `/hdhr/Family/lineup.json`.
+If the tuner address includes a channel profile, like `/hdhr/Family`, set **Lineup** to `/hdhr/Family/lineup.json` on the Settings page. It's under **More** in Connections.
 
 To stop using channel-steer, put the old tuner address back and run Refresh Guide again. While the tuner points at channel-steer, Jellyfin can't open new channels if the container is stopped.
 
@@ -89,7 +91,7 @@ People watching from outside your home can't reach a home address, so this doesn
 
 ## Settings
 
-Most setups only need the first two settings above. [Settings](settings.md) lists the rest.
+Change them at `http://my-server:9292/settings`. [Settings](settings.md) explains each one.
 
 ## Storage
 
@@ -100,10 +102,13 @@ Most setups only need the first two settings above. [Settings](settings.md) list
 | The channel checks in `/data` | A few MB. Each channel keeps its last 12 results |
 | Picture comparisons in `/data` | Under 1 MB. It keeps the last 3,000 |
 | How long copies have matched in `/data` | Under 1 MB. It keeps up to 5,000 pairs |
+| Which copies are combined in `/data` | Under 1 MB. It only has channels in your lineup |
+| Your settings in `/data` | A few KB. Each save replaces it |
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Your local stations in `/data` | A few KB. Each lookup replaces it |
 | Recordings for comparing pictures | A few MB, deleted after each comparison |
+| Recent log lines in memory, for the [export](export.md) | About 1 MB |
 | The container's log | 30 MB with the Compose file or command above. Otherwise, whatever Docker is set to allow, which may be unlimited |
 
 If you create the container in a Docker app, look for a log size setting there, or set a limit for all containers in Docker's own settings.

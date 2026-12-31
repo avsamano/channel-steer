@@ -22,8 +22,10 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can add event channels to the top of the guide that list each live game once (off by default)
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 - Can close streams that Jellyfin leaves open with nobody watching (off by default)
-- Can use idle streams to learn which channels work, how fast they start, and how good they look (off by default)
-- Has a page that finds several copies of one channel by what they show, not by name, and picks the best one
+- Can use idle streams to learn which channels work, and uses that to open better ones (off by default)
+- Can list several copies of one channel once, and open the copy that works best (off by default)
+- Can hide channels that have been dead for days (off by default)
+- Has its settings on a page of their own, so changing one doesn't mean recreating the container
 
 ## Example
 
@@ -34,10 +36,11 @@ The log in steer mode, while one person watches Sports One and another watches C
 ## Quick Start
 
 1. In Dispatcharr, edit an admin user and generate an API key.
-2. Run the `avsamano/channel-steer` image from Docker Hub with `DISPATCHARR_URL` and `DISPATCHARR_API_KEY` set, port 9292 open, and a folder mapped to `/data`.
-3. During some live games, open `http://my-server:9292/on-now` and check the groups.
-4. In Jellyfin, change your HDHomeRun tuner's address to use port 9292 instead of Dispatcharr's port.
-5. Watch the log at `http://my-server:9292/`. When its choices look right, set `MODE` to `steer`.
+2. Run the `avsamano/channel-steer` image from Docker Hub with port 9292 open and a folder mapped to `/data`.
+3. Open `http://my-server:9292`, enter Dispatcharr's address and the key, and save.
+4. During some live games, open the **Live** page and check the groups.
+5. In Jellyfin, change your HDHomeRun tuner's address to use port 9292 instead of Dispatcharr's port.
+6. Watch the **Activity** page. When its choices look right, turn on **Steering** in Settings.
 
 [Installing](https://github.com/avsamano/channel-steer/wiki/Installing) covers Docker apps, Compose, and the command line.
 
@@ -48,23 +51,23 @@ The full docs are on the [Wiki](https://github.com/avsamano/channel-steer/wiki).
 | Page | What it covers |
 | --- | --- |
 | [Installing](https://github.com/avsamano/channel-steer/wiki/Installing) | Running the container, connecting Jellyfin, storage, and updating |
-| [Settings](https://github.com/avsamano/channel-steer/wiki/Settings) | Every environment variable and its default |
+| [Settings](https://github.com/avsamano/channel-steer/wiki/Settings) | What each setting does, and using variables instead |
 | [The Guide Repair](https://github.com/avsamano/channel-steer/wiki/The-Guide-Repair) | Filling in Jellyfin's Movies, Sports, Kids, and News rows |
 | [Event Channels](https://github.com/avsamano/channel-steer/wiki/Event-Channels) | Listing each live game once, at the top of the guide |
 | [Channel Order](https://github.com/avsamano/channel-steer/wiki/Channel-Order) | Sorting channels into sections, choosing numbers, and hiding empty channels |
 | [Abandoned Streams](https://github.com/avsamano/channel-steer/wiki/Abandoned-Streams) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
 | [Channel Checks](https://github.com/avsamano/channel-steer/wiki/Channel-Checks) | Using idle streams to learn which channels work |
-| [Copies](https://github.com/avsamano/channel-steer/wiki/Copies) | Finding several versions of one channel, and which is best |
+| [Copies](https://github.com/avsamano/channel-steer/wiki/Copies) | Listing several versions of one channel once, and opening the best |
 | [How Matching Works](https://github.com/avsamano/channel-steer/wiki/How-Matching-Works) | What counts as the same broadcast, and what viewers notice |
 | [The Video Check](https://github.com/avsamano/channel-steer/wiki/The-Video-Check) | Confirming uncertain matches by comparing the video and sound |
 
 ## Development
 
-It's written in Rust. The tests need nothing else installed.
+It's written in Rust. Some tests need FFmpeg.
 
 ```
 cargo test
-cargo run
+DATA_DIR=. cargo run
 ```
 
 | File | What it holds |
@@ -81,10 +84,15 @@ cargo run
 | `locals.rs` | Looking up the local stations for a ZIP code |
 | `zones.rs` | Finding a station's time zone from its name |
 | `sport.rs` | Naming the sport or league of a game |
-| `scan.rs`, `web.rs` | The guide scan, the pages, and the redirects |
+| `web.rs` | The redirects, the lineup, and starting over when settings change |
+| `pages.rs`, `ui.rs` | The pages, and the layout they share |
+| `settings.rs`, `config.rs` | The settings, their page, and what they mean |
+| `scan.rs`, `digest.rs` | Reading what's on now, and the whole guide |
 | `abandoned.rs` | Closing streams nobody is watching |
 | `refresh.rs` | Having Jellyfin refresh its guide |
-| `copies.rs` | Finding copies of a channel by what they show |
+| `copies.rs`, `combined.rs` | Finding copies of a channel by what they show, and combining them |
+| `pairs.rs` | Remembering which channels' pictures matched |
+| `export.rs` | Putting everything in one file |
 | `probe.rs` | Trying channels with idle streams |
 | `dispatcharr.rs`, `jellyfin.rs` | Dispatcharr's and Jellyfin's APIs |
 

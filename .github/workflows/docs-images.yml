@@ -6,17 +6,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "src/web.rs"
-      - "src/steer.rs"
-      - "src/scan.rs"
-      - "src/matcher.rs"
-      - "src/listing.rs"
-      - "src/guide.rs"
-      - "src/events.rs"
-      - "src/order.rs"
-      - "src/sport.rs"
-      - "src/locals.rs"
-      - "src/zones.rs"
+      - "src/**"
       - "Cargo.toml"
       - "tools/docs_images.py"
       - ".github/workflows/docs-images.yml"

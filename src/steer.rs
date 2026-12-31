@@ -3,8 +3,9 @@
 use crate::config::{Confidence, Config, Mode};
 use crate::dispatcharr::{Dispatcharr, Error};
 use crate::matcher::{Verdict, compare};
-use crate::verify::{Checker, Pair, Standing};
-use serde::Serialize;
+use crate::pairs::{Pair, Pairs, Standing, is_event};
+use crate::verify::Checker;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::Path;
@@ -17,13 +18,14 @@ const PENDING: Duration = Duration::from_secs(15);
 const SAME_TUNE: Duration = Duration::from_secs(10);
 const KEEP: usize = 200;
 const FAILED: &str = "lookup failed";
+const LOG: &str = "decisions.jsonl";
 /// Bytes in the decision log before it starts a new file.
 const LOG_LIMIT: u64 = 5_000_000;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Decision {
     pub time: String,
-    pub mode: &'static str,
+    pub mode: String,
     pub picked: String,
     pub matched: bool,
     pub active_channel: Option<String>,
@@ -34,6 +36,17 @@ pub struct Decision {
 struct State {
     pending: HashMap<String, Instant>,
     last: HashMap<String, (Instant, String)>,
+    /// Channels already tried for something with several, when it's picked again and again.
+    tried: HashMap<String, Vec<String>>,
+}
+
+/// Something with several channels to choose from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An event channel. True once the game has started.
+    Event(bool),
+    /// Copies of one channel.
+    Copies,
 }
 
 pub struct Steerer {
@@ -42,6 +55,8 @@ pub struct Steerer {
     checker: Arc<Checker>,
     state: tokio::sync::Mutex<State>,
     history: Mutex<VecDeque<Decision>>,
+    /// Channels someone was sent to and didn't want.
+    unwanted: Mutex<Vec<String>>,
 }
 
 /// Adds a line, keeping one older file, so the two together stay under about twice the limit.
@@ -55,7 +70,25 @@ pub fn append_capped(path: &Path, line: &str, limit: u64) -> std::io::Result<()>
 
 impl Steerer {
     pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, checker: Arc<Checker>) -> Self {
-        Self { cfg, api, checker, state: Default::default(), history: Mutex::default() }
+        let saved = std::fs::read_to_string(Path::new(&cfg.data_dir).join(LOG)).unwrap_or_default();
+        let history = saved.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(KEEP).collect();
+        Self {
+            cfg,
+            api,
+            checker,
+            state: Default::default(),
+            history: Mutex::new(history),
+            unwanted: Default::default(),
+        }
+    }
+
+    pub fn pairs(&self) -> &Pairs {
+        &self.checker.pairs
+    }
+
+    /// Channels that someone was sent to and then picked again to get away from, since last asked.
+    pub fn unwanted(&self) -> Vec<String> {
+        std::mem::take(&mut *self.unwanted.lock().unwrap())
     }
 
     pub fn history(&self) -> Vec<Decision> {
@@ -91,59 +124,70 @@ impl Steerer {
         (wanted.to_string(), format!("{FAILED}, so opened as picked ({why})"))
     }
 
-    /// The channel to open for an event: one that's already playing, or else the best one.
-    /// Picking the event again soon after gives the next channel, in case the first one is bad.
-    pub async fn choose_for_event(
+    /// The channel to open for an event, or a channel with copies: one that's already playing, or
+    /// else the best one. `channels` has the best first. Picking it again soon after gives the
+    /// next one, in case the first is bad.
+    pub async fn choose_from(
         &self,
         picked: &str,
         name: &str,
         channels: &[(String, String)],
-        started: bool,
+        kind: Kind,
     ) -> Option<String> {
         let mut state = self.state.lock().await;
         let now = Instant::now();
-        let place = |id: &str| channels.iter().position(|(c, _)| c == id);
         let last = state.last.get(picked).map(|(at, id)| (now - *at, id.clone()));
         let best = channels.first()?;
-        let ((id, channel), joined, reason) = match last.and_then(|(age, id)| Some((age, place(&id)?))) {
-            Some((age, i)) if age < SAME_TUNE => (channels[i].clone(), false, "retry"),
-            Some((age, i)) if age.as_secs() < self.cfg.override_secs && channels.len() > 1 => {
-                (channels[(i + 1) % channels.len()].clone(), false, "picked again, so trying the next channel")
+        let is_one = |id: &str| channels.iter().find(|(c, _)| c == id);
+        let again = Duration::from_secs(self.cfg.override_secs);
+        // The channel, whether it was already playing, and why.
+        let (id, channel, joined, reason) = match last {
+            Some((age, id)) if age < SAME_TUNE => (id, String::new(), false, "retry".to_string()),
+            Some((age, id)) if age < again && (channels.len() > 1 || is_one(&id).is_none()) => {
+                self.unwanted.lock().unwrap().push(id.clone());
+                let tried = state.tried.entry(picked.to_string()).or_default();
+                tried.push(id.clone());
+                let next = channels.iter().find(|(c, _)| !tried.contains(c)).cloned().unwrap_or_else(|| {
+                    // Every one has had a turn, so start over.
+                    *tried = vec![id.clone()];
+                    channels.iter().find(|(c, _)| *c != id).unwrap_or(best).clone()
+                });
+                let reason = match is_one(&id) {
+                    Some(_) => "picked again, so trying the next channel",
+                    None => "picked again, so giving the exact channel",
+                };
+                (next.0, next.1, false, reason.into())
             }
             _ => {
+                state.tried.remove(picked);
                 let limit = Duration::from_secs_f64(self.cfg.lookup_secs);
-                state.pending.retain(|_, at| now - *at < PENDING);
-                let pending: Vec<String> = state.pending.keys().cloned().collect();
-                let look = async {
-                    let mut active = self.api.playing().await.map(|p| p.channels).unwrap_or_default();
-                    active.extend(pending.into_iter().map(|id| (id, 0)));
-                    let known = channels.iter().find(|(id, _)| active.contains_key(id)).cloned();
-                    // The guide may have changed since the event was planned, or missed a channel.
-                    match known {
-                        None if started && !active.is_empty() => {
-                            self.showing_the_same(best, &active).await.unwrap_or_else(|e| {
-                                log::warn!("event | {name} | couldn't compare it with what's playing: {e}");
-                                None
-                            })
-                        }
-                        _ => known,
+                let found = tokio::time::timeout(limit, self.find_playing(name, channels, kind, &mut state)).await;
+                match (found.ok().flatten(), kind) {
+                    (Some((id, channel, reason)), _) => (id, channel, true, reason),
+                    (None, Kind::Event(_)) => {
+                        (best.0.clone(), best.1.clone(), false, "the best channel for this event".into())
                     }
-                };
-                match tokio::time::timeout(limit, look).await.ok().flatten() {
-                    Some(found) => (found, true, "someone is already watching this event"),
-                    None => (best.clone(), false, "the best channel for this event"),
+                    (None, Kind::Copies) => {
+                        let why = format!("the best of {} copies", channels.len());
+                        (best.0.clone(), best.1.clone(), false, why)
+                    }
                 }
             }
         };
         self.checker.make_way(&id);
         if reason != "retry" {
-            state.last.insert(picked.to_string(), (now, id.clone()));
+            let recent = SAME_TUNE.max(again);
+            state.last.retain(|_, (at, _)| now - *at < recent);
+            let State { last, tried, .. } = &mut *state;
+            last.insert(picked.to_string(), (now, id.clone()));
+            tried.retain(|k, _| last.contains_key(k));
             // Name a channel as already playing only when it was.
-            let reason = if joined { reason.to_string() } else { format!("opened {channel}: {reason}") };
-            log::info!("event | {name} -> {channel} | {reason}");
+            let reason = if joined { reason } else { format!("opened {channel}: {reason}") };
+            let mode = if kind == Kind::Copies { "copies" } else { "event" };
+            log::info!("{mode} | {name} -> {channel} | {reason}");
             self.keep(Decision {
                 time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                mode: "event",
+                mode: mode.into(),
                 picked: name.to_string(),
                 matched: joined,
                 active_channel: joined.then_some(channel),
@@ -152,6 +196,46 @@ impl Steerer {
         }
         state.pending.insert(id.clone(), now);
         Some(id)
+    }
+
+    /// Something already playing that would do, with its name and why.
+    async fn find_playing(
+        &self,
+        name: &str,
+        channels: &[(String, String)],
+        kind: Kind,
+        state: &mut State,
+    ) -> Option<(String, String, String)> {
+        let now = Instant::now();
+        state.pending.retain(|_, at| now - *at < PENDING);
+        let mut active = self.api.playing().await.map(|p| p.channels).unwrap_or_default();
+        active.extend(state.pending.keys().map(|id| (id.clone(), 0)));
+        let what = if kind == Kind::Copies { "channel" } else { "event" };
+        if let Some((id, channel)) = channels.iter().find(|(id, _)| active.contains_key(id)) {
+            return Some((id.clone(), channel.clone(), format!("someone is already watching this {what}")));
+        }
+        if active.is_empty() {
+            return None;
+        }
+        let best = &channels[0];
+        match kind {
+            Kind::Event(false) => None,
+            // The guide may have changed since the event was planned, or missed a channel.
+            Kind::Event(true) => match self.showing_the_same(best, &active).await {
+                Ok(found) => found.map(|(id, c)| (id, c, format!("someone is already watching this {what}"))),
+                Err(e) => {
+                    log::warn!("event | {name} | couldn't compare it with what's playing: {e}");
+                    None
+                }
+            },
+            // A different channel may have the same program.
+            Kind::Copies if self.cfg.mode == Mode::Steer => {
+                let (id, reason) = self.decide(&best.0, state).await.ok()?;
+                let channel = self.api.name(&id).unwrap_or_default();
+                (id != best.0).then_some((id, channel, reason))
+            }
+            Kind::Copies => None,
+        }
     }
 
     /// A playing channel that has the same program as this one, for certain.
@@ -189,6 +273,7 @@ impl Steerer {
                 return stay("retry");
             }
             if target != wanted && age >= SAME_TUNE && age.as_secs() < self.cfg.override_secs {
+                self.unwanted.lock().unwrap().push(target.clone());
                 return stay("picked twice, so giving the exact channel");
             }
         }
@@ -241,10 +326,15 @@ impl Steerer {
         }
         for (id, item) in close {
             let m = compare(&first.1, item, rules);
+            let standing = self.checker.standing(&Pair::new((wanted, &first.1), (id, item)));
+            // Two broadcasts of one game can have different cameras, so that isn't a mistake.
+            let wrong =
+                m.verdict == Verdict::Same && standing == Standing::Rejected && !is_event(&first.1) && !is_event(item);
             let proof = match m.verdict {
+                _ if wrong => None,
                 Verdict::Same => Some(m.why.clone()),
                 Verdict::No => None,
-                Verdict::Likely => match self.checker.standing(&Pair::new((wanted, &first.1), (id, item))) {
+                Verdict::Likely => match standing {
                     Standing::Confirmed => Some(format!("{}, confirmed by comparing the video", m.why)),
                     Standing::Rejected => None,
                     Standing::Unknown => (self.cfg.confidence == Confidence::Likely).then(|| m.why.clone()),
@@ -256,6 +346,7 @@ impl Steerer {
             why.insert(
                 0,
                 match m.verdict {
+                    _ if wrong => format!("{}: the guide says it's the same, but the picture isn't", item.channel),
                     Verdict::Likely => format!("{}: probably the same, but not confirmed ({})", item.channel, m.why),
                     _ => format!("{}: {}", item.channel, m.why),
                 },
@@ -271,7 +362,7 @@ impl Steerer {
         let steering = self.cfg.mode == Mode::Steer;
         let row = Decision {
             time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            mode: if steering { "steer" } else { "log" },
+            mode: if steering { "steer" } else { "log" }.into(),
             picked: name(wanted),
             matched,
             active_channel: matched.then(|| name(target)),
@@ -300,7 +391,7 @@ impl Steerer {
     }
 
     fn save(&self, row: &Decision) -> std::io::Result<()> {
-        let path = Path::new(&self.cfg.data_dir).join("decisions.jsonl");
+        let path = Path::new(&self.cfg.data_dir).join(LOG);
         append_capped(&path, &serde_json::to_string(row)?, LOG_LIMIT)
     }
 

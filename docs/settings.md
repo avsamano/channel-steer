@@ -1,46 +1,101 @@
 # Settings
 
-Set these as environment variables on the container, then recreate it. A blank value uses the default, and so does leaving the variable out.
+Open `http://my-server:9292/settings` to change these. Saving puts them to use right away, without recreating the container. Nobody's video is interrupted.
+
+When a change affects Jellyfin's guide, the page says so. Jellyfin needs a [guide refresh](guide.md#refreshing-by-itself) before it shows.
+
+![The top of the Settings page, with the addresses and keys for Dispatcharr and Jellyfin](images/settings.png)
+
+## Connections
+
+| Setting | Default | What it does | Variable |
+| --- | --- | --- | --- |
+| Dispatcharr's address | None | Jellyfin has to be able to open it too, so don't use localhost. | `DISPATCHARR_URL` |
+| Dispatcharr API key | None | From an admin user in Dispatcharr. Without it, nothing is matched. | `DISPATCHARR_API_KEY` |
+| Jellyfin's address | None | Needed to close abandoned streams and refresh the guide. | `JELLYFIN_URL` |
+| Jellyfin API key | None | From Jellyfin's dashboard, under API Keys. | `JELLYFIN_API_KEY` |
+| Address Jellyfin uses for video | The same address | Only if Jellyfin can't open Dispatcharr's address above. | `DISPATCHARR_PUBLIC_URL` |
+| Lineup | `/hdhr/lineup.json` | Change it if Jellyfin uses a channel profile, like /hdhr/Family/lineup.json. | `LINEUP_PATH` |
+| Provider streams | From Dispatcharr | How many your provider allows at once. Leave it blank to use Dispatcharr's tuner count. | `PROVIDER_STREAMS` |
+
+## Sharing Streams
+
+| Setting | Default | What it does | Variable |
+| --- | --- | --- | --- |
+| Steering | Only record what it would do | Sends people watching the same thing to one shared stream. | `MODE` |
+| [How sure to be](matching.md) | Only proven matches | Probable matches can sometimes be wrong. | `CONFIDENCE` |
+| [Video check](video-check.md) | Off | Confirms probable matches by comparing the video. It uses an extra stream while someone is watching. | `VERIFY` |
+| Channels to leave alone | None | Any channel with one of these in its name is never steered. | `NEVER_STEER` |
+| Time to pick again | `120` | How many seconds you have to pick a channel again and get that exact one, or the next copy. | `OVERRIDE_SECONDS` |
+| Start time difference | `75` | How many minutes apart two listings of one game may start. | `START_TOLERANCE_MINUTES` |
+| Keep 4K apart | On | Never treats a 4K channel as the same as an ordinary one. | `SEPARATE_4K` |
+| Time to look for a match | `4` | In seconds. After that, the channel opens as picked. | `LOOKUP_TIMEOUT` |
+| Video check length | `45` | In seconds. | `VERIFY_SECONDS` |
+| Time between video checks | `240` | In seconds, for the same two channels. | `VERIFY_GAP_SECONDS` |
+| Streams the video check leaves free | `1` | While it runs. | `VERIFY_KEEP_FREE` |
+
+## Guide and Events
+
+| Setting | Default | What it does | Variable |
+| --- | --- | --- | --- |
+| [List each program once](guide.md#listing-each-program-once) | Off | In Jellyfin's rows, instead of once for every channel that has it. | `LIST_PROGRAMS_ONCE` |
+| [Refresh Jellyfin's guide by itself](guide.md#refreshing-by-itself) | Off | When your channels or guide change. Needs Jellyfin's address and key. | `REFRESH_GUIDE` |
+| [Event channels](events.md) | `0` | Lists each live game once at the top of the guide. 0 is off. | `EVENT_CHANNELS` |
+| Favorite teams | None | Their games go on the first event channels. | `FAVORITE_TEAMS` |
+| First event channel's number | `0.01` | The rest are numbered up from it. | `EVENT_FIRST_NUMBER` |
+
+## Channels
+
+| Setting | Default | What it does | Variable |
+| --- | --- | --- | --- |
+| [Sort channels](channels.md) | Off | Into sections, like a cable lineup. | `CHANNEL_ORDER` |
+| [Your ZIP code](channels.md#your-local-stations) | None | Gives your local stations their usual numbers. It's sent to wheresiton.com to look them up. Needs sorting. | `LOCAL_ZIP` |
+| [Numbers you choose](channels.md#choose-your-own-numbers) | None | Needs sorting. You can also set one on a channel's own page. | `CHANNEL_NUMBERS` |
+| Hide empty channels | Off | Dividers, and game channels with no game. | `HIDE_EMPTY` |
+| [Hide stations from other cities](channels.md#stations-from-other-cities) | Off | Needs sorting and your ZIP code. | `HIDE_OTHER_LOCALS` |
+| [Combine copies](copies.md) | Off | Lists several copies of a channel once, and opens the best one. Needs channel checks. See what it would do on the Copies page. | `COMBINE_COPIES` |
+| Preferred groups | None | Channel groups with the best versions, best first. Used for copies and events. | `PREFERRED_GROUPS` |
+| [Hide dead channels](channels.md#hiding-dead-channels) | Off | Ones that have failed for 3 days while something was on. They come back when they work. Needs channel checks. | `HIDE_DEAD` |
+| Channels never to combine | None | Any channel with one of these in its name. | `KEEP_APART` |
+
+## Checks and Cleanup
+
+| Setting | Default | What it does | Variable |
+| --- | --- | --- | --- |
+| [Check channels](checks.md) | Off | Uses idle streams to try your channels and learn which work. It uses a lot of data. | `CHECK_CHANNELS` |
+| [Abandoned streams](streams.md) | Off | Ones Jellyfin leaves open with nobody watching. Needs Jellyfin's address and key. | `CLOSE_ABANDONED` |
+| Streams the checks leave free | `1` | Always at least 1. | `CHECK_KEEP_FREE` |
+| Time to start playing | `20` | How many seconds a channel has to start once its video arrives. | `ABANDONED_SECONDS` |
+
+## Using Variables Instead
+
+Every setting can also be an environment variable on the container, with the name in the last column. That's how they were set before version 0.6.0.
+
+The variables are used until you save the Settings page for the first time. They fill it in, so nothing changes when you save. After that the page is in charge, and the variables do nothing. The page lists the ones you can remove.
+
+Switches are `true` or `false`. Lists are separated by commas. These have their own values:
+
+| Variable | Values |
+| --- | --- |
+| `MODE` | `log` or `steer` |
+| `CONFIDENCE` | `certain` or `likely` |
+| `CLOSE_ABANDONED` | `off`, `log`, or `close` |
+| `CHANNEL_NUMBERS` | Numbers and names, like `4=NBC (Springfield),11=PBS` |
+
+To go back to variables, delete `settings.json` from the `/data` folder and restart the container.
+
+## Only on the Container
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `DISPATCHARR_URL` | None, required | Dispatcharr's address |
-| `DISPATCHARR_PUBLIC_URL` | Same as `DISPATCHARR_URL` | The address Jellyfin should use for video, if it can't open the one above |
-| `DISPATCHARR_API_KEY` | None | An admin user's API key. Without it, nothing is matched |
-| `MODE` | `log` | `log` records matches without moving anyone. `steer` moves them |
-| `CONFIDENCE` | `certain` | `certain` moves people only for proven matches. `likely` also accepts probable ones |
-| `VERIFY` | `false` | `true` confirms probable matches by comparing the video. See [The Video Check](video-check.md) |
-| `VERIFY_KEEP_FREE` | `1` | Provider streams to leave unused while checking video |
-| `VERIFY_SECONDS` | `45` | How long each video check records, from 20 to 120 |
-| `VERIFY_GAP_SECONDS` | `240` | Time between checks of the same two channels |
-| `PROVIDER_STREAMS` | Read from Dispatcharr | How many streams your provider allows at once |
-| `LINEUP_PATH` | `/hdhr/lineup.json` | The lineup Jellyfin uses. Only channels in it are matched, and the `/guide` page reads the same profile |
-| `LIST_PROGRAMS_ONCE` | `false` | `true` shows a program [once in each of Jellyfin's rows](guide.md#listing-each-program-once), not once for every channel that has it |
-| `NEVER_STEER` | None | Parts of channel names to leave alone, separated by commas |
-| `EVENT_CHANNELS` | `0` | How many [event channels](events.md) to add to the top of the guide, up to 50 |
-| `FAVORITE_TEAMS` | None | Teams to put on the first event channels, separated by commas |
-| `EVENT_FIRST_NUMBER` | `0.01` | The first event channel's number |
-| `CHANNEL_ORDER` | `false` | `true` sorts channels into sections. See [Channel Order](channels.md) |
-| `LOCAL_ZIP` | None | Your US ZIP code, to give [your local stations](channels.md#your-local-stations) their usual numbers. Needs `CHANNEL_ORDER` |
-| `CHANNEL_NUMBERS` | None | Numbers you choose, like `4=NBC (Springfield),11=PBS`. Needs `CHANNEL_ORDER` |
-| `HIDE_EMPTY` | `false` | `true` hides dividers, and game channels with no game |
-| `HIDE_OTHER_LOCALS` | `false` | `true` hides [stations from other cities](channels.md#stations-from-other-cities). Needs `CHANNEL_ORDER` and `LOCAL_ZIP` |
-| `CLOSE_ABANDONED` | `off` | `close` closes [streams nobody is watching](streams.md). `log` only records them. Needs the two Jellyfin settings |
-| `JELLYFIN_URL` | None | Jellyfin's address, like `http://my-server:8096` |
-| `JELLYFIN_API_KEY` | None | An API key from Jellyfin's dashboard |
-| `ABANDONED_SECONDS` | `20` | How long a channel has to start playing once its video arrives, from 10 to 600 |
-| `REFRESH_GUIDE` | `false` | `true` has Jellyfin [refresh its guide](guide.md#refreshing-by-itself) when something changed. Needs the two Jellyfin settings |
-| `CHECK_CHANNELS` | `false` | `true` uses idle streams to [try your channels](checks.md) and records which ones work. Uses a lot of data |
-| `PREFERRED_GROUPS` | None | Channel groups with the best versions, best first, separated by commas. Used to choose the main [copy](copies.md) of a channel |
-| `CHECK_KEEP_FREE` | `1` | Provider streams the checks always leave free, at least 1 |
-| `START_TOLERANCE_MINUTES` | `75` | How far apart two listings of one game may start |
-| `SEPARATE_4K` | `true` | Keeps 4K channels apart from the rest |
-| `OVERRIDE_SECONDS` | `120` | How long you have to pick a channel again and get that exact one |
-| `LOOKUP_TIMEOUT` | `4` | Seconds to spend looking for a match before opening the channel as picked |
 | `PORT` | `9292` | The port inside the container |
-| `DATA_DIR` | `/data` | Where the decision log, stream log, channel checks, picture comparisons, event schedule, last guide refresh, channel numbers, and local stations are kept inside the container |
+| `DATA_DIR` | `/data` | Where channel-steer keeps its files inside the container |
 | `TZ` | `Etc/UTC` | Your time zone, for log times |
 | `PUID` / `PGID` | `1000` | The user and group that own the data files |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 
-The pages on port 9292 have no login. Keep the port on your home network.
+## Keeping It Private
+
+The pages have no password, so anyone who can open them can change the settings. Keep the port on your home network.
+
+Saved API keys are never shown on the page. If you change Dispatcharr's or Jellyfin's address, you have to enter its key again, so nobody can send a saved key somewhere else. The keys are in `settings.json` in the `/data` folder, which only the user in `PUID` can read. The [export](export.md) leaves them out.

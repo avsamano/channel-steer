@@ -1,0 +1,63 @@
+:root{color-scheme:light dark;--line:#8883;--soft:#8881;--accent:#0b6bcb;--good:#1a7f37;--warn:#9a6700;--bad:#cf222e}
+@media(prefers-color-scheme:dark){:root{--accent:#6cb6ff;--good:#57ab5a;--warn:#c69026;--bad:#f47067}}
+*{box-sizing:border-box}
+body{font:16px/1.5 system-ui,sans-serif;margin:0 auto;max-width:1080px;padding:0 1rem 2rem}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:Canvas;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:1rem}
+nav{display:flex;overflow-x:auto}
+nav a{color:inherit;text-decoration:none;padding:.8rem .7rem;white-space:nowrap;border-bottom:3px solid transparent}
+nav a:hover{background:var(--soft)}
+nav a[aria-current]{border-color:var(--accent);font-weight:600}
+.tabs{border-bottom:1px solid var(--line)}
+.tabs a{font-size:.92rem;padding:.55rem .7rem}
+#wait{opacity:.7;font-size:.9rem}
+h1{font-size:1.6rem;margin:1.2rem 0 .6rem}
+h2{font-size:1.2rem;margin:2rem 0 .5rem}
+h3{font-size:1rem;margin:1rem 0 0}
+h1,h2,h3,tr,details{scroll-margin-top:4rem}
+h3::first-letter{text-transform:uppercase}
+ul{margin-top:.25rem;padding-left:1.2rem}
+small,.dim{opacity:.72}
+code{background:var(--soft);padding:.1em .3em;border-radius:4px;font-size:.9em}
+footer{margin-top:3rem;opacity:.72;font-size:.9rem}
+table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:.5rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.85rem;opacity:.8}
+.hit{background:#2a92}
+.sets tbody{border-top:3px solid #8886}
+.pill{display:inline-block;padding:.05rem .55rem;border-radius:1rem;font-size:.83rem;border:1px solid var(--line);white-space:nowrap}
+.good{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.note{border-left:4px solid var(--line);background:var(--soft);padding:.6rem .8rem;border-radius:0 6px 6px 0}
+.note.good,.note.warn,.note.bad{border-color:currentColor}
+.note a{color:inherit}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem;padding:0;list-style:none}
+.cards>*{border:1px solid var(--line);border-radius:10px;padding:.7rem .9rem}
+.cards b{display:block}
+.find{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.8rem 0}
+.find input{flex:1 1 12rem}
+input,select,button,textarea{font:inherit;padding:.45rem .6rem;border:1px solid #8888;border-radius:6px;background:Field;color:FieldText;max-width:100%}
+button,.button{background:var(--accent);color:Canvas;border-color:transparent;cursor:pointer;display:inline-block;padding:.45rem .9rem;border-radius:6px;text-decoration:none}
+button.plain{background:none;color:var(--accent);border-color:var(--line)}
+details{border:1px solid var(--line);border-radius:8px;margin:.6rem 0;padding:0 .8rem}
+summary{cursor:pointer;padding:.6rem 0;font-weight:600}
+details[open]{padding-bottom:.6rem}
+[hidden]{display:none!important}
+.field{padding:.8rem 0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.2rem 1.5rem}
+.field label,.field .name{font-weight:600}
+.field p{margin:.15rem 0;font-size:.92rem;opacity:.8}
+.field input:not([type=checkbox]),.field select{width:100%}
+.field input[type=checkbox]{width:1.3rem;height:1.3rem}
+.chips{display:flex;flex-wrap:wrap;gap:.35rem;margin:.35rem 0;padding:0;list-style:none}
+.chips li{border:1px solid var(--line);border-radius:1rem;padding:.1rem .3rem .1rem .7rem}
+.chips button{background:none;border:0;color:inherit;padding:.1rem .4rem}
+.save{position:sticky;bottom:0;background:Canvas;border-top:1px solid var(--line);padding:.7rem 0;display:flex;gap:1rem;align-items:center}
+@media(max-width:640px){
+nav a{padding:.8rem .55rem}
+.field{grid-template-columns:1fr}
+table.stack,.stack tbody,.stack tr,.stack td{display:block}
+.stack tr:has(th){display:none}
+.stack tr{border:1px solid var(--line);border-radius:8px;margin:.5rem 0;padding:.4rem .7rem}
+.stack td{border:0;padding:.15rem 0}
+.stack td:empty{display:none}
+.stack td[data-l]:not([data-l=""])::before{content:attr(data-l) ": ";font-size:.85rem;opacity:.72}
+}

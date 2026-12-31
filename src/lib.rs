@@ -6,8 +6,10 @@
 //! Jellyfin left open, and use idle streams to check which channels work.
 
 pub mod abandoned;
+pub mod combined;
 pub mod config;
 pub mod copies;
+pub mod digest;
 pub mod dispatcharr;
 pub mod events;
 pub mod export;
@@ -18,13 +20,17 @@ pub mod listing;
 pub mod locals;
 pub mod matcher;
 pub mod order;
+pub mod pages;
+pub mod pairs;
 pub mod probe;
 pub mod quiet;
 pub mod refresh;
 pub mod scan;
+pub mod settings;
 pub mod sport;
 pub mod steer;
 pub mod teams;
+pub mod ui;
 pub mod verify;
 pub mod web;
 pub mod zones;

@@ -9,6 +9,7 @@ use crate::dispatcharr::{Dispatcharr, Error, USER_AGENT};
 use crate::fingerprint::{self, AUDIO_RATE, HEIGHT, Recording, Score, VIDEO_FPS, WIDTH};
 use crate::listing::Listing;
 use crate::matcher::{Verdict, compare};
+use crate::pairs::{Pair, Pairs, Purpose, Standing};
 use crate::quiet::Quiet;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,73 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-const NEEDED: usize = 2;
-const MAX_MISSES: u32 = 4;
 const MAX_PARTNERS: usize = 4;
-
-/// Two channels during two particular programs, in a fixed order.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Pair([(String, i64); 2]);
-
-impl Pair {
-    pub fn new(a: (&str, &Listing), b: (&str, &Listing)) -> Self {
-        let mut p = [(a.0.to_string(), a.1.program_id), (b.0.to_string(), b.1.program_id)];
-        p.sort();
-        Self(p)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Standing {
-    Unknown,
-    Confirmed,
-    Rejected,
-}
-
-#[derive(Default)]
-struct History {
-    matches: Vec<Instant>,
-    misses: u32,
-    last: Option<Instant>,
-}
-
-/// Results so far. One match isn't enough, because two channels can air the same ad
-/// or theme song. Matches have to be minutes apart.
-#[derive(Default)]
-pub struct Ledger(HashMap<Pair, History>);
-
-impl Ledger {
-    pub fn standing(&self, pair: &Pair) -> Standing {
-        match self.0.get(pair) {
-            Some(h) if h.matches.len() >= NEEDED => Standing::Confirmed,
-            // An ad break can hide a match, so give up only after several tries.
-            Some(h) if h.misses >= MAX_MISSES => Standing::Rejected,
-            _ => Standing::Unknown,
-        }
-    }
-
-    pub fn due(&self, pair: &Pair, gap: Duration, now: Instant) -> bool {
-        self.standing(pair) == Standing::Unknown
-            && self.0.get(pair).and_then(|h| h.last).is_none_or(|t| now.duration_since(t) >= gap)
-    }
-
-    /// A check that couldn't finish isn't a miss, but it waits its turn before the next try.
-    pub fn postpone(&mut self, pair: Pair, now: Instant) {
-        self.0.entry(pair).or_default().last = Some(now);
-    }
-
-    pub fn record(&mut self, pair: Pair, matched: bool, now: Instant) {
-        self.0.retain(|_, h| h.last.is_none_or(|t| now.duration_since(t) < Duration::from_secs(12 * 3600)));
-        let h = self.0.entry(pair).or_default();
-        h.last = Some(now);
-        if matched {
-            h.matches.push(now);
-            h.misses = 0;
-        } else {
-            h.misses += 1;
-        }
-    }
-}
 
 /// A temporary folder that's deleted when a check ends, even if it's cut short.
 struct Scratch(PathBuf);
@@ -108,23 +43,24 @@ struct Partner {
     pair: Pair,
     id: String,
     name: String,
+    item: Listing,
 }
 
 pub struct Checker {
     cfg: Arc<Config>,
     api: Arc<Dispatcharr>,
-    ledger: Mutex<Ledger>,
+    pub pairs: Arc<Pairs>,
     stop: Notify,
     picked: Mutex<HashMap<String, u32>>,
 }
 
 impl Checker {
-    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>) -> Self {
-        Self { cfg, api, ledger: Mutex::default(), stop: Notify::new(), picked: Mutex::default() }
+    pub fn new(cfg: Arc<Config>, api: Arc<Dispatcharr>, pairs: Arc<Pairs>) -> Self {
+        Self { cfg, api, pairs, stop: Notify::new(), picked: Mutex::default() }
     }
 
     pub fn standing(&self, pair: &Pair) -> Standing {
-        self.ledger.lock().unwrap().standing(pair)
+        self.pairs.ledger().standing(pair)
     }
 
     /// Someone is opening a channel, so free up the stream a check is using.
@@ -174,7 +110,7 @@ impl Checker {
                 partners.insert(key.clone(), found);
             }
             let gap = Duration::from_secs(self.cfg.verify_gap_secs);
-            let due = partners[&key].iter().find(|p| self.ledger.lock().unwrap().due(&p.pair, gap, Instant::now()));
+            let due = partners[&key].iter().find(|p| self.pairs.ledger().due(&p.pair, gap, Instant::now()));
             let Some(partner) = due else { continue };
 
             let extra = i64::from(!playing.open.contains(&partner.id));
@@ -187,7 +123,7 @@ impl Checker {
                 s = self.compare_live(&id, &partner.id, "watching") => match s {
                     Ok(score) => score,
                     Err(e) => {
-                        self.ledger.lock().unwrap().postpone(partner.pair.clone(), Instant::now());
+                        self.note(&id, &item, partner, None);
                         return Err(format!("{} and {}: {e}", item.channel, partner.name));
                     }
                 },
@@ -196,15 +132,14 @@ impl Checker {
                     return Ok(());
                 }
             };
-            let mut ledger = self.ledger.lock().unwrap();
-            ledger.record(partner.pair.clone(), score.is_match(), Instant::now());
+            self.note(&id, &item, partner, Some(score.is_match()));
             log::info!(
                 "check: {} and {}: {:.0}s of matching sound, {:.0}s of matching video. {}",
                 item.channel,
                 partner.name,
                 score.audio_secs,
                 score.video_secs,
-                match ledger.standing(&partner.pair) {
+                match self.standing(&partner.pair) {
                     Standing::Confirmed => "Confirmed the same",
                     Standing::Rejected => "Not the same",
                     Standing::Unknown => "Will check again",
@@ -213,6 +148,11 @@ impl Checker {
             return Ok(());
         }
         Ok(())
+    }
+
+    fn note(&self, id: &str, item: &Listing, partner: &Partner, matched: Option<bool>) {
+        let other = (partner.id.as_str(), &partner.item);
+        self.pairs.note((id, item), other, matched, Purpose::Watching, chrono::Utc::now().timestamp());
     }
 
     /// Channels that look like this one but need proof. Ones people use come first.
@@ -244,7 +184,7 @@ impl Checker {
             .into_iter()
             .filter(|(_, l)| compare(item, l, rules).verdict == Verdict::Likely)
             .take(MAX_PARTNERS)
-            .map(|(c, l)| Partner { pair: Pair::new((id, item), (&c, &l)), id: c, name: l.channel })
+            .map(|(c, l)| Partner { pair: Pair::new((id, item), (&c, &l)), id: c, name: l.channel.clone(), item: l })
             .collect())
     }
 
@@ -309,24 +249,6 @@ async fn capture(url: &str, secs: u64, gray: &PathBuf, pcm: &PathBuf) -> Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn needs_two_matches_apart_and_forgives_ad_breaks() {
-        let (gap, t) = (Duration::from_secs(240), Instant::now());
-        let item = |id| Listing { program_id: id, ..Default::default() };
-        let pair = Pair::new(("a", &item(1)), ("b", &item(2)));
-        assert_eq!(pair, Pair::new(("b", &item(2)), ("a", &item(1))));
-        let mut l = Ledger::default();
-        assert!(l.due(&pair, gap, t));
-        l.record(pair.clone(), true, t);
-        assert_eq!(l.standing(&pair), Standing::Unknown);
-        assert!(!l.due(&pair, gap, t + Duration::from_secs(60)));
-        l.record(pair.clone(), false, t + gap);
-        l.record(pair.clone(), true, t + gap * 2);
-        assert_eq!(l.standing(&pair), Standing::Confirmed);
-        // The next program starts over.
-        assert_eq!(l.standing(&Pair::new(("a", &item(3)), ("b", &item(2)))), Standing::Unknown);
-    }
-
     #[tokio::test]
     async fn a_check_cut_short_leaves_no_files() {
         let path = std::env::temp_dir().join("channel-steer-scratch-test");
@@ -337,29 +259,5 @@ mod tests {
         };
         assert!(tokio::time::timeout(Duration::from_millis(20), check).await.is_err());
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn a_failed_check_waits_before_trying_again() {
-        let (gap, t) = (Duration::from_secs(240), Instant::now());
-        let pair = Pair::new(("a", &Listing::default()), ("b", &Listing::default()));
-        let mut l = Ledger::default();
-        for i in 0..10 {
-            l.postpone(pair.clone(), t + gap * i);
-            assert!(!l.due(&pair, gap, t + gap * i + Duration::from_secs(20)));
-            assert!(l.due(&pair, gap, t + gap * (i + 1)));
-        }
-        assert_eq!(l.standing(&pair), Standing::Unknown);
-    }
-
-    #[test]
-    fn gives_up_after_repeated_misses() {
-        let pair = Pair::new(("a", &Listing::default()), ("b", &Listing::default()));
-        let mut l = Ledger::default();
-        for _ in 0..MAX_MISSES {
-            assert_eq!(l.standing(&pair), Standing::Unknown);
-            l.record(pair.clone(), false, Instant::now());
-        }
-        assert_eq!(l.standing(&pair), Standing::Rejected);
     }
 }
