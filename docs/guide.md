@@ -33,8 +33,11 @@ Turn on **Refresh Jellyfin's guide by itself** on the [Settings page](settings.m
 | Dispatcharr has a new guide | An hour after Jellyfin last downloaded one |
 | Your settings that affect the guide, or channel-steer's version | An hour after |
 | Channels appeared, disappeared, or moved | Two hours after |
+| The new guide has games for a [4K event channel](events.md#games-in-4k) that was empty | A few minutes after |
 
 It waits because Jellyfin keeps a downloaded guide for an hour. A refresh before then uses the new channel list with the old guide, so programs can show up on the wrong channels. That goes for refreshes you start yourself, too. After changing settings that move channels, wait until the last download is an hour old.
+
+A 4K event channel is the exception. The guide Jellyfin just downloaded already lists its games, and only the channel is missing, so a second refresh right away is safe.
 
 Home says when the guide was last sent and when the next refresh is coming. Jellyfin's own schedule still runs, so nothing is lost if channel-steer is off.
 

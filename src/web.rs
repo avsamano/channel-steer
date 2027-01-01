@@ -530,7 +530,8 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
     Ok(Some(Made {
         settings: refresh::hash((settings, &cfg.favorite_teams, &cfg.never, &cfg.public, &cfg.lineup_path)),
         guide,
-        channels: refresh::hash((shown(&channels), uhd, corrected)),
+        channels: refresh::hash((shown(&channels), corrected)),
+        uhd,
     }))
 }
 

@@ -67,7 +67,7 @@ Some games are also on a 4K channel. Set **4K event channels** to list those a s
 - **What counts as 4K** is what [channel checks](checks.md) measure. A channel that hasn't been checked goes by its name, and ones with a game coming are checked first.
 - **It opens** the best 4K channel that works. If none do, it opens the game in HD.
 - **People share a stream** only with others watching in 4K.
-- **They're hidden** while they have no games. A new one appears once Jellyfin refreshes its guide again after the game is found.
+- **They're hidden** while they have no games. When a guide brings a new game, Jellyfin needs one more refresh to add the channel. If **Refresh Jellyfin's guide by itself** is on, that happens within a few minutes. If not, run **Refresh Guide** a second time.
 
 They're numbered right after the other event channels, so with 20 of those, the first one is 0.21.
 

@@ -1114,3 +1114,31 @@ async fn a_channel_with_the_wrong_guide_is_recognized() {
     assert_eq!(r.tune("SKY").await, "ESPN");
     assert!(r.text(&page).await.contains("Jellyfin gets that channel's guide for it"));
 }
+
+#[tokio::test]
+async fn a_new_4k_game_shows_up_right_away() {
+    let r = Rig::new(&[("REFRESH_GUIDE", "true"), ("EVENT_CHANNELS", "2"), ("UHD_EVENT_CHANNELS", "2")]).await;
+    r.fake.lock().unwrap().guide_time = "2027-01-05T01:00:00Z".into();
+    let asked = || r.fake.lock().unwrap().refreshes;
+    let found = json!({"at": Utc::now().timestamp(), "start": 1.5, "height": 2160, "rate": 9.0, "aired": true});
+    r.app.prober.set(&id("SKY"), serde_json::from_value(json!({"name": "SKY", "found": [found]})).unwrap());
+    // Jellyfin gets a guide with a 4K game, for a channel it hasn't heard of.
+    let http = reqwest::Client::builder().user_agent("Jellyfin-Server/12.4.0").build().unwrap();
+    http.get(format!("{}/output/epg?games", r.at)).send().await.unwrap().text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut last = None;
+    let mut look = async || r.app.refresher.look(&r.app, &mut last).await.unwrap();
+    // While it's still busy with that refresh, this tries again soon.
+    r.fake.lock().unwrap().refreshes = 10;
+    assert!(look().await && look().await);
+    assert_eq!(asked(), 10);
+    r.fake.lock().unwrap().refreshes = 0;
+    assert!(!look().await);
+    assert_eq!(asked(), 1);
+    // Once is enough.
+    for _ in 0..3 {
+        assert!(!look().await);
+    }
+    assert_eq!(asked(), 1);
+    assert!(r.app.refresher.note().is_none());
+}

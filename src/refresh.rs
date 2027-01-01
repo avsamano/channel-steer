@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LOOK_EVERY: Duration = Duration::from_secs(300);
+/// The same, while Jellyfin is missing a channel it could have right now.
+const LOOK_SOON: Duration = Duration::from_secs(60);
 /// Jellyfin keeps a downloaded guide for an hour. Refreshing sooner would put the old guide on the
 /// new channel list.
 const HOUR: i64 = 62 * 60;
@@ -27,6 +29,9 @@ pub struct Made {
     pub guide: String,
     /// The channels, with their names and numbers.
     pub channels: u64,
+    /// The 4K event channels that have games. The rest aren't in the lineup.
+    #[serde(default)]
+    pub uhd: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -45,6 +50,9 @@ enum Next {
     /// There's a reason to refresh, but not until this time.
     Wait(&'static str, i64),
     Go(&'static str),
+    /// The guide Jellyfin has already lists games on these channels, and only the channels are
+    /// missing. So there's nothing to wait for.
+    GoNow(&'static str),
 }
 
 pub fn hash(of: impl Hash) -> u64 {
@@ -60,6 +68,10 @@ fn decide(saved: &Saved, made: &Made, now: i64) -> Next {
         ("Dispatcharr has a new guide", HOUR)
     } else if saved.made.channels != made.channels {
         ("the channels changed", CHANNELS_CHANGED)
+    } else if made.uhd.iter().any(|slot| !saved.made.uhd.contains(slot)) {
+        return Next::GoNow("there are new games in 4K");
+    } else if saved.made.uhd != made.uhd {
+        ("a 4K event channel is empty", CHANNELS_CHANGED)
     } else {
         return Next::Nothing;
     };
@@ -114,16 +126,29 @@ impl Refresher {
     }
 
     /// One look. `last` is what the one before it saw, so a change that's still going on can finish.
-    pub async fn look(&self, app: &App, last: &mut Option<Made>) -> Result<(), String> {
+    /// True if the next one should come soon.
+    pub async fn look(&self, app: &App, last: &mut Option<Made>) -> Result<bool, String> {
         // Dispatcharr is still reading its new guide.
-        let Some(made) = crate::web::made_from(app).await? else { return Ok(()) };
+        let Some(made) = crate::web::made_from(app).await? else { return Ok(false) };
         let settled = last.as_ref() == Some(&made);
         let next = decide(&self.saved.lock().unwrap(), &made, Utc::now().timestamp());
+        let uhd = made.uhd.clone();
         *last = Some(made);
         let note = match next {
             Next::Nothing => None,
             Next::Wait(why, at) => Some((format!("Jellyfin will refresh its guide, because {why}"), Some(at))),
-            Next::Go(_) if !settled => return Ok(()),
+            Next::Go(_) if !settled => return Ok(false),
+            Next::GoNow(_) if !settled => return Ok(true),
+            Next::GoNow(why) => {
+                // It's often still busy with the refresh that brought the games.
+                if !self.jellyfin.refresh_guide().await? {
+                    return Ok(true);
+                }
+                log::info!("asked Jellyfin to refresh its guide, because {why}");
+                // It reuses the guide it just got, so nothing else says that it has them now.
+                self.change(|s| s.made.uhd = uhd);
+                Some((format!("Jellyfin is refreshing its guide, because {why}"), None))
+            }
             Next::Go(why) => {
                 if self.jellyfin.refresh_guide().await? {
                     log::info!("asked Jellyfin to refresh its guide, because {why}");
@@ -133,7 +158,7 @@ impl Refresher {
             }
         };
         *self.note.lock().unwrap() = note;
-        Ok(())
+        Ok(false)
     }
 
     pub async fn run(self: Arc<Self>, app: Arc<App>) {
@@ -142,12 +167,14 @@ impl Refresher {
         }
         let (mut last, mut quiet) = (None, Quiet::default());
         loop {
-            match self.look(&app, &mut last).await {
+            let looked = self.look(&app, &mut last).await;
+            let soon = looked == Ok(true);
+            match looked {
                 Err(e) if quiet.failed(&e, Instant::now()) => log::warn!("couldn't check Jellyfin's guide: {e}"),
-                Ok(()) if quiet.worked() => log::info!("checking Jellyfin's guide works again"),
+                Ok(_) if quiet.worked() => log::info!("checking Jellyfin's guide works again"),
                 _ => {}
             }
-            tokio::time::sleep(LOOK_EVERY).await;
+            tokio::time::sleep(if soon { LOOK_SOON } else { LOOK_EVERY }).await;
         }
     }
 }
@@ -158,7 +185,7 @@ mod tests {
 
     #[test]
     fn when_to_refresh() {
-        let made = |settings, guide: &str, channels| Made { settings, guide: guide.into(), channels };
+        let made = |settings, guide: &str, channels| Made { settings, guide: guide.into(), channels, uhd: vec![] };
         let saved = Saved { sent: 10_000, made: made(1, "a", 1), asked: 0 };
         let at = |made: &Made, after: i64| decide(&saved, made, 10_000 + after);
         assert_eq!(at(&made(1, "a", 1), 999_999), Next::Nothing);
@@ -168,6 +195,14 @@ mod tests {
         assert_eq!(at(&made(1, "b", 2), HOUR), Next::Go("Dispatcharr has a new guide"));
         assert!(matches!(at(&made(1, "a", 2), HOUR), Next::Wait(..)));
         assert!(matches!(at(&made(1, "a", 2), CHANNELS_CHANGED), Next::Go(_)));
+        // The guide it just got has a new 4K game, so only the channel is missing.
+        let with = |channels, uhd: &[usize]| Made { uhd: uhd.into(), ..made(1, "a", channels) };
+        assert!(matches!(at(&with(1, &[500]), 5), Next::GoNow(_)));
+        // With other changes, or only an empty channel, it can wait.
+        assert!(matches!(at(&with(2, &[500]), 5), Next::Wait(..)));
+        let had = Saved { made: with(1, &[500, 501]), ..saved.clone() };
+        assert!(matches!(decide(&had, &with(1, &[500]), 10_005), Next::Wait(..)));
+        assert_eq!(decide(&had, &with(1, &[500, 501]), 99_999), Next::Nothing);
         // It asked, and nothing came of it, so it doesn't keep asking.
         let asked = Saved { asked: 20_000, ..saved.clone() };
         assert!(matches!(decide(&asked, &made(2, "a", 1), 20_300), Next::Wait(..)));
