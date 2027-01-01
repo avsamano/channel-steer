@@ -9,7 +9,7 @@ The pages are at `http://my-server:9292`:
 | Home | Whether everything works, what's playing, and what needs attention |
 | Live | What's on several channels now, live events, and comparing two channels |
 | Channels | Every channel and how it's doing, and copies |
-| Activity | Steering decisions, streams, and channel checks |
+| Activity | Steering decisions, streams, channel checks, and problems |
 | Settings | The biggest choices, a page for each group of settings, and the export |
 
 Each part has its own page in these docs.
@@ -22,6 +22,7 @@ Each part has its own page in these docs.
 | [Event Channels](events.md) | Listing each live game once, at the top of the guide |
 | [Channel Order](channels.md) | Sorting channels into sections, choosing numbers, and hiding empty channels |
 | [Abandoned Streams](streams.md) | Closing streams that Jellyfin leaves open, and timing how long channels take to start |
+| [Problems](problems.md) | Finding out whether trouble comes from the provider, the server, or an app |
 | [Channel Checks](checks.md) | Using idle streams to learn which channels work |
 | [Copies](copies.md) | Listing several versions of one channel once, and opening the best |
 | [Export](export.md) | One file with everything channel-steer knows, for getting help |

@@ -65,6 +65,26 @@ pub struct Stream {
     pub unlisted: bool,
 }
 
+/// How well an open channel's video is arriving.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Feed {
+    pub id: String,
+    pub name: String,
+    pub login_id: i64,
+    pub state: String,
+    /// Connections that aren't from here.
+    pub viewers: i64,
+    /// Seconds of video received each second.
+    pub speed: Option<f32>,
+    /// Seconds of video saved up.
+    pub cushion: Option<f32>,
+    pub kbps: Option<f32>,
+    pub size: Option<String>,
+    pub fps: Option<f32>,
+    /// Seconds since it opened.
+    pub up: f32,
+}
+
 #[derive(Default)]
 pub struct GuideSources {
     pub sources: Vec<Value>,
@@ -111,6 +131,13 @@ impl Dispatcharr {
     }
 
     async fn call(&self, path: &str, body: Option<Value>) -> Result<Value, Error> {
+        let began = Instant::now();
+        let result = self.ask(path, body).await;
+        crate::watch::timed("Dispatcharr", path, began, result.as_ref().err().map(String::as_str));
+        result
+    }
+
+    async fn ask(&self, path: &str, body: Option<Value>) -> Result<Value, Error> {
         let url = format!("{}{path}", self.cfg.internal);
         let mut req = match &body {
             Some(b) => self.http.post(&url).json(b),
@@ -201,6 +228,85 @@ impl Dispatcharr {
             }
         }
         Ok(out)
+    }
+
+    /// How every open channel is doing. Some of it's missing in older versions.
+    pub async fn feeds(&self) -> Result<Vec<Feed>, Error> {
+        let status = self.call("/proxy/ts/status", None).await?;
+        let rows = status["channels"].as_array().ok_or("the status has no channel list")?;
+        let feed = |ch: &Value| -> Option<Feed> {
+            let id = ch["channel_id"].as_str()?.to_lowercase();
+            let number = |key: &str| {
+                let v = &ch[key];
+                v.as_f64().or_else(|| v.as_str()?.parse().ok()).map(|n| (n * 100.0).round() as f32 / 100.0)
+            };
+            let ours = ch["clients"].as_array().map_or(0, |c| {
+                c.iter().filter(|c| c["user_agent"].as_str().is_some_and(|u| u.starts_with(USER_AGENT))).count()
+            });
+            is_channel(&id).then(|| Feed {
+                name: ch["channel_name"].as_str().unwrap_or("").to_string(),
+                login_id: ch["m3u_profile_id"].as_i64().unwrap_or(0),
+                state: ch["state"].as_str().unwrap_or("").to_string(),
+                viewers: ch["client_count"].as_i64().unwrap_or(0) - ours as i64,
+                speed: number("ffmpeg_speed"),
+                cushion: number("cushion_remaining"),
+                kbps: number("avg_bitrate_kbps"),
+                size: ch["resolution"].as_str().map(String::from),
+                fps: number("source_fps"),
+                up: number("uptime").unwrap_or(0.0),
+                id,
+            })
+        };
+        Ok(rows.iter().filter_map(feed).collect())
+    }
+
+    /// Dispatcharr's own record of what happened, newest first.
+    pub async fn events(&self, most: usize) -> Result<Vec<Value>, Error> {
+        let found = self.call(&format!("/api/core/system-events/?limit={most}"), None).await?;
+        Ok(found["events"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Its version, and the settings that change how streams play.
+    pub async fn about(&self) -> Result<Value, Error> {
+        let version = self.call("/api/core/version/", None).await?["version"].clone();
+        let groups = self.call("/api/core/settings/", None).await.unwrap_or_default();
+        let proxy = groups.as_array().and_then(|g| g.iter().find(|g| g["key"] == "proxy_settings"));
+        // Only numbers and switches, so nothing private comes along.
+        let mut shown = serde_json::Map::new();
+        for (key, v) in proxy.and_then(|p| p["value"].as_object()).into_iter().flatten() {
+            if v.is_number() || v.is_boolean() {
+                shown.insert(key.clone(), v.clone());
+            }
+        }
+        Ok(json!({"version": version, "proxy": shown}))
+    }
+
+    /// The end of its newest log.
+    pub async fn log(&self) -> Result<String, Error> {
+        let list = self.call("/api/core/logs/", None).await?;
+        let Some(name) = list["files"][0]["name"].as_str() else { return Ok(String::new()) };
+        let safe = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if !name.chars().all(safe) {
+            return Err("its log has an odd name".into());
+        }
+        let found = self.call(&format!("/api/core/logs/{name}/"), None).await?;
+        Ok(found["content"].as_str().unwrap_or("").to_string())
+    }
+
+    /// How many streams the provider logins allow together. None if any has no limit.
+    pub async fn allowed(&self) -> Result<Option<i64>, Error> {
+        let accounts = self.call("/api/m3u/accounts/", None).await?;
+        let on = |v: &&Value| v["is_active"].as_bool().unwrap_or(true);
+        let most: Vec<i64> = accounts
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(on)
+            .flat_map(|a| a["profiles"].as_array().into_iter().flatten())
+            .filter(on)
+            .map(|p| p["max_streams"].as_i64().unwrap_or(0))
+            .collect();
+        Ok((!most.is_empty() && !most.contains(&0)).then(|| most.iter().sum()))
     }
 
     /// Every open channel, how many provider streams other people are using, previews included,

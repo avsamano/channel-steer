@@ -79,3 +79,4 @@ table.stack,.stack tbody,.stack tr,.stack td{display:block}
 .stack td:empty{display:none}
 .stack td[data-l]:not([data-l=""])::before{content:attr(data-l) ": ";font-size:.85rem;opacity:.72}
 }
+input.wide { width: 100%; max-width: 30rem; }

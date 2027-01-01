@@ -41,6 +41,8 @@ struct Fake {
     /// When Dispatcharr's guide was updated, and how often Jellyfin was asked to refresh.
     guide_time: String,
     refreshes: usize,
+    /// Other answers, by address.
+    more: std::collections::HashMap<String, Value>,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -115,6 +117,12 @@ async fn fake(State(s): State<Shared>, req: Request) -> Response {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         return "<p>For ZIP code 99999, nearby station matches are WQCW-TV for <b>The CW</b> (channel 33) and WQPB for PBS (channel 21).</p>".into_response();
+    }
+    if let Some(answer) = s.lock().unwrap().more.get(&path) {
+        return match answer {
+            Value::String(text) => text.clone().into_response(),
+            other => Json(other.clone()).into_response(),
+        };
     }
     if path == "/hdhr/discover.json" {
         return Json(json!({"BaseURL": format!("{base}/hdhr"), "LineupURL": format!("{base}/hdhr/lineup.json"), "TunerCount": 4})).into_response();
@@ -1141,4 +1149,151 @@ async fn a_new_4k_game_shows_up_right_away() {
     }
     assert_eq!(asked(), 1);
     assert!(r.app.refresher.note().is_none());
+}
+
+impl Rig {
+    fn answer(&self, path: &str, with: Value) {
+        self.fake.lock().unwrap().more.insert(path.into(), with);
+    }
+
+    /// Someone watching, by what Jellyfin and Dispatcharr say about it.
+    fn seat(&self, channel: &str, position: i64, transcoding: Value) {
+        let method = if transcoding.is_null() { "DirectPlay" } else { "Transcode" };
+        self.fake.lock().unwrap().sessions = Some(vec![json!({
+            "Id": "s1", "UserId": "u1", "UserName": "Patricia", "Client": "Jellyfin Roku", "ApplicationVersion": "3.1",
+            "DeviceName": "Patricia's TV", "RemoteEndPoint": "10.0.0.9", "TranscodingInfo": transcoding,
+            "LastPlaybackCheckIn": (Utc::now() + Mins::seconds(position)).to_rfc3339(),
+            "PlayState": {"PlayMethod": method, "PositionTicks": position * 10_000_000, "IsPaused": false},
+            "NowPlayingItem": {"Type": "TvChannel", "Name": channel, "ChannelNumber": "",
+                "MediaStreams": [{"Type": "Video", "Codec": "h264"}, {"Type": "Audio", "Codec": "ac3"}]},
+        })]);
+    }
+
+    fn feed(&self, channel: &str, speed: f64) {
+        self.playing(&[(channel, "active", 1, "Jellyfin")]);
+        let extra = json!({"ffmpeg_speed": speed, "uptime": 300.0, "source_fps": 60.0, "resolution": "1280x720",
+            "url": "http://provider.example/live/user/pass/1.ts"});
+        self.fake.lock().unwrap().playing[0].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    }
+}
+
+#[tokio::test]
+async fn how_streams_play_is_recorded() {
+    let r = Rig::new(&[]).await;
+    let dir = r.app.cfg.data_dir.clone();
+    let look = async || r.app.recorder.look(&r.app).await.unwrap();
+    let event = |n: i64, kind: &str| {
+        json!({"id": n, "event_type": kind, "timestamp": Utc::now().to_rfc3339(), "channel_id": id("ESPN"),
+            "channel_name": "ESPN", "details": {"reason": "timeout", "username": "Patricia", "url": "http://x/y"}})
+    };
+    r.answer("/api/core/system-events/", json!({"events": [event(7, "channel_start")]}));
+    r.fake.lock().unwrap().sessions = Some(vec![]);
+    // Nobody's watching, so there's nothing to keep.
+    assert_eq!(look().await, Duration::from_secs(30));
+    assert!(!std::path::Path::new(&dir).join("playback.jsonl").exists());
+
+    assert_eq!(r.tune("ESPN").await, "ESPN");
+    r.feed("ESPN", 0.7);
+    assert_eq!(look().await, Duration::from_secs(2), "it should look often until it plays");
+    let sound = json!({"IsVideoDirect": true, "VideoCodec": "h264", "AudioCodec": "aac", "Framerate": 60.0,
+        "TranscodeReasons": ["AudioCodecNotSupported"]});
+    r.seat("ESPN", 0, sound.clone());
+    assert_eq!(look().await, Duration::from_secs(10));
+    r.seat("ESPN", 10, sound.clone());
+    look().await;
+    let now = r.app.recorder.now().await;
+    assert_eq!((now[0].who.as_str(), now[0].app.as_str(), now[0].slow), ("Viewer 1", "Jellyfin Roku 3.1", 2));
+    assert!(now[0].wait.is_some() && now[0].login == "Login 3" && now[0].opened == "ESPN", "{now:?}");
+
+    // The next channel ends that one.
+    r.seat("HGTV", 20, Value::Null);
+    r.feed("HGTV", 1.0);
+    look().await;
+    r.app.recorder.stop().await;
+    let text = std::fs::read_to_string(format!("{dir}/viewings.jsonl")).unwrap();
+    let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!((&rows[0]["end"], &rows[0]["why"]), (&json!("Changed to HGTV"), &json!(["AudioCodecNotSupported"])));
+    assert_eq!(rows.len(), 1, "a moment before a restart says nothing: {text}");
+    let samples = std::fs::read_to_string(format!("{dir}/playback.jsonl")).unwrap();
+    assert!(samples.contains("ac3 to aac") && samples.contains("\"speed\":0.7"), "{samples}");
+    for private in ["Patricia", "10.0.0.9", "u1\"", "provider.example"] {
+        assert!(!samples.contains(private) && !text.contains(private), "{private}");
+    }
+    let page = r.text("/activity/problems").await;
+    assert!(page.contains("ESPN came in slower than it plays") && page.contains("play the sound format"), "{page}");
+    assert!(page.contains("70% of the speed"), "{page}");
+
+    // It can be turned off.
+    let r = Rig::new(&[("RECORD_PLAYBACK", "false")]).await;
+    tokio::time::timeout(Duration::from_secs(1), r.app.recorder.clone().run(r.app.clone())).await.unwrap();
+    assert!(r.text("/activity/problems").await.contains("Nothing is being recorded"));
+}
+
+#[tokio::test]
+async fn a_report_and_the_export_leave_out_private_details() {
+    let r = Rig::new(&[]).await;
+    let at = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f +00:00");
+    r.answer("/Users", json!([{"Name": "Patricia"}, {"Name": "Bo"}]));
+    r.answer("/System/Info", json!({"Version": "12.4.0", "ServerName": "secret-server"}));
+    r.answer(
+        "/System/Configuration/livetv",
+        json!({"TunerHosts": [{"Url": r.app.cfg.public, "AllowStreamSharing": true}],
+        "ListingProviders": [{"Path": "http://my-server:9292/output/epg", "Password": "hush"}]}),
+    );
+    r.answer(
+        "/System/Logs",
+        json!([{"Name": "log_20270101.log", "DateModified": Utc::now().to_rfc3339(), "Size": 900}]),
+    );
+    r.answer("/System/Logs/Log", json!(format!(
+        "[{at}] [ERR] [5] Jellyfin.LiveTv.LiveTvManager: Live stream for patricia at 10.0.0.9 from fe80::1c2b:33ff:fe44:5566 and http://tv/x?k=j failed\n   at Some.Detail\n\
+         [{at}] [INF] [5] Session: Bo is playing a movie\n[{at}] [ERR] [5] MediaEncoder: ffmpeg /movies/Private Film.mkv\n"
+    )));
+    r.answer("/api/core/version/", json!({"version": "0.35.1"}));
+    r.answer(
+        "/api/core/settings/",
+        json!([{"key": "proxy_settings", "value": {"buffering_timeout": 15, "note": "hush"}}]),
+    );
+    r.answer("/api/core/logs/", json!({"files": [{"name": "dispatcharr.log"}]}));
+    r.answer(
+        "/api/core/logs/dispatcharr.log/",
+        json!({"content": "INFO fine\n2027 ERROR lost http://u:p@tv/1 for Bo\n"}),
+    );
+    r.feed("ESPN", 1.0);
+    r.seat("ESPN", 0, Value::Null);
+    assert_eq!(r.send("/activity/problems", "note=The+picture+froze").await.0, 200);
+    let page = r.text("/activity/problems").await;
+    assert!(page.contains("The picture froze") && page.contains("Saved. It will be in the export"), "{page}");
+    assert!(page.contains("A tuner in Jellyfin goes straight to Dispatcharr"), "{page}");
+
+    let bytes = reqwest::get(format!("{}/settings/export/download", r.at)).await.unwrap().bytes().await.unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    let mut files = std::collections::BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let (name, mut text) = (f.name().unwrap().to_string(), String::new());
+        std::io::Read::read_to_string(&mut f, &mut text).unwrap();
+        for private in ["atricia", "10.0.0.9", "fe80", "secret-server", "hush", "Private Film", "127.0.0.1", "u:p@"] {
+            assert!(!text.contains(private), "{private} is in {name}: {text}");
+        }
+        files.insert(name, text);
+    }
+    assert!(files["jellyfin/log.txt"].contains("Live stream for [name] at [address]"), "{files:?}");
+    assert!(files["jellyfin/log.txt"].contains("Some.Detail") && !files["jellyfin/log.txt"].contains("movie"));
+    assert!(files["dispatcharr/log.txt"].contains("ERROR lost [address] for [name]"));
+    assert!(files["dispatcharr/about.json"].contains("15") && files["jellyfin/about.json"].contains("12.4.0"));
+    assert!(files["problems.json"].contains("straight to Dispatcharr"));
+    let report = files.iter().find(|(n, _)| n.starts_with("reports/")).expect("the report is missing").1;
+    assert!(report.contains("The picture froze") && report.contains("\"login\":\"Login 1\""), "{report}");
+
+    // Without the names to leave out, the logs stay out.
+    r.fake.lock().unwrap().more.remove("/Users");
+    let bytes = reqwest::get(format!("{}/settings/export/download", r.at)).await.unwrap().bytes().await.unwrap();
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    assert!(!zip.file_names().any(|n| n.unwrap().starts_with("jellyfin/")));
+
+    // Only the newest reports are kept.
+    let folder = format!("{}/reports", r.app.cfg.data_dir);
+    (0..60).for_each(|i| std::fs::write(format!("{folder}/20200101-0000{i:02}.json"), "{}").unwrap());
+    r.send("/activity/problems", "note=").await;
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 25);
 }

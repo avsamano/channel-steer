@@ -247,14 +247,14 @@ impl Board {
 
 /// The channels Jellyfin knows, to tie what someone's watching to a stream.
 #[derive(Default)]
-struct Names {
+pub(crate) struct Names {
     numbers: HashMap<String, (String, String)>,
     names: HashMap<String, Vec<String>>,
     loaded: Option<Instant>,
 }
 
 impl Names {
-    fn new(rows: Vec<events::Row>) -> Self {
+    pub(crate) fn new(rows: Vec<events::Row>) -> Self {
         let mut out = Self { loaded: Some(Instant::now()), ..Default::default() };
         for (number, id, name) in rows {
             let name = norm(&name);
@@ -267,7 +267,7 @@ impl Names {
     }
 
     /// One channel if the number and name agree. If not, every channel either one could mean.
-    fn find(&self, v: &Viewer) -> Vec<String> {
+    pub(crate) fn find(&self, v: &Viewer) -> Vec<String> {
         let name = norm(&v.channel);
         let number = self.numbers.get(&v.number);
         if let Some((id, n)) = number

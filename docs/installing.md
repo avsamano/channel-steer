@@ -107,6 +107,10 @@ Change them at `http://my-server:9292/settings`. [Settings](settings.md) explain
 | The event channels' schedule in `/data` | Under 1 MB. Each new guide replaces it |
 | What the guide says about your channels in `/data` | Under 1 MB. Each reading of the guide replaces it |
 | Which guides look wrong in `/data`, and your answers | Under 1 MB. It only has channels in your lineup, and up to 2,000 answers |
+| How streams played in `/data`, every 10 seconds someone watches | About 8 MB, in two files |
+| Each viewing, Dispatcharr's events, and answer times in `/data` | About 6 MB, two files for each |
+| [Problem reports](problems.md) in `/data` | About 10 MB. It keeps the newest 25 |
+| The log in `/data` | About 4 MB, in two files |
 | The channel numbers in `/data` | Under 1 MB. Each number is in it once at most |
 | Your local stations in `/data` | A few KB. Each lookup replaces it |
 | Recordings for comparing pictures | A few MB, deleted after each comparison |

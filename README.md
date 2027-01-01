@@ -27,6 +27,7 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can list several copies of one channel once, and open the one that works and has the best picture (off by default)
 - Can hide channels that have been dead for days (off by default)
 - Notices channels that have another channel's guide, finds out what they really are when it can, and corrects their guide
+- Records how streams play, and sorts problems by whether they come from the provider, the server, or an app
 - Has its settings on a page of their own, so changing one doesn't mean recreating the container
 
 ## Example
@@ -94,6 +95,7 @@ DATA_DIR=. cargo run
 | `refresh.rs` | Having Jellyfin refresh its guide |
 | `copies.rs`, `combined.rs` | Finding copies of a channel by what they show, and combining them |
 | `pairs.rs` | Remembering which channels' pictures matched |
+| `watch.rs`, `logs.rs`, `trouble.rs` | Recording how streams play, and where problems come from |
 | `export.rs` | Putting everything in one file |
 | `doubts.rs` | Noticing channels with the wrong guide |
 | `probe.rs` | Trying channels with idle streams |

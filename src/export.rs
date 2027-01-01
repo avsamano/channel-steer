@@ -7,14 +7,14 @@ use crate::guide::{self, attribute, find, time};
 use crate::order::{self, SECTIONS};
 use crate::settings::{self, Values};
 use crate::web::{self, App, Host};
-use crate::{pages, ui};
+use crate::{logs, pages, trouble, ui, watch};
 use axum::body::Bytes;
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Write};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 
@@ -43,28 +43,64 @@ const SAVED: &[&str] = &[
     "channels.json",
     "locals.json",
     "refresh.json",
+    "playback.jsonl.1",
+    "playback.jsonl",
+    "viewings.jsonl.1",
+    "viewings.jsonl",
+    "events-dispatcharr.jsonl.1",
+    "events-dispatcharr.jsonl",
+    "timings.jsonl.1",
+    "timings.jsonl",
 ];
+
+/// How much of Jellyfin's and Dispatcharr's logs to include.
+const THEIR_LOGS: usize = 1_500_000;
+const PLAYBACK_LOGS: usize = 30;
 
 const README: &str = "Everything channel-steer knew when this was made.\n\n\
 summary.json   The version, settings, and anything that couldn't be read\n\
+problems.json  What looks wrong, by where it most likely comes from\n\
 channels.json  Every channel, with its group, section, number, and guide source\n\
 sources.json   The guide sources in Dispatcharr\n\
 guide.xml      The guide from Dispatcharr before any changes, for the next 2 days\n\
 now.json       What the guide says each channel is showing\n\
 copies.json    Channels that look like copies of each other\n\
-log.txt        The latest log lines\n\
+log.txt        The log, from before restarts too\n\
+jellyfin/      What its logs say about live TV, and its settings for it\n\
+dispatcharr/   Warnings and errors from its log, and its stream settings\n\
+reports/       What was going on when someone said something went wrong\n\
 data/          The files channel-steer saves\n\
 pages/         Its pages. Open them in a browser\n\n\
 API keys, web and network addresses, and your ZIP code are left out. Provider logins are\n\
-numbered instead of named, in Dispatcharr's order. Your channel, group, and guide source\n\
+numbered instead of named, in Dispatcharr's order, and so are the people watching. Your channel, group, and guide source\n\
 names, local stations, and what was watched are still here, so don't post this publicly.\n";
 
 static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static STARTED: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
 
+/// The log on disk, so what happened before a restart isn't lost. One older file is kept too.
+const LOG_FILE: &str = "log.txt";
+const LOG_LIMIT: u64 = 2_000_000;
+static KEPT_IN: OnceLock<String> = OnceLock::new();
+
+/// Starts saving the log in this folder.
+pub fn keep_log(dir: &str) {
+    let _ = KEPT_IN.set(dir.into());
+}
+
+pub fn latest_log(lines: usize) -> Vec<String> {
+    let log = LOG.lock().unwrap();
+    log.iter().skip(log.len().saturating_sub(lines)).cloned().collect()
+}
+
 /// Remembers a log line.
 pub fn note(line: &str) {
     LazyLock::force(&STARTED);
+    if let Some(dir) = KEPT_IN.get() {
+        // There's nowhere to say that this didn't work.
+        let short: String = line.chars().take(LONGEST).collect();
+        let _ = watch::append(dir, LOG_FILE, &short.replace('\n', " "), LOG_LIMIT);
+    }
     let mut log = LOG.lock().unwrap();
     log.push_back(line.chars().take(LONGEST).collect());
     while log.len() > LINES {
@@ -78,6 +114,8 @@ struct Cleaner {
     zip: String,
     /// Real login names, longest first, and what they're called here.
     logins: Vec<(String, String)>,
+    /// The names of everyone with an account in Jellyfin.
+    people: Option<Regex>,
 }
 
 impl Cleaner {
@@ -87,7 +125,8 @@ impl Cleaner {
         let mut ids: Vec<_> = logins.iter().collect();
         ids.sort();
         let mut names: Vec<String> = ids.into_iter().map(|(_, name)| name.clone()).collect();
-        let data = files.iter().filter(|(name, _)| name.starts_with("data/"));
+        let data =
+            files.iter().filter(|(name, _)| ["data/", "reports/", "problems"].iter().any(|d| name.starts_with(d)));
         for found in data.flat_map(|(_, text)| SAVED.captures_iter(text)) {
             let name: String = serde_json::from_str(&found[1]).unwrap_or_default();
             if !names.contains(&name) {
@@ -99,13 +138,29 @@ impl Cleaner {
         logins.retain(|(name, _)| !name.is_empty());
         logins.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
         let keys = [&cfg.api_key, &cfg.jellyfin_key].into_iter().filter(|k| k.len() >= 6).cloned().collect();
-        Self { keys, zip: cfg.local_zip.clone(), logins }
+        Self { keys, zip: cfg.local_zip.clone(), logins, people: None }
+    }
+
+    fn without(mut self, people: &[String]) -> Self {
+        let names: Vec<String> = people.iter().filter(|n| n.chars().count() > 1).map(|n| regex::escape(n)).collect();
+        self.people = (!names.is_empty()).then(|| Regex::new(&format!(r"(?i)\b(?:{})\b", names.join("|"))).unwrap());
+        self
     }
 
     fn clean(&self, name: &str, text: &str) -> String {
         static ADDRESS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>\\]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b"#).unwrap());
+        static ADDRESS_6: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{0,4}|\b(?:fe80|fd[0-9a-f]{2}):[0-9a-f:]+").unwrap()
+        });
         let mut text = ADDRESS.replace_all(text, "[address]").into_owned();
+        // Other programs' logs can have more in them than the files made here.
+        if ["jellyfin/", "dispatcharr/", "reports/"].iter().any(|d| name.starts_with(d)) {
+            text = ADDRESS_6.replace_all(&text, "[address]").into_owned();
+            if let Some(people) = &self.people {
+                text = people.replace_all(&text, "[name]").into_owned();
+            }
+        }
         for key in &self.keys {
             text = text.replace(key.as_str(), "[key]");
         }
@@ -240,7 +295,7 @@ fn pages_in() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
 impl Progress {
     pub fn status(&self) -> Value {
         let m = self.0.lock().unwrap();
-        json!({"running": m.running, "step": m.step, "done": m.done, "of": pages_in().count() + 4, "error": m.error, "ready": m.file.is_some()})
+        json!({"running": m.running, "step": m.step, "done": m.done, "of": pages_in().count() + 6, "error": m.error, "ready": m.file.is_some()})
     }
 
     pub fn file(&self) -> Option<Bytes> {
@@ -328,7 +383,7 @@ pub async fn make(host: &Host, app: &App, report: &(dyn Fn(&str) + Send + Sync))
     }
     let progress = app.prober.progress();
     let (_, kept_free, most) = progress.math;
-    let summary = json!({
+    let mut summary = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "made": Utc::now(),
         "local_time": Local::now().to_rfc3339(),
@@ -341,11 +396,50 @@ pub async fn make(host: &Host, app: &App, report: &(dyn Fn(&str) + Send + Sync))
         "cleanup_problem": app.cleaner.problem(),
         "problems": problems.0,
     });
+    let log = KEPT_IN.get().map(|dir| watch::read_back(dir, LOG_FILE)).filter(|l| !l.is_empty());
+    files.push(("log.txt".into(), log.unwrap_or_else(|| latest_log(LINES).iter().map(|l| format!("{l}\n")).collect())));
+    report("Looking for problems");
+    let found = json!({"settings": trouble::setup(app).await, "playback": trouble::findings(app), "timings": trouble::timings(&app.cfg.data_dir)});
+    files.push(("problems.json".into(), serde_json::to_string_pretty(&found).unwrap_or_default()));
+    files.extend(app.recorder.reports().into_iter().map(|(name, text)| (format!("reports/{name}"), text)));
+    report("Reading Jellyfin's and Dispatcharr's logs");
+    let people = their_logs(app, &mut files, &mut problems).await;
+    // Anything that went wrong since the summary was made belongs in it too.
+    summary["problems"] = json!(problems.0);
     files.push(("summary.json".into(), serde_json::to_string_pretty(&summary).unwrap_or_default()));
-    files.push(("log.txt".into(), LOG.lock().unwrap().iter().map(|l| format!("{l}\n")).collect()));
     report("Leaving out private details, and packing it up");
-    let cleaner = Cleaner::new(&app.cfg, &logins, &files);
+    let cleaner = Cleaner::new(&app.cfg, &logins, &files).without(&people);
     tokio::task::spawn_blocking(move || pack(out, &cleaner, files)).await.map_err(|e| e.to_string())?
+}
+
+/// Adds what Jellyfin and Dispatcharr say themselves. Returns the names to leave out.
+async fn their_logs(app: &App, files: &mut Vec<(String, String)>, problems: &mut Problems) -> Vec<String> {
+    let since = Utc::now() - chrono::Duration::days(trouble::DAYS);
+    let about = problems.or_default("Dispatcharr's settings", app.api.about().await);
+    files.push(("dispatcharr/about.json".into(), serde_json::to_string_pretty(&about).unwrap_or_default()));
+    // Older versions don't have logs to read.
+    let log = problems.or_default("Dispatcharr's log", logs::dispatcharr(&app.api, THEIR_LOGS).await);
+    files.push(("dispatcharr/log.txt".into(), log));
+    if app.cfg.jellyfin_url.is_empty() {
+        return vec![];
+    }
+    let jellyfin = &app.recorder.jellyfin;
+    // Without the names there's no way to leave them out, so the logs stay out too.
+    let people = match jellyfin.people().await {
+        Ok(people) => people,
+        Err(e) => {
+            problems.0.push(format!("Jellyfin's logs: {e}"));
+            return vec![];
+        }
+    };
+    let (about, away) = problems.or_default("Jellyfin's settings", jellyfin.about().await);
+    let about = json!({"about": about, "clock_is_off_by_seconds": away});
+    files.push(("jellyfin/about.json".into(), serde_json::to_string_pretty(&about).unwrap_or_default()));
+    let log = problems.or_default("Jellyfin's log", logs::jellyfin(jellyfin, since, THEIR_LOGS).await);
+    files.push(("jellyfin/log.txt".into(), log));
+    let played = problems.or_default("Jellyfin's playback logs", logs::playback(jellyfin, since, PLAYBACK_LOGS).await);
+    files.extend(played.into_iter().map(|(name, text)| (format!("jellyfin/playback/{name}"), text)));
+    people
 }
 
 /// Picks the listings in a window of time out of a guide as it arrives.

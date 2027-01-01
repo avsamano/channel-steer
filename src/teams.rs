@@ -139,6 +139,12 @@ pub fn full_school_name(name: &str) -> String {
     name.to_string()
 }
 
+/// Whether a name is one of these teams, or could be.
+pub fn is_known(name: &str) -> bool {
+    let name = crate::listing::norm(name);
+    INDEX.contains_key(&name) || named(&name).is_some()
+}
+
 /// The teams a name could be about.
 pub struct Named {
     pub teams: BTreeSet<String>,

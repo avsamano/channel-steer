@@ -69,6 +69,7 @@ The first page has the biggest choices, and changing one saves it right away. Ev
 | [Check channels](checks.md) | Off | Uses idle streams to try your channels and learn which work. It uses a lot of data. | `CHECK_CHANNELS` |
 | [Abandoned streams](streams.md) | Off | Ones Jellyfin leaves open with nobody watching. Needs Jellyfin's address and key. | `CLOSE_ABANDONED` |
 | Streams the checks leave free | `1` | Always at least 1. | `CHECK_KEEP_FREE` |
+| [Record how streams play](problems.md#what-it-records) | On | Helps find what's behind a problem. It opens no streams, and the files have a size limit. | `RECORD_PLAYBACK` |
 | Time to start playing | `20` | How many seconds a channel has to start once its video arrives. | `ABANDONED_SECONDS` |
 
 ## Using Variables Instead

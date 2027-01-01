@@ -14,8 +14,12 @@ It can take a minute or two, because it reads the whole guide. The page shows ho
 | `guide.xml` | The guide for the last 3 hours and the next 2 days, as Dispatcharr sends it, before channel-steer changes anything |
 | `now.json` | What the guide says each channel is showing |
 | `copies.json` | The channels that look like [copies](copies.md), and how many days they've matched |
-| `log.txt` | The latest 2,000 log lines since channel-steer started |
-| `data/` | The files channel-steer saves, with every decision, stream, and [channel check](checks.md) it still has |
+| `problems.json` | What looks wrong, by where it [most likely comes from](problems.md) |
+| `reports/` | What was going on each time someone pressed [Something Went Wrong](problems.md#something-went-wrong) |
+| `jellyfin/` | What Jellyfin's logs say about live TV for the last 4 days, its logs of converting live TV, and its settings for both |
+| `dispatcharr/` | Warnings and errors from Dispatcharr's newest log, its version, and its stream settings |
+| `log.txt` | The log, from before restarts too |
+| `data/` | The files channel-steer saves, with every decision, stream, [viewing](problems.md#what-it-records), and [channel check](checks.md) it still has |
 | `pages/` | The pages in the menu, except Compare, Settings, and Export. Open them in a browser |
 
 If Dispatcharr doesn't answer, you still get the rest. `summary.json` says what's missing.
@@ -26,6 +30,8 @@ If Dispatcharr doesn't answer, you still get the rest. `summary.json` says what'
 - Web and network addresses
 - Your ZIP code
 - The names of your provider logins. They're numbered instead, in Dispatcharr's order
+- The names of everyone with an account in Jellyfin. If channel-steer can't get the list, it leaves Jellyfin's logs out too
+- Anything in Jellyfin's logs that names a movie, a show, or another file
 
 It still has your channel, group, and guide source names, your local stations, and what was watched and when. The local stations show which area you live in. Only give it to someone you trust with that, and don't attach it to a public issue.
 

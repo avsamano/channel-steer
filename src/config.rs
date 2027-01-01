@@ -70,6 +70,8 @@ pub struct Config {
     pub list_once: bool,
     /// Keep paid programming, other languages, and channels that don't work out of those rows.
     pub tidy_rows: bool,
+    /// Keep a record of how streams play, for finding problems.
+    pub record_playback: bool,
     pub close_abandoned: Close,
     /// Seconds a channel has to start playing once its video arrives.
     pub abandoned_secs: u64,
@@ -204,6 +206,7 @@ impl Config {
             combine_copies: yes("COMBINE_COPIES", "false"),
             keep_apart: list("KEEP_APART"),
             hide_dead: yes("HIDE_DEAD", "false"),
+            record_playback: yes("RECORD_PLAYBACK", "true"),
             check_keep_free: number::<i64>("CHECK_KEEP_FREE", text("CHECK_KEEP_FREE", "1"))?.max(1),
             tolerance_min: number("START_TOLERANCE_MINUTES", text("START_TOLERANCE_MINUTES", "75"))?,
             separate_4k: yes("SEPARATE_4K", "true"),

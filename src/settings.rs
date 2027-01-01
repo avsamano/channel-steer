@@ -322,6 +322,13 @@ pub const SECTIONS: &[Section] = &[
                 "off",
                 "Ones Jellyfin leaves open with nobody watching. Needs Jellyfin's address and key.",
             ),
+            field(
+                "RECORD_PLAYBACK",
+                "Record how streams play",
+                Switch,
+                "true",
+                "Helps find what's behind a problem. It opens no streams, and the files have a size limit.",
+            ),
         ],
         more: &[
             field("CHECK_KEEP_FREE", "Streams the checks leave free", Number(1, 20), "1", "Always at least 1."),
@@ -486,6 +493,21 @@ pub fn with_number(values: &Values, name: &str, number: &str) -> Values {
     let mut out = values.clone();
     out.insert("CHANNEL_NUMBERS".into(), list.join(","));
     out
+}
+
+/// What changed, for the log. Private ones are only named.
+pub fn changes(old: &Values, new: &Values) -> String {
+    let of =
+        |values: &Values, f: &Field| values.get(f.name).filter(|v| !v.is_empty()).map_or(f.default, |v| v).to_string();
+    let one = |f: &Field| {
+        let (was, now) = (of(old, f), of(new, f));
+        let private = matches!(f.kind, Secret(_)) || f.name.ends_with("_URL") || f.name == "LOCAL_ZIP";
+        let blank = |v: String| if v.is_empty() { "blank".to_string() } else { v.chars().take(100).collect() };
+        (was != now).then(|| {
+            if private { f.name.to_string() } else { format!("{} from {} to {}", f.name, blank(was), blank(now)) }
+        })
+    };
+    fields().filter_map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// Settings go by their labels on the page, so errors do too.

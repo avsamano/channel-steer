@@ -31,7 +31,12 @@ pub const PARTS: &[Part] = &[
     Part { name: "Channels", pages: &[("/channels", "All Channels"), ("/channels/copies", "Copies")] },
     Part {
         name: "Activity",
-        pages: &[("/activity", "Decisions"), ("/activity/streams", "Streams"), ("/activity/checks", "Checks")],
+        pages: &[
+            ("/activity", "Decisions"),
+            ("/activity/streams", "Streams"),
+            ("/activity/checks", "Checks"),
+            ("/activity/problems", "Problems"),
+        ],
     },
     Part {
         name: "Settings",
@@ -57,6 +62,7 @@ pub const MOVED: &[(&str, &str)] = &[
     ("/streams", "/activity/streams"),
     ("/checks", "/activity/checks"),
     ("/copies", "/channels/copies"),
+    ("/problems", "/activity/problems"),
     ("/export", "/settings/export"),
     ("/export/download", "/settings/export/download"),
 ];

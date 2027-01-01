@@ -51,7 +51,10 @@ async fn main() -> ExitCode {
 
     let names = fields().map(|f| f.name).chain(["PORT", "DATA_DIR", "LOCAL_SITE"]);
     let env = names.filter_map(|n| Some((n.to_string(), get(n)?))).collect();
-    let store = Store::load(&get("DATA_DIR").unwrap_or_else(|| "/data".into()), env);
+    let data = get("DATA_DIR").unwrap_or_else(|| "/data".into());
+    channel_steer::export::keep_log(&data);
+    log::info!("channel-steer {} started", env!("CARGO_PKG_VERSION"));
+    let store = Store::load(&data, env);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -63,7 +66,7 @@ async fn main() -> ExitCode {
     if host.app().is_none() {
         log::warn!("nothing runs until that's fixed on the Settings page, on port {port}");
     }
-    let app = router(host);
+    let app = router(host.clone());
     let stop = async {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
@@ -71,7 +74,12 @@ async fn main() -> ExitCode {
     };
     tokio::select! {
         r = async { axum::serve(listener, app).await } => if let Err(e) = r { log::error!("server stopped: {e}") },
-        _ = stop => log::info!("stopping"),
+        _ = stop => {
+            log::info!("stopping");
+            if let Some(app) = host.app() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), app.recorder.stop()).await;
+            }
+        }
     }
     ExitCode::SUCCESS
 }

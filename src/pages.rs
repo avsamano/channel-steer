@@ -17,7 +17,9 @@ use crate::pairs::{Compared, MISSES, pair_key};
 use crate::probe::{self, Found, History, Tally};
 use crate::scan::{Group, scan};
 use crate::settings::{self, Values};
+use crate::trouble;
 use crate::ui::{self, escape, note, ok, page, pill, problem, search, time};
+use crate::watch::{self, Viewing};
 use crate::web::{App, Host, plan, sort_number};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -64,6 +66,7 @@ pub async fn show(app: &App, path: &str) -> Option<Response> {
         "/activity" => decisions_page(app),
         "/activity/streams" => streams_page(app).await,
         "/activity/checks" => checks_page(app),
+        "/activity/problems" => problems_page(app).await,
         "/live/rows" => guide_page(app).await,
         "/settings/export" => export_page(),
         _ => return None,
@@ -109,6 +112,12 @@ pub async fn post(host: &Arc<Host>, path: &str, body: &str) -> Response {
         let url = reqwest::Url::parse(&format!("http://x/?{body}")).ok()?;
         url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_string())
     };
+    if let ("/activity/problems", Some(app)) = (path, host.app()) {
+        return match app.recorder.report(&app, &sent("note").unwrap_or_default()).await {
+            Ok(()) => see("/activity/problems?done=report".into()),
+            Err(e) => problem(path, "Problems", StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+    }
     if let ("/channels/copies", Some(app)) = (path, host.app()) {
         let known = |id: &Option<String>| id.as_ref().is_some_and(|i| app.api.name(i).is_some());
         let (a, b) = (sent("a"), sent("b"));
@@ -438,6 +447,7 @@ async fn home(app: &App) -> Response {
     if alerts.is_empty() {
         body += &note("good", "Everything is working.");
     }
+    body += "<p>Is something wrong with what you're watching? <a href=\"/activity/problems\">Report it</a> while it's happening.</p>";
     body += "<ul class=cards>";
     for (name, state, text) in cards {
         let _ = write!(body, "<li><b>{name}</b>{state}<br><small>{text}</small></li>");
@@ -1132,6 +1142,116 @@ async fn on_now(app: &App) -> Response {
     ok("/live", "On Now", &body)
 }
 
+/// What looks wrong, by where it most likely comes from, and a way to say that something did.
+async fn problems_page(app: &App) -> Response {
+    let mut body = "<h2>Something Went Wrong?</h2>\
+        <p>Press this while it's happening, or right after. It saves what every stream, app, and server was doing for the last 10 minutes, so it can be looked into later.</p>\
+        <form method=post action=\"/activity/problems\"><p><input name=note class=wide maxlength=500 placeholder=\"What happened? (optional)\" aria-label=\"What happened\"></p>\
+        <p><button>Something Went Wrong</button></p></form><div id=reports>"
+        .to_string();
+    let reports = app.recorder.reports();
+    let newest = reports.first().and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(text).ok());
+    let at = newest.and_then(|r| chrono::DateTime::parse_from_rfc3339(r["time"].as_str()?).ok());
+    if at.is_some_and(|t| (chrono::Utc::now() - t.to_utc()).num_seconds() < 60) {
+        body += &note("good", "Saved. It will be in the export.");
+    }
+    if !reports.is_empty() {
+        body += "<table class=stack><tr><th>When<th>What happened<th>Playing</tr>";
+        for (_, text) in reports.iter().take(10) {
+            let r: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            let playing: Vec<String> = r["playing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| escape(v["channel"].as_str().unwrap_or("")))
+                .collect();
+            let said = r["note"].as_str().filter(|n| !n.is_empty()).unwrap_or("No note");
+            let playing = if playing.is_empty() { "Nothing".to_string() } else { playing.join(", ") };
+            let _ = write!(
+                body,
+                "<tr><td>{}<td>{}<td>{playing}</tr>",
+                time(r["time"].as_str().unwrap_or("")),
+                escape(said)
+            );
+        }
+        body += "</table>";
+    }
+    body += "</div>";
+    let mut all = trouble::setup(app).await;
+    all.extend(trouble::findings(app));
+    let bad = all.iter().filter(|f| f.bad).count();
+    let _ =
+        write!(body, "<h2>What Looks Wrong</h2><p>From the last {} days. Causes are a best guess.</p>", trouble::DAYS);
+    if bad == 0 {
+        body += &note("good", "Nothing that needs fixing.");
+    }
+    for (from, name, about) in trouble::PLACES {
+        let here: Vec<_> = all.iter().filter(|f| f.from == *from).collect();
+        if here.is_empty() {
+            continue;
+        }
+        let login = here.iter().any(|f| !f.login.is_empty());
+        let _ = write!(
+            body,
+            "<h3>{name}</h3><p>{about}</p><table class=stack><tr><th>Problem<th>Details<th>Times<th>Last{}</tr>",
+            if login { "<th>Login" } else { "" }
+        );
+        for f in here {
+            let state = if f.bad { pill("bad", "Look into it") } else { pill("", "Good to know") };
+            let what = if f.id.is_empty() { escape(&f.what) } else { link(&f.id, &f.what) };
+            let times = if f.times > 0 { f.times.to_string() } else { String::new() };
+            let last = f.last.as_deref().map_or(String::new(), time);
+            let _ = write!(body, "<tr><td>{what}<br>{state}<td>{}<td>{times}<td>{last}", escape(&f.more));
+            if login {
+                let _ = write!(body, "<td>{}", escape(&f.login));
+            }
+            body += "</tr>";
+        }
+        body += "</table>";
+    }
+    body += "<h2>Watching Lately</h2>";
+    let mut viewings = app.recorder.now().await;
+    let saved: Vec<Viewing> = watch::lines(&app.cfg.data_dir, watch::VIEWINGS);
+    let playing = viewings.len();
+    viewings.extend(saved.into_iter().rev().take(30));
+    if !app.cfg.record_playback {
+        body += "<p>Nothing is being recorded. Turn on <a href=\"/settings/checks#RECORD_PLAYBACK\">Record how streams play</a>.</p>";
+    } else if viewings.is_empty() {
+        body += "<p>Nobody has watched anything since this was turned on. It needs Jellyfin's address and key.</p>";
+    } else {
+        body += "<table class=stack><tr><th>When<th>Channel<th>App<th>How it went<th>Login</tr>";
+        for (i, v) in viewings.iter().enumerate() {
+            let state = match v.cause() {
+                _ if i < playing && v.cause().is_none() => pill("good", "Playing now"),
+                None => pill("good", "Fine"),
+                Some(watch::Cause::Provider) => pill("bad", "Video came too slowly or stopped"),
+                Some(watch::Cause::Server) => pill("bad", "Jellyfin fell behind"),
+                Some(watch::Cause::Player) => pill("bad", "The player fell behind"),
+            };
+            let long =
+                if v.seconds < 120 { format!("{} seconds", v.seconds) } else { format!("{} minutes", v.seconds / 60) };
+            let wait = v.wait.map_or(String::new(), |w| format!(", {w:.0}s to start"));
+            let how = match v.method.as_str() {
+                "DirectPlay" => "played directly",
+                "Transcode" if v.converts_video => "video converted",
+                "" => "",
+                _ => "sound or wrapping converted",
+            };
+            let _ = write!(
+                body,
+                "<tr><td>{}<td>{}<td>{}<br><small>{}, {how}</small><td>{state}<br><small>{long}{wait}</small><td>{}</tr>",
+                time(&v.time),
+                link(&v.id, if v.opened.is_empty() { &v.channel } else { &v.opened }),
+                escape(&v.app),
+                escape(&v.who),
+                escape(&v.login)
+            );
+        }
+        body += "</table>";
+    }
+    ok("/activity/problems", "Problems", &body)
+}
+
 fn export_page() -> Response {
     ok(
         "/settings/export",
@@ -1142,8 +1262,8 @@ fn export_page() -> Response {
          <p>This can take a minute or two, because it reads the whole guide. The download starts by itself.</p>\
          <h2>What's in It</h2><ul><li>Every page in the menu\
          <li>Every channel, with its group, number, and guide source<li>Two days of the guide, as Dispatcharr sends it<li>All check results, decisions, and streams, not only the latest\
-         <li>Your settings and the latest log lines</ul>\
-         <h2>What's Left Out</h2><p>API keys, web and network addresses, and your ZIP code. Provider logins are numbered instead of named.</p>\
+         <li>What looks wrong, how every stream played, and any problems you reported<li>What Jellyfin's and Dispatcharr's logs say about live TV<li>Your settings, and the log</ul>\
+         <h2>What's Left Out</h2><p>API keys, web and network addresses, and your ZIP code. Provider logins and the people watching are numbered instead of named, and anything in Jellyfin's logs about movies and other files is left out.</p>\
          <p>It still has your channel, group, and guide source names, your local stations, and what was watched. Only give it to someone you trust with that.</p>",
     )
 }

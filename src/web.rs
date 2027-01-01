@@ -20,6 +20,7 @@ use crate::scan::Scan;
 use crate::settings::{Store, Values};
 use crate::steer::{Kind, Steerer};
 use crate::verify::Checker;
+use crate::watch::Recorder;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -45,6 +46,7 @@ pub struct App {
     pub order: Order,
     pub locals: Lookup,
     pub cleaner: Arc<Cleaner>,
+    pub recorder: Arc<Recorder>,
     pub checker: Arc<Checker>,
     pub prober: Arc<Prober>,
     pub doubts: Arc<Doubts>,
@@ -71,6 +73,7 @@ impl App {
             order: Order::load(&cfg),
             locals: Lookup::load(&cfg),
             cleaner: Arc::new(Cleaner::new(cfg.clone(), api.clone())),
+            recorder: Arc::new(Recorder::new(cfg.clone(), api.clone())),
             prober,
             doubts,
             checker,
@@ -89,6 +92,7 @@ impl App {
             tokio::spawn(self.doubts.clone().run(self.clone())),
             tokio::spawn(self.refresher.clone().run(self.clone())),
             tokio::spawn(self.cleaner.clone().run(self.clone())),
+            tokio::spawn(self.recorder.clone().run(self.clone())),
             tokio::spawn(self.prober.clone().run(self.clone())),
             tokio::spawn(self_check(self.clone())),
         ];
@@ -182,17 +186,19 @@ impl Host {
     pub async fn change(&self, values: Values) -> Result<(), String> {
         let _one_at_a_time = self.changing.lock().await;
         let cfg = self.store.config(&values)?;
+        let changed = crate::settings::changes(&self.store.values(), &values);
         self.store.save(values)?;
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
         if let Some(app) = self.app() {
             app.prober.stop();
+            app.recorder.stop().await;
         }
         // The checks' streams take a moment to close.
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.start(cfg);
-        log::info!("the settings changed");
+        log::info!("the settings changed: {}", if changed.is_empty() { "nothing" } else { &changed });
         Ok(())
     }
 }
@@ -257,6 +263,7 @@ async fn serve(host: &Arc<Host>, app: &Arc<App>, ask: Ask, path: &str, query: &s
                 app.prober.ask(&id);
             }
             app.prober.make_way(&target).await;
+            app.recorder.picked(&wanted, &target);
             app.cleaner.picked(app, &wanted, &target).await;
         }
         let to = format!("{}/proxy/ts/stream/{target}{query}", app.cfg.public);
