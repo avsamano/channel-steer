@@ -46,8 +46,9 @@ struct State {
 /// Something with several channels to choose from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// An event channel. True once the game has started.
-    Event(bool),
+    /// An event channel, and whether the game has started. People watching in 4K only share with
+    /// each other if it's `Some(true)`, and the rest only with the rest if it's `Some(false)`.
+    Event { started: bool, uhd: Option<bool> },
     /// Copies of one channel.
     Copies,
 }
@@ -177,7 +178,7 @@ impl Steerer {
                 let found = tokio::time::timeout(limit, self.find_playing(name, channels, kind, &mut state)).await;
                 match (found.ok().flatten(), kind) {
                     (Some((id, channel, reason)), _) => (id, channel, true, reason),
-                    (None, Kind::Event(_)) => {
+                    (None, Kind::Event { .. }) => {
                         (best.0.clone(), best.1.clone(), false, "the best channel for this event".into())
                     }
                     (None, Kind::Copies) => {
@@ -226,8 +227,12 @@ impl Steerer {
         let what = if kind == Kind::Copies { "channel" } else { "event" };
         // One that may have the wrong guide only counts if they all do.
         let trusted = |id: &str| self.doubts.of(id).is_none();
+        let uhd = if let Kind::Event { uhd, .. } = kind { uhd } else { None };
+        let fits = |id: &str, name: &str| uhd.is_none_or(|u| self.prober.is_uhd(id, name) == u);
         let any = channels.iter().any(|(id, _)| trusted(id));
-        if let Some((id, channel)) = channels.iter().find(|(id, _)| active.contains_key(id) && (!any || trusted(id))) {
+        if let Some((id, channel)) =
+            channels.iter().find(|(id, name)| active.contains_key(id) && (!any || trusted(id)) && fits(id, name))
+        {
             return Some((id.clone(), channel.clone(), format!("someone is already watching this {what}")));
         }
         if active.is_empty() {
@@ -235,10 +240,12 @@ impl Steerer {
         }
         let best = &channels[0];
         match kind {
-            Kind::Event(false) => None,
+            Kind::Event { started: false, .. } => None,
             // The guide may have changed since the event was planned, or missed a channel.
-            Kind::Event(true) => match self.showing_the_same(best, &active).await {
-                Ok(found) => found.map(|(id, c)| (id, c, format!("someone is already watching this {what}"))),
+            Kind::Event { .. } => match self.showing_the_same(best, &active).await {
+                Ok(found) => found
+                    .filter(|(id, c)| fits(id, c))
+                    .map(|(id, c)| (id, c, format!("someone is already watching this {what}"))),
                 Err(e) => {
                     log::warn!("event | {name} | couldn't compare it with what's playing: {e}");
                     None

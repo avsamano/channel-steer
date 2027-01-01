@@ -44,13 +44,13 @@ Spanish and other language versions aren't used when there's an English one.
 
 ## Which Channel Opens
 
-If someone is already watching the game on any channel, it joins them, so it doesn't use another stream.
+If someone is already watching the game on any channel, it joins them, so it doesn't use another stream. While **Keep 4K apart** is on, it doesn't join a 4K stream, since some players can't show it.
 
 If nobody is watching the game yet, it opens the best channel that has it. With [channel checks](checks.md) on, that's the one that works and has the best picture, in [the same order as copies](copies.md#the-best-one).
 
 Without checks, channels from your **Preferred groups** come first, then the order in your lineup. 4K and backup channels come last.
 
-Channels with [the wrong guide](channels.md#channels-with-the-wrong-guide) aren't used, and ones that may have it come last.
+Channels with [the wrong guide](channels.md#channels-with-the-wrong-guide) aren't used, unless the checks found out what they really are. Those and ones that may have the wrong guide come last.
 
 If the picture is bad, go back and pick the event again between 10 seconds and 2 minutes later. It tries the next channel that has the game, and the one you left gets checked.
 
@@ -59,6 +59,17 @@ An event channel opens up to 30 minutes before the game, and for an hour after i
 Games often run late, so each one stays in the guide for 30 minutes past its scheduled end, unless another game starts on that channel first. When there are enough event channels, games on the same one are at least an hour apart. When there aren't, the big leagues and your favorite teams get the most room. To give every game more room, raise `EVENT_CHANNELS`.
 
 The rest of the time it has nothing to open, and Jellyfin shows a playback error.
+
+## Games in 4K
+
+Some games are also on a 4K channel. Set **4K event channels** to list those a second time, on channels named "4K Event 1", "4K Event 2", and so on, with "(4K)" after the title. The ordinary listing stays, so everyone can pick the one their TV can show. It's off by default. Few games are in 4K, so 2 to 5 is enough.
+
+- **What counts as 4K** is what [channel checks](checks.md) measure. A channel that hasn't been checked goes by its name, and ones with a game coming are checked first.
+- **It opens** the best 4K channel that works. If none do, it opens the game in HD.
+- **People share a stream** only with others watching in 4K.
+- **They're hidden** while they have no games. A new one appears once Jellyfin refreshes its guide again after the game is found.
+
+They're numbered right after the other event channels, so with 20 of those, the first one is 0.21.
 
 ## Channel Numbers
 

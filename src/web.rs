@@ -26,7 +26,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
@@ -282,13 +282,18 @@ async fn choose(app: &App, wanted: &str, look_only: bool) -> Option<String> {
     if look_only {
         return Some(wanted.to_string());
     }
-    let Some(copies) = app.combined.versions(wanted) else {
+    let copies = app.combined.versions(wanted).or_else(|| {
+        // One that turned out to be this channel is a copy too.
+        (app.cfg.combine_copies && app.doubts.backups().contains_key(wanted)).then(|| vec![wanted.to_string()])
+    });
+    let Some(copies) = copies else {
         let target = app.steerer.choose(wanted).await;
         app.prober.doubt(wanted, &target);
         return Some(target);
     };
     let name = |id: &str| app.api.name(id).unwrap_or_default();
     let copies = best_first(app, copies.iter().map(|id| (id.clone(), name(id))).collect(), true);
+    let copies = add_backups(app, copies);
     let target = app.steerer.choose_from(wanted, &name(wanted), &copies, Kind::Copies).await?;
     if !copies.iter().any(|(id, _)| *id == target) {
         app.prober.doubt(&copies[0].0, &target);
@@ -313,6 +318,33 @@ pub fn best_first(app: &App, mut channels: Vec<(String, String)>, now: bool) -> 
     channels
 }
 
+/// Adds channels with the wrong guide that turned out to be one of these, for when nothing else works.
+fn add_backups(app: &App, mut channels: Vec<(String, String)>) -> Vec<(String, String)> {
+    let backups = app.doubts.backups();
+    let more: Vec<String> = channels.iter().filter_map(|(id, _)| backups.get(id)).flatten().cloned().collect();
+    for id in more {
+        // It may be listed already, if it was planned before.
+        channels.retain(|(c, _)| *c != id);
+        let name = app.api.name(&id).unwrap_or_default();
+        channels.push((id, name));
+    }
+    channels
+}
+
+/// An event's channels, best first. On a 4K event channel, the 4K ones that work come first.
+fn for_event(app: &App, event: &Event, now: bool) -> Vec<(String, String)> {
+    let mut channels = best_first(app, event.channels.clone(), now);
+    if event.slot >= events::UHD {
+        let (results, doubts, time) = (app.prober.results(), app.doubts.all(), chrono::Utc::now().timestamp());
+        channels.sort_by_cached_key(|(id, name)| {
+            let fails = results.get(id).is_some_and(|h| h.trouble(time) > if now { 1 } else { 2 });
+            (doubts.contains_key(id), fails, !app.prober.is_uhd(id, name))
+        });
+    }
+    channels.truncate(events::MAX_CHANNELS);
+    add_backups(app, channels)
+}
+
 /// The real channel to open for an event channel.
 async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Option<String> {
     let all = app.schedule.events();
@@ -322,22 +354,25 @@ async fn open_event(app: &App, slot: usize, picked: &str, look_only: bool) -> Op
         return None;
     };
     // The guide put the best ones first. Checks since then may know better.
-    let mut channels = best_first(app, event.channels.clone(), true);
+    let mut channels = for_event(app, event, true);
     // It may have been found out since the guide was sent.
+    let backups: HashSet<String> = app.doubts.backups().into_values().flatten().collect();
     if channels.iter().any(|(id, _)| !app.doubts.is_wrong(id)) {
-        channels.retain(|(id, _)| !app.doubts.is_wrong(id));
+        channels.retain(|(id, _)| !app.doubts.is_wrong(id) || backups.contains(id));
     }
     if look_only {
         return channels.first().map(|(id, _)| id.clone());
     }
     let name = format!("{}: {}", events::channel_name(slot), event.full_title());
-    app.steerer.choose_from(picked, &name, &channels, Kind::Event(event.start <= now && now < event.stop)).await
+    let uhd = if slot >= events::UHD { Some(true) } else { app.cfg.separate_4k.then_some(false) };
+    let started = event.start <= now && now < event.stop;
+    app.steerer.choose_from(picked, &name, &channels, Kind::Event { started, uhd }).await
 }
 
 /// Every channel with its number, before leaving out copies and dead ones.
 pub async fn ordered(app: &App, rows: &[events::Row]) -> Vec<Channel> {
     if app.cfg.changes_lineup() {
-        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), rows)
+        app.order.apply(&app.cfg, locals(app).await.0.as_ref(), rows, &app.prober.sizes())
     } else {
         order::unchanged(rows)
     }
@@ -354,6 +389,13 @@ pub fn out_of_rows(app: &App, lineup: &[events::Row]) -> Option<HashSet<String>>
     let now = chrono::Utc::now().timestamp();
     let bad = |id: &str| learned.foreign.contains(id) || results.get(id).is_some_and(|h| h.trouble(now) > 2);
     app.cfg.tidy_rows.then(|| lineup.iter().filter(|(_, id, _)| bad(id)).map(|(n, ..)| n.clone()).collect())
+}
+
+/// Channels that turned out to be another one, by number, under the number of the real one.
+pub fn corrected(app: &App, lineup: &[events::Row]) -> HashMap<String, Vec<String>> {
+    let number = |id: &String| lineup.iter().find(|(_, i, _)| i == id).map(|(n, ..)| n.clone());
+    let all = app.doubts.backups().into_iter();
+    all.filter_map(|(real, ids)| Some((number(&real)?, ids.iter().filter_map(number).collect()))).collect()
 }
 
 /// Every channel as Jellyfin gets it, with the hidden ones marked.
@@ -394,7 +436,7 @@ pub async fn locals(app: &App) -> (Option<Locals>, Option<String>) {
 
 /// The lineup as Jellyfin gets it: in order, without hidden channels, and with the event channels on top.
 async fn lineup(app: &App, lineup: &str, host: &str) -> Option<String> {
-    if !app.cfg.changes_lineup() && app.cfg.event_channels == 0 {
+    if !app.cfg.changes_lineup() && !app.cfg.has_events() {
         return None;
     }
     let mut rows: Vec<serde_json::Value> = serde_json::from_str(lineup).ok()?;
@@ -421,7 +463,7 @@ async fn lineup(app: &App, lineup: &str, host: &str) -> Option<String> {
     let query =
         rows.first().and_then(|r| r["URL"].as_str()?.split_once('?')).map_or(String::new(), |(_, q)| format!("?{q}"));
     let mut out = vec![];
-    for (slot, number) in events::numbers(&app.cfg, &real).into_iter().enumerate() {
+    for (slot, number) in slots(app, &real, &app.schedule.events()) {
         let Some(number) = number else {
             log::warn!("{} is left out, because a real channel has its number", events::channel_name(slot));
             continue;
@@ -443,6 +485,14 @@ pub fn sort_number(number: &str) -> f64 {
     number.parse().unwrap_or(f64::MAX)
 }
 
+/// The event channels Jellyfin gets, and their numbers.
+fn slots(app: &App, real: &[events::Row], events: &[Event]) -> Vec<(usize, Option<String>)> {
+    let now = chrono::Utc::now();
+    let mut all = events::numbers(&app.cfg, real);
+    all.retain(|(slot, _)| events::is_needed(*slot, events, now));
+    all
+}
+
 /// The numbers Jellyfin sees on real channels.
 fn shown(channels: &[Channel]) -> Vec<events::Row> {
     channels.iter().filter(|c| !c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone())).collect()
@@ -452,7 +502,7 @@ fn shown(channels: &[Channel]) -> Vec<events::Row> {
 pub async fn known_channels(app: &App) -> Result<Vec<events::Row>, String> {
     let rows = app.api.numbered().await?;
     let channels = arranged(app, &rows).await;
-    let slots = events::numbers(&app.cfg, &shown(&channels)).into_iter().enumerate();
+    let slots = events::numbers(&app.cfg, &shown(&channels)).into_iter();
     let slots = slots.map(|(i, n)| (n.unwrap_or_default(), events::channel_id(i), events::channel_name(i)));
     // The ones it sees go last, because a hidden channel's number may belong to one of them now.
     let hidden = channels.iter().filter(|c| c.hidden).map(|c| (c.number.clone(), c.id.clone(), c.name.clone()));
@@ -465,12 +515,22 @@ pub async fn made_from(app: &App) -> Result<Option<Made>, String> {
     let rows = app.api.numbered().await?;
     let cfg = &app.cfg;
     let channels = arranged(app, &rows).await;
-    let settings =
-        (env!("CARGO_PKG_VERSION"), cfg.event_channels, &cfg.event_first_number, cfg.list_once, cfg.tidy_rows);
+    let settings = (
+        env!("CARGO_PKG_VERSION"),
+        cfg.event_channels,
+        cfg.uhd_event_channels,
+        &cfg.event_first_number,
+        cfg.list_once,
+        cfg.tidy_rows,
+    );
+    let mut corrected: Vec<_> = corrected(app, &rows).into_iter().collect();
+    corrected.sort();
+    let uhd: Vec<usize> =
+        slots(app, &[], &app.schedule.events()).into_iter().map(|(s, _)| s).filter(|s| *s >= events::UHD).collect();
     Ok(Some(Made {
         settings: refresh::hash((settings, &cfg.favorite_teams, &cfg.never, &cfg.public, &cfg.lineup_path)),
         guide,
-        channels: refresh::hash(shown(&channels)),
+        channels: refresh::hash((shown(&channels), uhd, corrected)),
     }))
 }
 
@@ -503,12 +563,19 @@ pub async fn plan(app: &App, mut found: Vec<events::Candidate>, slots: usize) ->
     lineup.sort_by_cached_key(|(_, id, _)| copies::liked(&app.cfg, groups.get(id).map_or("", String::as_str)));
     let (before, favorites) = (app.schedule.events(), app.cfg.favorite_teams.clone());
     let rules = app.cfg.rules();
+    let (prober, uhd) = (app.prober.clone(), events::UHD..events::UHD + app.cfg.uhd_event_channels);
     let mut events = tokio::task::spawn_blocking(move || {
-        events::plan(found, &lineup, &before, slots, &favorites, rules, chrono::Utc::now())
+        let (found, now) = (events::found(found, &lineup, &favorites, rules), chrono::Utc::now());
+        let mut in_4k = found.clone();
+        in_4k.retain(|(.., e)| e.channels.iter().any(|(id, name)| prober.is_uhd(id, name)));
+        let mut events = events::place(found, &before, 0..slots, now);
+        events.extend(events::place(in_4k, &before, uhd, now));
+        events.sort_by_key(|e| (e.start, e.slot));
+        events
     })
     .await
     .map_err(|e| e.to_string())?;
-    events.iter_mut().for_each(|e| e.channels = best_first(app, std::mem::take(&mut e.channels), false));
+    events.iter_mut().for_each(|e| e.channels = for_event(app, e, false));
     Ok(events)
 }
 
@@ -536,14 +603,15 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str, jellyfin: bool) -> R
     let made = if ours && jellyfin { app.refresher.made(&app).await } else { None };
     let once = listed_events(&app);
     let old: Vec<events::Row> = channels.iter().map(|c| (c.old.clone(), c.id.clone(), String::new())).collect();
-    let tidy = out_of_rows(&app, &old);
+    let (tidy, corrected) = (out_of_rows(&app, &old), corrected(&app, &old));
     // A few pieces at a time, so a slow reader doesn't fill memory.
     let (send, receive) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::spawn(async move {
-        let mut repairer = Repairer::new(false, app.cfg.event_channels > 0, &app.cfg.internal, &app.cfg.public)
+        let mut repairer = Repairer::new(false, app.cfg.has_events(), &app.cfg.internal, &app.cfg.public)
             .renumber(numbers)
             .once(once)
-            .tidy(tidy);
+            .tidy(tidy)
+            .correct(corrected);
         let result = async {
             while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
                 let out = repairer.push(&piece)?;
@@ -553,12 +621,11 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str, jellyfin: bool) -> R
             }
             let Finished { mut before_end, end_tag, candidates, summary } = repairer.finish()?;
             let mut planned = None;
-            if app.cfg.event_channels > 0 {
+            if app.cfg.has_events() {
                 // Without them the guide is still worth having.
                 match plan(&app, candidates, app.cfg.event_channels).await {
                     Ok(events) => {
-                        before_end
-                            .extend(events::xml(&events, &events::numbers(&app.cfg, &shown(&channels))).into_bytes());
+                        before_end.extend(events::xml(&events, &slots(&app, &shown(&channels), &events)).into_bytes());
                         planned = Some(events);
                     }
                     Err(e) => log::error!("the event channels are missing from this guide: {e}"),
@@ -596,5 +663,8 @@ async fn send_guide(app: Arc<App>, path: &str, query: &str, jellyfin: bool) -> R
 
 /// The games already on the event channels, if programs are only listed once.
 pub fn listed_events(app: &App) -> Option<Vec<Event>> {
-    app.cfg.list_once.then(|| if app.cfg.event_channels > 0 { app.schedule.events() } else { vec![] })
+    let mut events = if app.cfg.event_channels > 0 { app.schedule.events() } else { vec![] };
+    // Someone who can't watch in 4K needs the game in a row too.
+    events.retain(|e| e.slot < events::UHD);
+    app.cfg.list_once.then_some(events)
 }

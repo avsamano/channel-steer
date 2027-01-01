@@ -10,8 +10,9 @@ use crate::guide::{self, ROWS, Summary};
 use crate::jellyfin::Jellyfin;
 use crate::listing::{Listing, norm};
 use crate::locals::{self, Locals, Station};
+use crate::matcher::named_uhd;
 use crate::matcher::{Verdict, compare};
-use crate::order::{Channel, NOT_SORTED, SECTIONS};
+use crate::order::{Channel, NOT_SORTED, SECTIONS, UHD};
 use crate::pairs::{Compared, MISSES, pair_key};
 use crate::probe::{self, Found, History, Tally};
 use crate::scan::{Group, scan};
@@ -503,7 +504,7 @@ async fn events_page(app: &App) -> Response {
     let state = if app.cfg.event_channels > 0 {
         "These go to Jellyfin the next time it refreshes its guide."
     } else {
-        "Event channels are off. This shows what ten of them would have. <a href=\"/settings/events#EVENT_CHANNELS\">Add them in Settings</a>"
+        "Event channels are off. This shows what 10 of them would have. <a href=\"/settings/events#EVENT_CHANNELS\">Add them in Settings</a>"
     };
     let now = chrono::Utc::now();
     let soon: Vec<&Event> = events.iter().filter(|e| e.start < now + chrono::Duration::hours(24)).collect();
@@ -518,7 +519,7 @@ async fn events_page(app: &App) -> Response {
             time(&e.start.to_rfc3339()),
             events::channel_name(e.slot),
             escape(format!("{} {}", e.symbol, e.sport).trim()),
-            escape(&e.title),
+            escape(&if e.slot >= events::UHD { format!("{} (4K)", e.title) } else { e.title.clone() }),
             escape(&e.label),
             names.join(", "),
         );
@@ -1220,7 +1221,7 @@ async fn channels_page(app: &App) -> Response {
     // When a setting is off, this shows what it would do.
     let cfg = Config { channel_order: true, hide_empty: true, hide_other_locals: true, ..(*app.cfg).clone() };
     let (locals, trouble) = app.locals.get(&cfg).await;
-    let mut channels = app.order.preview(&cfg, locals.as_ref(), &rows);
+    let mut channels = app.order.preview(&cfg, locals.as_ref(), &rows, &app.prober.sizes());
     channels.sort_by(|a, b| sort_number(&a.number).total_cmp(&sort_number(&b.number)));
     let learned = app.guide.learned();
     for c in &mut channels {
@@ -1263,6 +1264,9 @@ async fn channels_page(app: &App) -> Response {
             flags.push("dead");
             gone |= app.cfg.hide_dead;
             notes.push(format!("Failed for days{}", if app.cfg.hide_dead { ", so it's hidden" } else { "" }));
+        }
+        if let Some(height) = not_4k(&c.name, results.get(&c.id)) {
+            notes.push(format!("Says 4K, but it's {height}p"));
         }
         if let Some(d) = doubts.get(&c.id) {
             flags.push("guide");
@@ -1310,6 +1314,8 @@ async fn channels_page(app: &App) -> Response {
     for (i, section) in SECTIONS.iter().enumerate() {
         let note = if i == NOT_SORTED {
             "<p>Their names don't say where they belong. To place one, open it and give it a number.</p>"
+        } else if i == UHD {
+            "<p>Channels that say they're 4K. Channel checks correct this after about two weeks, if it's always 4K or never.</p>"
         } else {
             ""
         };
@@ -1410,14 +1416,32 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
     let (doubt, answer) = (app.doubts.of(id), app.doubts.answer(id));
     if let Some(d) = &doubt {
         let (label, what) = match d.level {
+            Level::Wrong if d.real.is_some() => (
+                "Wrong guide",
+                "Jellyfin gets that channel's guide for it. Events and copies use it when nothing else works.",
+            ),
             Level::Wrong => ("Wrong guide", "It isn't used for events, steering, or copies."),
             Level::Unsure => {
                 ("Guide may be wrong", "Events and copies use other channels first, and steering leaves it alone.")
             }
         };
-        facts.push(("Guide check", format!("{} {}. {what}", pill("bad", label), escape(&d.why))));
+        let with: Vec<String> = app.doubts.suspects().into_iter().filter(|(_, b)| b == id).map(|(a, _)| a).collect();
+        let with: Vec<String> = with.iter().map(|a| link(a, &app.api.name(a).unwrap_or_default())).collect();
+        let next = match with.len() {
+            _ if d.real.is_some() => String::new(),
+            0 => " There's no other channel to compare it with, to find out what it really is.".into(),
+            _ if !app.cfg.check_channels => String::new(),
+            _ => format!(" Its picture is being compared with {}, to find out what it really is.", with.join(", ")),
+        };
+        facts.push(("Guide check", format!("{} {}. {what}{next}", pill("bad", label), escape(&d.why))));
+    } else if let Some(name) = app.doubts.cleared_by(id) {
+        let why = format!("Its picture and its guide both match {name}, so only its name is off.");
+        facts.push(("Guide check", format!("{} {}", pill("good", "Right guide"), escape(&why))));
     } else if answer.is_some() {
         facts.push(("Guide check", format!("{} You said its guide is right.", pill("good", "Right guide"))));
+    }
+    if let Some(text) = size_note(&c.name, history) {
+        facts.push(("4K", text));
     }
     facts.push(("Checks", format!("{label} {detail}")));
     body += "<table class=stack>";
@@ -1494,6 +1518,33 @@ async fn channel_page(app: &App, id: &str, query: &str) -> Response {
         body += "</table>";
     }
     ok(&path, &escape(&c.name), &body)
+}
+
+/// The size of a channel that says it's 4K and lately isn't.
+fn not_4k(name: &str, history: Option<&History>) -> Option<u32> {
+    let h = history.filter(|h| named_uhd(name) && h.is_uhd() == Some(false))?;
+    h.found.iter().find(|f| f.works()).map(|f| f.height)
+}
+
+/// What the checks say about a channel being 4K, if that or its name makes it worth saying.
+fn size_note(name: &str, history: Option<&History>) -> Option<String> {
+    let size = history?.size.as_ref()?;
+    let says = named_uhd(name);
+    if !says && !size.uhd && size.settled.is_none_or(|(uhd, _)| !uhd) {
+        return None;
+    }
+    let what = if size.uhd { "In 4K" } else { "Not in 4K" };
+    let since = time(&probe::when(size.since).to_rfc3339());
+    let mut text = format!("{what} every time since {since}, in {}", count(size.checks as usize, "check"));
+    if let Some((uhd, at)) = size.settled.filter(|(uhd, _)| *uhd != says) {
+        let place = if uhd { "in" } else { "out of" };
+        let _ = write!(
+            text,
+            "<br><small>It's been kept {place} the 4K section since {}, whatever its name says.</small>",
+            time(&probe::when(at).to_rfc3339())
+        );
+    }
+    Some(text)
 }
 
 fn seconds(s: Option<f32>) -> String {

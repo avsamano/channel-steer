@@ -31,6 +31,8 @@ const LISTINGS: usize = 12;
 const TITLES: usize = 8;
 /// Guides of the same channel can differ a little.
 const ALIKE: f64 = 0.9;
+/// Close enough to compare the pictures, for a channel whose guide is in doubt.
+const CLOSE: f64 = 0.5;
 /// A pair that's missing from the guide keeps its history this long.
 const REMEMBER: i64 = 3 * 24 * 3600;
 /// The most pairs to remember.
@@ -76,11 +78,16 @@ fn far(s: &Schedule) -> bool {
 }
 
 fn alike(a: &Schedule, b: &Schedule) -> bool {
+    likeness(a, b) >= ALIKE
+}
+
+/// How much of two schedules is the same, from 0 to 1. Short ones say nothing, so they get 0.
+fn likeness(a: &Schedule, b: &Schedule) -> f64 {
     let ends = |s: &Schedule| (s.first().map_or(0, |x| x.0), s.last().map_or(0, |x| x.0));
     let ((a0, a1), (b0, b1)) = (ends(a), ends(b));
     let (from, to) = (a0.max(b0), a1.min(b1));
     if to - from < OVERLAP * 60 {
-        return false;
+        return 0.0;
     }
     // Only the part both guides cover.
     let part = |s: &Schedule| {
@@ -98,7 +105,7 @@ fn alike(a: &Schedule, b: &Schedule) -> bool {
             std::cmp::Ordering::Equal => (i, j, both) = (i + 1, j + 1, both + 1),
         }
     }
-    both as f64 >= ALIKE * (a.len() + b.len() - both) as f64
+    both as f64 / (a.len() + b.len() - both).max(1) as f64
 }
 
 /// What two names say about channels with the same schedule. None rules them out.
@@ -434,6 +441,8 @@ pub struct Finder {
     together: Mutex<HashMap<String, Together>>,
     found: Mutex<Option<Arc<Vec<Group>>>>,
     reading: tokio::sync::Mutex<()>,
+    /// Channels with much the same schedule as one whose guide is in doubt, the closest first.
+    lookalikes: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl Finder {
@@ -443,6 +452,7 @@ impl Finder {
             together: Mutex::new(together.unwrap_or_default()),
             found: Mutex::new(None),
             reading: Default::default(),
+            lookalikes: Mutex::default(),
         }
     }
 
@@ -466,6 +476,10 @@ impl Finder {
         self.found.lock().unwrap().clone().unwrap_or_default()
     }
 
+    pub fn lookalikes(&self) -> HashMap<String, Vec<String>> {
+        self.lookalikes.lock().unwrap().clone()
+    }
+
     /// The copies, reading the guide first if that hasn't been done.
     pub async fn get(&self, app: &App) -> Result<Arc<Vec<Group>>, String> {
         let _one_at_a_time = self.reading.lock().await;
@@ -478,13 +492,27 @@ impl Finder {
     async fn read(&self, app: &App) -> Result<Arc<Vec<Group>>, String> {
         let targets = crate::web::worth_checking(app).await?;
         let digest = app.guide.get(app).await?;
+        let doubted: Vec<String> = app.doubts.all().into_keys().collect();
         let work = move || {
             let schedules = &digest.schedules;
+            let like = |id: &String| -> Option<(String, Vec<String>)> {
+                let mine = schedules.get(id)?;
+                let others = targets.iter().filter(|t| t.id != *id);
+                let mut like: Vec<(f64, &str)> = others
+                    .filter_map(|t| Some((likeness(mine, schedules.get(&t.id)?), t.id.as_str())))
+                    .filter(|(how, _)| *how >= CLOSE)
+                    .collect();
+                like.sort_by(|a, b| b.0.total_cmp(&a.0));
+                like.truncate(20);
+                Some((id.clone(), like.into_iter().map(|(_, id)| id.to_string()).collect()))
+            };
+            let lookalikes: HashMap<_, _> = doubted.iter().filter_map(like).collect();
             let here = schedules.iter().filter(|(_, s)| far(s)).map(|(id, _)| id.clone()).collect::<HashSet<_>>();
-            (group(&targets, schedules), here)
+            (group(&targets, schedules), here, lookalikes)
         };
-        let (found, here) = tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?;
+        let (found, here, lookalikes) = tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?;
         let found = Arc::new(found);
+        *self.lookalikes.lock().unwrap() = lookalikes;
         {
             let mut together = self.together.lock().unwrap();
             remember(&mut together, &found, &here, Utc::now().timestamp());

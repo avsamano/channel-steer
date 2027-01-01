@@ -43,6 +43,7 @@ The first page has the biggest choices, and changing one saves it right away. Ev
 | [List each program once](guide.md#listing-each-program-once) | Off | In Jellyfin's rows, instead of once for every channel that has it. | `LIST_PROGRAMS_ONCE` |
 | [Refresh Jellyfin's guide by itself](guide.md#refreshing-by-itself) | Off | When your channels or guide change. Needs Jellyfin's address and key. | `REFRESH_GUIDE` |
 | [Event channels](events.md) | `0` | Lists each live game once at the top of the guide. 0 is off. | `EVENT_CHANNELS` |
+| [4K event channels](events.md#games-in-4k) | `0` | Lists games that have a 4K channel a second time, in 4K. They're hidden while there aren't any. 0 is off. | `UHD_EVENT_CHANNELS` |
 | [Keep clutter out of Jellyfin's rows](guide.md#keeping-clutter-out) | On | Paid programming, listings with nothing on, other languages, and channels that keep failing. They stay in the guide. | `TIDY_ROWS` |
 | Favorite teams | None | Their games go on the first event channels. | `FAVORITE_TEAMS` |
 | First event channel's number | `0.01` | The rest are numbered up from it. | `EVENT_FIRST_NUMBER` |

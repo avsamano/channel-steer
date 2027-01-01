@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::copies::{Finder, Sign, Target};
 use crate::dispatcharr::{Dispatcharr, Error, Stream};
 use crate::listing::{Listing, norm};
-use crate::matcher::nothing_on;
+use crate::matcher::{named_uhd, nothing_on};
 use crate::order::{REGIONAL, SPORTS, is_empty, section_of};
 use crate::pairs::{Pair, Purpose, Standing};
 use crate::quiet::Quiet;
@@ -66,6 +66,10 @@ const JUST: i64 = 3 * 3600;
 /// How long a channel has to keep failing before it is dead, and how many times.
 const DEAD_AFTER: i64 = 3 * 24 * 3600;
 const DEAD_FAILS: u32 = 12;
+/// How long a channel has to be 4K every time, or never, to settle it. Then how long that stays.
+const SIZE_AFTER: i64 = 14 * 24 * 3600;
+const SIZE_CHECKS: u32 = 20;
+const SIZE_AGAIN: i64 = 30 * 24 * 3600;
 const RECENT: usize = 40;
 const CHECKS: &str = "checks.json";
 const SAVE_EVERY: Duration = Duration::from_secs(120);
@@ -111,6 +115,10 @@ fn is_zero(n: &u32) -> bool {
 impl Found {
     pub fn works(&self) -> bool {
         self.start.is_some() && self.height > 0 && !self.offline()
+    }
+
+    pub fn is_uhd(&self) -> bool {
+        self.height + 40 >= 2160
     }
 
     /// The provider's "this channel is offline" screen: a black picture with no sound, which takes
@@ -168,6 +176,34 @@ pub struct History {
     pub failing: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fails: u32,
+    /// Whether it has been 4K, for longer than the results are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+}
+
+/// How long a channel has always been 4K, or never, and what that settled.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Size {
+    pub uhd: bool,
+    pub since: i64,
+    pub checks: u32,
+    /// What it was settled as, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<(bool, i64)>,
+}
+
+impl Size {
+    fn add(&mut self, uhd: bool, at: i64) {
+        if self.checks == 0 || self.uhd != uhd {
+            (self.uhd, self.since, self.checks) = (uhd, at, 0);
+        }
+        self.checks = self.checks.saturating_add(1);
+        let sure = self.checks >= SIZE_CHECKS && at - self.since >= SIZE_AFTER;
+        // Moving costs a channel its favorites, so it doesn't happen often.
+        if sure && self.settled.is_none_or(|(was, when)| was != uhd && at - when >= SIZE_AGAIN) {
+            self.settled = Some((uhd, at));
+        }
+    }
 }
 
 impl History {
@@ -178,6 +214,9 @@ impl History {
         } else if found.failed() {
             self.failing.get_or_insert(found.at);
             self.fails += 1;
+        }
+        if found.works() && found.aired != Some(false) {
+            self.size.get_or_insert_default().add(found.is_uhd(), found.at);
         }
         self.found.push_front(found);
         self.found.truncate(KEEP);
@@ -204,6 +243,13 @@ impl History {
         let latest: Vec<&Found> = found().filter(|f| f.works()).take(4).collect();
         let troubled = latest.iter().filter(|f| !f.problems().is_empty()).count();
         failed >= 2 && failed * 4 > found().count() || troubled > 0 && troubled * 2 >= latest.len()
+    }
+
+    /// Whether it's 4K lately. None if the checks don't say.
+    pub fn is_uhd(&self) -> Option<bool> {
+        let mut latest = self.found.iter().filter(|f| f.works() && f.aired != Some(false)).take(4).peekable();
+        latest.peek()?;
+        Some(latest.any(Found::is_uhd))
     }
 
     /// How good it looks, from the checks that worked: its size, whether motion is smooth, and how
@@ -422,6 +468,8 @@ struct State {
     recent: VecDeque<String>,
     /// Pairs from steering that may not really match.
     doubts: Vec<Doubt>,
+    /// Pairs being compared to find out what the second one is.
+    suspects: HashSet<(String, String)>,
     /// Channels to check next, and when someone asked.
     asked: VecDeque<(String, i64)>,
     /// All streams, the ones kept free, and the most that checks may use.
@@ -542,6 +590,19 @@ impl Prober {
 
     pub fn results(&self) -> HashMap<String, History> {
         self.results.lock().unwrap().clone()
+    }
+
+    /// Whether a channel is 4K, by its checks, or by its name if there aren't any.
+    pub fn is_uhd(&self, id: &str, name: &str) -> bool {
+        let checked = self.results.lock().unwrap().get(id).and_then(History::is_uhd);
+        checked.unwrap_or_else(|| named_uhd(name))
+    }
+
+    /// Channels that have always been 4K for a while, or never. Ones for a game change too often.
+    pub fn sizes(&self) -> crate::order::Sizes {
+        let results = self.results.lock().unwrap();
+        let settled = |h: &History| h.size.as_ref()?.settled.map(|(uhd, _)| uhd).filter(|_| !is_for_a_game(&h.name));
+        results.iter().filter_map(|(id, h)| Some((id.clone(), settled(h)?))).collect()
     }
 
     pub fn progress(&self) -> Progress {
@@ -686,7 +747,7 @@ impl Prober {
             due.map(|d| Job::Compare { a: d.a.clone(), b: d.b.clone(), steered: true }).collect()
         };
 
-        let mut events = if self.cfg.event_channels > 0 { app.schedule.events() } else { vec![] };
+        let mut events = if self.cfg.has_events() { app.schedule.events() } else { vec![] };
         events.retain(|e| {
             e.stop + chrono::Duration::hours(1) > now && e.start < now + chrono::Duration::minutes(BEFORE_GAME)
         });
@@ -699,7 +760,17 @@ impl Prober {
 
         let recent = self.state.lock().unwrap().recent.iter().map(|id| one(id)).collect();
 
-        let mut copies = vec![];
+        // Ones that say they're 4K and have a game coming, so it isn't listed in 4K by mistake.
+        let claims: HashSet<String> = {
+            let results = self.results.lock().unwrap();
+            let known = |id: &str| results.get(id).is_some_and(|h| !h.found.is_empty());
+            let in_4k = app.schedule.events().into_iter().filter(|e| e.slot >= crate::events::UHD);
+            in_4k.flat_map(|e| e.channels).filter(|(id, name)| named_uhd(name) && !known(id)).map(|c| c.0).collect()
+        };
+        let suspects = app.doubts.suspects();
+        self.state.lock().unwrap().suspects = suspects.iter().cloned().collect();
+        let mut copies: Vec<Job> = claims.iter().map(|id| one(id)).collect();
+        copies.extend(suspects.into_iter().map(|(a, b)| Job::Compare { a, b, steered: false }));
         for group in finder.known().iter() {
             copies.extend(group.iter().map(|m| one(&m.id)));
             // The ones whose names don't settle it.
@@ -815,7 +886,10 @@ impl Prober {
         };
         // Two channels with nothing on can show the same filler.
         let known = self.checker.standing(&Pair::new((&a, &items[0]), (&b, &items[1])));
-        let matched = if !items.iter().all(has_program) || steered && known != Standing::Unknown {
+        // The guide of a channel in doubt says nothing about what it's showing.
+        let in_doubt = self.state.lock().unwrap().suspects.contains(&(a.clone(), b.clone()));
+        let on = has_program(&items[0]) && (in_doubt || has_program(&items[1]));
+        let matched = if !on || steered && known != Standing::Unknown {
             None
         } else {
             match self.checker.compare_live(&a, &b, "checks").await {
@@ -865,7 +939,10 @@ impl Prober {
         };
         match found {
             Ok(found) => {
-                let bad = !found.works() || found.black || found.still || found.silent;
+                let name = self.api.name(&id).unwrap_or_default();
+                // One that says it's 4K may only be while something's on.
+                let short = named_uhd(&name) && !found.is_uhd();
+                let bad = !found.works() || found.black || found.still || found.silent || short;
                 let aired = if bad { self.aired(&id).await } else { None };
                 let found = Found { at: Utc::now().timestamp(), login, aired, ..found };
                 let mut results = self.results.lock().unwrap();
@@ -889,6 +966,9 @@ impl Prober {
         // An event channel can use one that's hidden from the guide.
         for (id, name) in lineup {
             if let Some(h) = results.get_mut(id) {
+                if named_uhd(&h.name) != named_uhd(name) {
+                    h.size = None;
+                }
                 h.name.clone_from(name);
                 h.group = groups.get(id).cloned().unwrap_or_default();
             }
@@ -1261,5 +1341,31 @@ mod tests {
         }
         assert!(["Hawks @ Bears", "Vikings vs. Lions (Backup)", "Lakers at Kings"].iter().all(|n| is_for_a_game(n)));
         assert!(!["Nickelodeon", "HGTV", "Court TV", "V", "A&E"].iter().any(|n| is_for_a_game(n)));
+    }
+
+    #[test]
+    fn being_4k_takes_a_while_to_settle() {
+        const DAY: i64 = 24 * 3600;
+        let found = |at: i64, height| Found { at, start: Some(1.0), height, ..Default::default() };
+        let settled = |h: &History| h.size.as_ref().and_then(|s| s.settled).map(|(uhd, _)| uhd);
+        let mut h = History::default();
+        // Twenty checks in a day say little, and so does one a day.
+        (0..25).for_each(|i| h.add(found(i * 600, 2160)));
+        assert_eq!(settled(&h), None);
+        h.add(Found { aired: Some(false), ..found(13 * DAY, 1080) });
+        h.add(Found { at: 13 * DAY, aired: Some(true), ..Default::default() });
+        h.add(found(14 * DAY, 2160));
+        assert_eq!(settled(&h), Some(true));
+        // Sometimes isn't never, so it stays.
+        h.add(found(15 * DAY, 1080));
+        h.add(found(16 * DAY, 2160));
+        (17..31).for_each(|d| (0..2).for_each(|i| h.add(found(d * DAY + i, 1080))));
+        assert_eq!(settled(&h), Some(true));
+        // Two weeks of ordinary video, but it only changes once a month.
+        (31..44).for_each(|d| h.add(found(d * DAY, 1080)));
+        assert_eq!(settled(&h), Some(true));
+        h.add(found(44 * DAY, 1080));
+        assert_eq!(settled(&h), Some(false));
+        assert!(serde_json::to_string(&h.size).unwrap().len() < 120);
     }
 }

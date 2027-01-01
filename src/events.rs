@@ -12,16 +12,19 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 /// Channels kept for one event. Nobody picks again this many times.
-const MAX_CHANNELS: usize = 30;
+pub const MAX_CHANNELS: usize = 30;
 /// Games run late, and people tune in early.
 const LATE: i64 = 60;
 const EARLY: i64 = 30;
 /// How long the guide keeps listing a game after its listed end, if nothing else starts.
 const OVERTIME: i64 = 30;
+/// The first of the event channels for games in 4K. They only ever have those.
+pub const UHD: usize = 500;
 const PREFIX: &str = "00000000-e7e4-4000-8000-";
 
 /// A listing that might be a live game.
@@ -60,7 +63,8 @@ impl Event {
     pub fn full_title(&self) -> String {
         let named =
             self.sport.is_empty() || format!(" {} ", norm(&self.title)).contains(&format!(" {} ", norm(&self.sport)));
-        if named { self.title.clone() } else { format!("{}: {}", self.sport, self.title) }
+        let title = if named { self.title.clone() } else { format!("{}: {}", self.sport, self.title) };
+        if self.slot >= UHD { format!("{title} (4K)") } else { title }
     }
 }
 
@@ -76,7 +80,7 @@ pub fn slot_of(channel: &str) -> Option<usize> {
 }
 
 pub fn channel_name(slot: usize) -> String {
-    format!("Live Event {}", slot + 1)
+    if slot >= UHD { format!("4K Event {}", slot - UHD + 1) } else { format!("Live Event {}", slot + 1) }
 }
 
 /// True for a live game worth listing, not a replay or the pregame show.
@@ -200,17 +204,12 @@ fn games(candidates: Vec<Candidate>, lineup: &[Row], rules: Rules) -> Vec<Game> 
     games
 }
 
-/// Lays the games out on the event channels, keeping earlier places so recordings stay right.
-pub fn plan(
-    candidates: Vec<Candidate>,
-    lineup: &[Row],
-    before: &[Event],
-    slots: usize,
-    favorites: &[String],
-    rules: Rules,
-    now: DateTime<Utc>,
-) -> Vec<Event> {
-    let mut found: Vec<(bool, bool, usize, Event)> = games(candidates, lineup, rules)
+/// A game, whether it's a favorite, whether it's in a big league, and how many channels have it.
+pub type Found = (bool, bool, usize, Event);
+
+/// The games in the guide, with the ones that matter most first. None has a place yet.
+pub fn found(candidates: Vec<Candidate>, lineup: &[Row], favorites: &[String], rules: Rules) -> Vec<Found> {
+    let mut found: Vec<Found> = games(candidates, lineup, rules)
         .into_iter()
         .map(|mut g| {
             let (start, stop) = g.times();
@@ -224,7 +223,6 @@ pub fn plan(
                 }
             }
             let carried = channels.len();
-            channels.truncate(MAX_CHANNELS);
             let text = norm(&format!("{title} {}", g.sides));
             // What the listings say it is, then their categories and descriptions.
             let each = |text: fn(&Listing) -> String| {
@@ -264,14 +262,18 @@ pub fn plan(
         .collect();
     // Favorites, then the big leagues, then whatever the most channels carry.
     found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)).then_with(|| a.3.start.cmp(&b.3.start)));
+    found
+}
 
+/// Lays games out on these event channels, keeping earlier places so recordings stay right.
+pub fn place(found: Vec<Found>, before: &[Event], slots: Range<usize>, now: DateTime<Utc>) -> Vec<Event> {
     // A game that may be in overtime. Guides stop listing it at its scheduled end, unless they
     // were updated with a later one.
     let over = |b: &&Event| {
         let same = |e: &Event| e.key == b.key && (e.start - b.start).num_minutes().abs() < 240;
         b.stop <= now
             && now - b.stop < Duration::minutes(LATE)
-            && b.slot < slots
+            && slots.contains(&b.slot)
             && !found.iter().any(|(_, _, _, e)| same(e))
     };
     let mut placed: Vec<Event> = before.iter().filter(over).cloned().collect();
@@ -302,7 +304,7 @@ pub fn plan(
         let gap = |b: &Event| (b.start - event.start).num_minutes().abs();
         let old = before
             .iter()
-            .filter(|b| b.key == event.key && gap(b) < 240 && b.slot < slots)
+            .filter(|b| b.key == event.key && gap(b) < 240 && slots.contains(&b.slot))
             .min_by_key(|b| gap(b))
             .map(|b| b.slot)
             .filter(|s| free(&placed, *s, &event))
@@ -314,7 +316,7 @@ pub fn plan(
         }
     }
     for event in waiting {
-        let room = (0..slots).filter(|s| free(&placed, *s, &event));
+        let room = slots.clone().filter(|s| free(&placed, *s, &event));
         if let Some(slot) = room.min_by_key(|s| (crowding(&placed, &major, *s, &event), *s)) {
             placed.push(Event { slot, ..event });
             continue;
@@ -328,7 +330,8 @@ pub fn plan(
         let in_the_way = |slot: usize| {
             placed.iter().filter(|p| p.slot == slot && p.start < event.stop && event.start < p.stop).collect::<Vec<_>>()
         };
-        let slot = (0..slots)
+        let slot = slots
+            .clone()
             .filter(|s| !in_the_way(*s).iter().any(|e| is_major(e)))
             .min_by_key(|s| (in_the_way(*s).iter().any(|e| e.start <= now), in_the_way(*s).len(), *s));
         if let Some(slot) = slot {
@@ -376,20 +379,21 @@ fn encode(text: &str) -> String {
 }
 
 /// The event channels and their listings, to go before the guide's last line.
-pub fn xml(events: &[Event], numbers: &[Option<String>]) -> String {
+pub fn xml(events: &[Event], numbers: &[(usize, Option<String>)]) -> String {
     let mut out = String::new();
-    for (slot, number) in numbers.iter().enumerate() {
+    for (slot, number) in numbers {
         if let Some(number) = number {
             let _ = write!(
                 out,
                 "  <channel id=\"{number}\">\n    <display-name>{}</display-name>\n  </channel>\n",
-                channel_name(slot)
+                channel_name(*slot)
             );
         }
     }
     let time = |t: DateTime<Utc>| t.format("%Y%m%d%H%M%S +0000");
     for e in events {
-        let Some(number) = numbers.get(e.slot).and_then(Option::as_ref) else { continue };
+        let number = numbers.iter().find(|(slot, _)| *slot == e.slot).and_then(|(_, n)| n.as_ref());
+        let Some(number) = number else { continue };
         let on: Vec<&str> = e.channels.iter().take(4).map(|(_, n)| n.as_str()).collect();
         let more = if e.channels.len() > 4 { format!(", and {} more", e.channels.len() - 4) } else { String::new() };
         let label = if e.label.is_empty() { String::new() } else { format!("{}. ", e.label) };
@@ -441,16 +445,22 @@ impl Schedule {
     }
 }
 
+/// Whether an event channel has to be in the lineup. The 4K ones are often empty, so they're only
+/// there when they have a game.
+pub fn is_needed(slot: usize, events: &[Event], now: DateTime<Utc>) -> bool {
+    slot < UHD || events.iter().any(|e| e.slot == slot && now < e.stop + Duration::minutes(LATE))
+}
+
 /// The event channels' numbers. One that a real channel already uses is left out.
-pub fn numbers(cfg: &Config, lineup: &[Row]) -> Vec<Option<String>> {
+pub fn numbers(cfg: &Config, lineup: &[Row]) -> Vec<(usize, Option<String>)> {
     let same = |a: &str, b: &str| match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(a), Ok(b)) => (a - b).abs() < 1e-9,
         _ => a == b,
     };
-    (0..cfg.event_channels)
+    cfg.event_slots()
         .map(|slot| {
             let number = cfg.event_number(slot);
-            (!lineup.iter().any(|r| same(&r.0, &number))).then_some(number)
+            (slot, (!lineup.iter().any(|r| same(&r.0, &number))).then_some(number))
         })
         .collect()
 }
@@ -459,6 +469,18 @@ pub fn numbers(cfg: &Config, lineup: &[Row]) -> Vec<Option<String>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn plan(
+        candidates: Vec<Candidate>,
+        lineup: &[Row],
+        before: &[Event],
+        slots: usize,
+        favorites: &[String],
+        rules: Rules,
+        now: DateTime<Utc>,
+    ) -> Vec<Event> {
+        place(found(candidates, lineup, favorites, rules), before, 0..slots, now)
+    }
 
     fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
@@ -670,10 +692,10 @@ mod tests {
             .unwrap()
         };
         let rows = lineup(&["A", "B"]);
-        let decimals: Vec<String> = numbers(&cfg(""), &rows).into_iter().flatten().collect();
+        let decimals: Vec<String> = numbers(&cfg(""), &rows).into_iter().filter_map(|n| n.1).collect();
         assert_eq!((decimals.len(), decimals[0].as_str(), decimals[11].as_str()), (12, "0.01", "0.12"));
         let whole = numbers(&cfg("2"), &rows);
-        assert_eq!((whole[0].clone(), whole[1].as_deref()), (None, Some("3")));
+        assert_eq!((whole[0].1.clone(), whole[1].1.as_deref()), (None, Some("3")));
     }
 
     #[test]
@@ -704,7 +726,7 @@ mod tests {
     fn listings_are_valid_xml_text() {
         let mut events = planned(evening(), &[], 1, &["Cavaliers"]);
         events[0].title = "Q&A <Live>".into();
-        let out = xml(&events, &[Some("0.01".into())]);
+        let out = xml(&events, &[(0, Some("0.01".into()))]);
         assert!(out.contains("<title>NBA: Q&amp;A &lt;Live&gt;</title>") && out.contains("channel=\"0.01\""), "{out}");
         assert!(out.contains("NBA Basketball. A game. On Hoops."), "{out}");
     }
@@ -771,7 +793,7 @@ mod tests {
         let two = planned(day(), &[], 2, &[]);
         assert_eq!((slot(&two, "Dallas"), slot(&two, "Radford"), slot(&two, "Toronto")), (0, 1, 1));
         // Listed a while longer, but not past the next game.
-        let numbers = [Some("1".to_string()), Some("2".to_string())];
+        let numbers = [(0, Some("1".to_string())), (1, Some("2".to_string()))];
         let text = xml(&two, &numbers);
         let until = |m: i64| text.contains(&format!("stop=\"{}\"", at(m).format("%Y%m%d%H%M%S +0000")));
         assert!(until(180) && until(160) && !until(150), "{text}");

@@ -80,7 +80,8 @@ async fn read(app: &App, guide: Option<String>) -> Result<(Digest, Learned), Str
     let once = crate::web::listed_events(app);
     let mut repairer = Repairer::new(true, true, &app.cfg.internal, &app.cfg.public)
         .once(once)
-        .tidy(crate::web::out_of_rows(app, &lineup));
+        .tidy(crate::web::out_of_rows(app, &lineup))
+        .correct(crate::web::corrected(app, &lineup));
     let mut reader = Reader::new(Utc::now().timestamp());
     while let Some(piece) = from.chunk().await.map_err(|e| root(&e))? {
         repairer.push(&piece)?;

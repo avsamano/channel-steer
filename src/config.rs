@@ -1,5 +1,6 @@
 //! Settings from environment variables.
 
+use crate::events::UHD;
 use crate::listing::norm;
 use crate::locals::SITE;
 use crate::matcher::Rules;
@@ -49,6 +50,8 @@ pub struct Config {
     pub provider_streams: Option<i64>,
     /// How many event channels to add. Zero turns them off.
     pub event_channels: usize,
+    /// More of them, for games in 4K.
+    pub uhd_event_channels: usize,
     pub event_first_number: String,
     pub favorite_teams: Vec<String>,
     /// Put channels in sections, each with a number of its own.
@@ -180,6 +183,7 @@ impl Config {
             lineup_path: format!("/{}", text("LINEUP_PATH", "/hdhr/lineup.json").trim_start_matches('/')),
             never: list("NEVER_STEER"),
             event_channels: number::<usize>("EVENT_CHANNELS", text("EVENT_CHANNELS", "0"))?.min(50),
+            uhd_event_channels: number::<usize>("UHD_EVENT_CHANNELS", text("UHD_EVENT_CHANNELS", "0"))?.min(20),
             event_first_number,
             favorite_teams: list("FAVORITE_TEAMS"),
             channel_order: yes("CHANNEL_ORDER", "false"),
@@ -215,8 +219,19 @@ impl Config {
         })
     }
 
+    pub fn has_events(&self) -> bool {
+        self.event_channels > 0 || self.uhd_event_channels > 0
+    }
+
+    /// Every event channel, with the 4K ones last.
+    pub fn event_slots(&self) -> impl Iterator<Item = usize> + use<> {
+        (0..self.event_channels).chain(UHD..UHD + self.uhd_event_channels)
+    }
+
     /// Counts up from the first number in its last decimal place: 0.01, 0.02, or 1, 2.
+    /// The ones for 4K come right after the others.
     pub fn event_number(&self, slot: usize) -> String {
+        let slot = if slot >= UHD { slot - UHD + self.event_channels } else { slot };
         let places = self.event_first_number.split_once('.').map_or(0, |(_, d)| d.len());
         let scale = 10f64.powi(places as i32);
         let first: f64 = self.event_first_number.parse().unwrap_or(0.01);

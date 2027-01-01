@@ -36,13 +36,32 @@ To go back, turn both off and run Refresh Guide again.
 | 700 to 799 | Music and faith |
 | 800 to 899 | Regional sports |
 | 900 to 949 | Canadian, UK, and Spanish sports |
-| 950 to 999 | Channels it couldn't sort |
+| 950 to 969 | Channels it couldn't sort |
+| 970 to 999 | 4K |
 
 It goes by the channel's name, whatever number the channel has in Dispatcharr. The list of networks it knows is mostly American. If it doesn't know the name, a word like "sports" or "news" decides. Backup channels go at the end of their section.
 
 Channels numbered 1000 and up in Dispatcharr are sorted only if they're a network it knows, like HBO or CNN, or one of your local stations. Everything else up there keeps its number, including games, replays, and second copies of a network. So number the groups that change every day, like one channel for each game, from 1000 up.
 
-If a section is full, channels numbered 1000 and up keep their numbers. Others go in 950 to 999, and then in 9000 and up.
+If a section is full, channels numbered 1000 and up keep their numbers. Others go in 950 to 969, and then in 9000 and up. When the 4K section is full, more 4K channels go in their usual section.
+
+## The 4K Section
+
+Channels with 4K, UHD, or 2160p in their names go in a section of their own, whatever number they have in Dispatcharr. Local stations stay with the other local ones.
+
+Some names are wrong, so [channel checks](checks.md) correct them over time:
+
+| What the checks find | What happens |
+| --- | --- |
+| A channel in the 4K section is never 4K | It moves to its usual section |
+| A channel somewhere else is always 4K | It moves to the 4K section |
+| It's 4K some of the time | It stays where it is |
+
+This takes at least 14 days and 20 checks that all agree, and a channel moves like this once a month at most. Checks that fail, and ones while nothing is scheduled, don't count. Numbers you choose never change, and channels named for one game go only by their names.
+
+A channel's own page says how long it has been 4K, or not. Until it moves, the Channels page shows when a channel says it's 4K and isn't.
+
+Jellyfin ties favorites and recordings to a channel's number, so you may have to set those again for a channel that moved.
 
 ## Your Local Stations
 
@@ -113,10 +132,10 @@ Guides are often matched to channels automatically, and a few end up with anothe
 
 | What it sees | What it does |
 | --- | --- |
-| **Wrong guide.** The guide is for a different team, or you said it's wrong | The channel isn't used for events, steering, or copies |
+| **Wrong guide.** The guide is for a different team, or you said it's wrong | The channel isn't used for events, steering, or copies, unless the checks find out what it really is |
 | **Guide may be wrong.** The guide's name has nothing in common with the channel's, or the picture doesn't match other channels with the same guide | Events and copies only use it when nothing else is left. Steering doesn't send anyone to it, or away from it |
 
-These channels stay in your lineup, and picking one still opens it. Jellyfin still shows the guide Dispatcharr gave it, because channel-steer can't tell which one is right.
+These channels stay in your lineup, and picking one still opens it.
 
 To see them, choose **Guide may be wrong** in the list next to the search box on the Channels page. Each channel's own page has two buttons:
 
@@ -124,5 +143,19 @@ To see them, choose **Guide may be wrong** in the list next to the search box on
 - **Guide is right** is for one it doubts by mistake, such as a channel that changed its name.
 
 It looks again every 10 minutes, and reads which guide each channel has when Dispatcharr's guide updates, or every hour. When a channel gets a different guide, your answer is dropped and it's judged again.
+
+### Finding Out What They Are
+
+With [channel checks](checks.md) on, idle streams compare each of these channels with up to six others: three that its name says it could be, and three that its guide says it could be.
+
+| Its picture matches | What that means | What happens |
+| --- | --- | --- |
+| A channel with its name | The guide is wrong | Jellyfin gets the other channel's guide for it. Events use it as a last choice for that channel, and so do copies if **Combine copies** is on |
+| A channel with its guide | Only the name is off | It's used like any other channel |
+| Neither | It can't tell | Nothing changes |
+
+It takes matches during two different programs, a couple of hours apart. A team's channel can only be compared while something is on. If your lineup has nothing to compare a channel with, its page says so.
+
+### What Isn't Judged
 
 Games' own channels, empty channels, and local stations whose guide goes by call letters aren't judged by name.

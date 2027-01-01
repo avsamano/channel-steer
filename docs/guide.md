@@ -55,6 +55,8 @@ Home says when the guide was last sent and when the next refresh is coming. Jell
 
 Everything else passes through as it was. A field the guide already has is never replaced.
 
+The one exception is a channel with [the wrong guide](channels.md#finding-out-what-they-are). Once the checks know what it really is, it gets that channel's listings instead of its own.
+
 ## Listing Each Program Once
 
 When several channels have the same program, Jellyfin's rows show it once for each of them. Turn on **List each program once** to show it once, from the first channel in Dispatcharr's order that has it. If the game is on an [event channel](events.md), that's the one the row shows.

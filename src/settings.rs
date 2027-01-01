@@ -224,6 +224,13 @@ pub const SECTIONS: &[Section] = &[
                 "Lists each live game once at the top of the guide. 0 is off.",
             ),
             guide(
+                "UHD_EVENT_CHANNELS",
+                "4K event channels",
+                Number(0, 20),
+                "0",
+                "Lists games that have a 4K channel a second time, in 4K. They're hidden while there aren't any. 0 is off.",
+            ),
+            guide(
                 "TIDY_ROWS",
                 "Keep clutter out of Jellyfin's rows",
                 Switch,

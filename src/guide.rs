@@ -485,6 +485,9 @@ pub struct Repairer {
     once: Option<Once>,
     /// Channels whose programs stay out of the rows, by their ID in this guide.
     tidy: Option<HashSet<String>>,
+    /// Channels that get another's listings too, and the ones whose own are left out.
+    copies: HashMap<String, Vec<String>>,
+    replaced: HashSet<String>,
     summary: Summary,
 }
 
@@ -500,12 +503,21 @@ impl Repairer {
             numbers: None,
             once: None,
             tidy: None,
+            copies: HashMap::new(),
+            replaced: HashSet::new(),
             summary: Summary { at: Some(Utc::now()), ..Default::default() },
         }
     }
 
     pub fn renumber(mut self, numbers: Option<Renumber>) -> Self {
         self.numbers = numbers;
+        self
+    }
+
+    /// Gives channels with the wrong guide the one they should have, by channel ID in this guide.
+    pub fn correct(mut self, copies: HashMap<String, Vec<String>>) -> Self {
+        self.replaced = copies.values().flatten().cloned().collect();
+        self.copies = copies;
         self
     }
 
@@ -595,6 +607,19 @@ impl Repairer {
             self.learn_names(head);
         }
         self.head(head, out);
+        let id = attribute(listing, "channel").unwrap_or_default();
+        if self.replaced.contains(&id) {
+            return;
+        }
+        self.listing(listing, true, out);
+        for copy in self.copies.get(&id).cloned().unwrap_or_default() {
+            out.push(b'\n');
+            self.listing(&set_attribute(listing, "channel", &copy), false, out);
+        }
+    }
+
+    /// `own` is false for a listing that was copied from another channel.
+    fn listing(&mut self, listing: &str, own: bool, out: &mut Vec<u8>) {
         let (mut hidden, mut number) = (false, None);
         if let Some(numbers) = &self.numbers {
             match numbers.of(&attribute(listing, "channel").unwrap_or_default()) {
@@ -609,7 +634,7 @@ impl Repairer {
         };
         let fixed = repair(listing);
         // A hidden channel may have a game its name doesn't mention yet, so look for events first.
-        if fixed.as_ref().is_some_and(|f| f.after[SPORTS]) {
+        if own && fixed.as_ref().is_some_and(|f| f.after[SPORTS]) {
             self.note_if_event(listing);
         }
         if hidden {
@@ -1031,5 +1056,34 @@ mod tests {
         assert!(listings[1].contains("<desc>The Long Way Home. Two old rivals"), "{out}");
         assert!(listings[3].contains("<desc>S03 E02 The Long Way Home Two old rivals"), "{out}");
         assert!(listings[4].contains("<desc>The Long Way Home</desc>"), "{out}");
+    }
+
+    #[test]
+    fn a_wrong_guide_is_replaced() {
+        let show = |channel: &str, title: &str| {
+            listing(title, "Two rivals meet. (movie) - 2001", "").replace("\"7\"", &format!("\"{channel}\""))
+        };
+        let text = format!(
+            "<tv>\n<channel id=\"7\"><display-name>A</display-name></channel><channel id=\"8\"><display-name>B</display-name></channel>\n{}\n{}\n{}\n</tv>",
+            show("7", "Harbor Lights"),
+            show("8", "Wrong One"),
+            show("7", "Lake Days")
+        );
+        let mut r = Repairer::new(false, false, "", "")
+            .correct(HashMap::from([("7".to_string(), vec!["8".to_string()])]))
+            .once(Some(vec![]));
+        let mut out = r.push(text.as_bytes()).unwrap();
+        let end = r.finish().unwrap();
+        out.extend([end.before_end, end.end_tag].concat());
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("Wrong One") && out.contains("<display-name>B<"), "{out}");
+        for title in ["Harbor Lights", "Lake Days"] {
+            let has = |channel: &str| {
+                let of = |l: &&str| l.contains(&format!("channel=\"{channel}\"")) && l.contains(title);
+                out.split("<programme").filter(of).map(|l| l.contains("<category>Movie")).collect::<Vec<_>>()
+            };
+            // The real channel has it in Jellyfin's rows.
+            assert_eq!((has("7"), has("8")), (vec![true], vec![false]), "{out}");
+        }
     }
 }

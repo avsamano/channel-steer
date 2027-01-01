@@ -20,13 +20,13 @@ It sits between Jellyfin and Dispatcharr's HDHomeRun output. When someone opens 
 - Can show each program once in those rows, even if several channels have it (off by default)
 - Keeps paid programming, empty listings, and channels that don't work or aren't in English out of those rows
 - Can have Jellyfin refresh its guide whenever something in it changed (off by default)
-- Can add event channels to the top of the guide that list each live game once (off by default)
+- Can add event channels to the top of the guide that list each live game once, and again in 4K if a channel has it (off by default)
 - Can sort your channels like a cable lineup, put your local stations on their usual numbers, and hide empty channels and other cities' stations (off by default)
 - Can close streams that Jellyfin leaves open with nobody watching (off by default)
 - Can use idle streams to learn which channels work, and uses that to open better ones (off by default)
 - Can list several copies of one channel once, and open the one that works and has the best picture (off by default)
 - Can hide channels that have been dead for days (off by default)
-- Notices channels that have another channel's guide, and works around them
+- Notices channels that have another channel's guide, finds out what they really are when it can, and corrects their guide
 - Has its settings on a page of their own, so changing one doesn't mean recreating the container
 
 ## Example

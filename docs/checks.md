@@ -6,6 +6,8 @@ The results help elsewhere:
 
 - [Event channels](events.md) open the channel that works and has the best picture
 - [Combined copies](copies.md) open the best one
+- [The 4K section](channels.md#the-4k-section) and [4K event channels](events.md#games-in-4k) go by what's really in 4K
+- Channels with [the wrong guide](channels.md#channels-with-the-wrong-guide) are compared with others to find out what they are
 - [Dead channels](channels.md#hiding-dead-channels) can be hidden
 - Steering joins the best-looking stream when several match, and stops using a match that the picture keeps disproving
 
@@ -22,7 +24,7 @@ Checks use a lot of data. Each one plays a channel for about 12 seconds, usually
 3. Steering decisions. When someone picks one channel and is sent to another, it compares the two while the program is on
 4. Channels for games on now or in the next 90 minutes, starting with each game's first choice
 5. Channels people picked lately
-6. Possible [copies](copies.md) of one channel, and whether their pictures match
+6. Channels that say they're 4K and have a game coming, channels whose guide looks wrong, possible [copies](copies.md) of one channel, and whether their pictures match
 7. Channels numbered under 1000, if they're sorted
 8. Everything else
 

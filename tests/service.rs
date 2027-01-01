@@ -1051,3 +1051,66 @@ async fn a_wrong_guide_is_not_trusted() {
     r.age(600).await;
     assert_eq!(r.tune("ESPN").await, "SKY");
 }
+
+#[tokio::test]
+async fn games_in_4k_have_their_own_channels() {
+    let r = Rig::new(&[("EVENT_CHANNELS", "2"), ("UHD_EVENT_CHANNELS", "2"), ("LIST_PROGRAMS_ONCE", "true")]).await;
+    let uhd = |r: &Rig, name: &str, height: u32, aired: bool| {
+        let start = aired.then_some(1.5);
+        let found = json!({"at": Utc::now().timestamp(), "start": start, "height": height, "rate": 9.0, "aired": true});
+        r.app.prober.set(&id(name), serde_json::from_value(json!({"name": name, "found": [found, found]})).unwrap());
+    };
+    // Nothing is known to be in 4K, so those channels aren't there.
+    let guide = r.text("/output/epg?games").await;
+    assert!(guide.contains("Live Event 2") && !guide.contains("4K Event"), "{guide}");
+    assert!(!r.text("/hdhr/lineup.json").await.contains("4K Event"));
+
+    uhd(&r, "SKY", 2160, true);
+    uhd(&r, "ESPN", 1080, true);
+    let guide = r.text("/output/epg?games").await;
+    assert!(guide.contains("<display-name>4K Event 1<") && !guide.contains("4K Event 2"), "{guide}");
+    assert_eq!(guide.matches("Patriots (4K)</title>").count(), 1, "{guide}");
+    let lineup = r.text("/hdhr/lineup.json").await;
+    assert!(lineup.contains("\"4K Event 1\"") && lineup.contains("\"0.03\""), "{lineup}");
+    assert!(!lineup.contains("4K Event 2"));
+
+    // Each opens its own kind, and people only share with their own kind.
+    let slot = channel_steer::events::UHD;
+    assert_eq!((r.open(0).await, r.open(slot).await), (Some("ESPN"), Some("SKY")));
+    r.age(600).await;
+    r.playing(&[("SKY", "active", 1, "Jellyfin")]);
+    assert_eq!(r.open(0).await, Some("ESPN"));
+    r.age(600).await;
+    r.playing(&[("ESPN", "active", 1, "Jellyfin")]);
+    assert_eq!(r.open(slot).await, Some("SKY"));
+    // Without a 4K channel that works, it's better to have the game than nothing.
+    r.age(600).await;
+    uhd(&r, "SKY", 0, false);
+    assert_eq!(r.open(slot).await, Some("ESPN"));
+}
+
+#[tokio::test]
+async fn a_channel_with_the_wrong_guide_is_recognized() {
+    // ESPN's guide is wrong, and its picture is the same as TBS's.
+    let r = Rig::new(&[("EVENT_CHANNELS", "2"), ("COMBINE_COPIES", "true")]).await;
+    let page = format!("/channel/{}", id("ESPN"));
+    r.text("/output/epg?games").await;
+    assert_eq!(r.send(&page, "guide=wrong").await.0, 200);
+    r.app.doubts.set_real(&id("ESPN"), &id("SKY"));
+    assert_eq!(r.app.doubts.backups()[&id("SKY")], [id("ESPN")]);
+    // It's the last choice for what it really is, even with the better picture.
+    let look = |name: &str, height: u32, works: bool| {
+        let start = works.then_some(1.5);
+        let found = json!({"at": Utc::now().timestamp(), "start": start, "height": height, "rate": 9.0, "aired": true});
+        r.app.prober.set(&id(name), serde_json::from_value(json!({"name": name, "found": [found]})).unwrap());
+    };
+    look("ESPN", 1080, true);
+    look("SKY", 720, true);
+    r.text("/output/epg?games").await;
+    let on: Vec<String> = r.app.schedule.events()[0].channels.iter().map(|c| c.1.clone()).collect();
+    assert_eq!((on[0].as_str(), on.last().unwrap().as_str()), ("SKY", "ESPN"), "{on:?}");
+    assert_eq!(r.tune("SKY").await, "SKY");
+    r.age(30).await;
+    assert_eq!(r.tune("SKY").await, "ESPN");
+    assert!(r.text(&page).await.contains("Jellyfin gets that channel's guide for it"));
+}

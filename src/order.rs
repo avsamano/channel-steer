@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::events::Row;
 use crate::listing::{Listing, norm};
 use crate::locals::{Locals, is_regional_news, is_station, network_of};
-use crate::matcher::{COPY_WORDS, matchup, nothing_on};
+use crate::matcher::{COPY_WORDS, matchup, named_uhd, nothing_on};
 use crate::teams;
 use crate::zones::mismatch;
 use chrono::{Datelike, Duration, NaiveDate, Utc};
@@ -117,9 +117,12 @@ pub const SECTIONS: &[Section] = &[
         channels: "tsn|rds|sportsnet|sky sports|tnt sports|bt sport|premier sports|viaplay|dazn|eurosport|willow|bein|\
             espn deportes|fox deportes|tudn|universo",
     },
-    Section { name: "Not Sorted", first: 950, last: 999, channels: "" },
+    Section { name: "Not Sorted", first: 950, last: 969, channels: "" },
+    // By what the name says, until the checks know better.
+    Section { name: "4K", first: 970, last: 999, channels: "" },
 ];
-pub const NOT_SORTED: usize = SECTIONS.len() - 1;
+pub const NOT_SORTED: usize = SECTIONS.len() - 2;
+pub const UHD: usize = SECTIONS.len() - 1;
 const LOCALS: usize = 0;
 pub const SPORTS: usize = 1;
 pub const REGIONAL: usize = 8;
@@ -279,6 +282,9 @@ struct Place {
     name: String,
     pinned: bool,
     seen: NaiveDate,
+    /// It has this number because it's 4K.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    uhd: bool,
 }
 type Places = BTreeMap<String, Place>;
 
@@ -315,10 +321,10 @@ impl Order {
     }
 
     /// Numbers for every channel, remembered for next time.
-    pub fn apply(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row]) -> Vec<Channel> {
+    pub fn apply(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row], sizes: &Sizes) -> Vec<Channel> {
         let mut places = self.places.lock().unwrap();
         let before = places.clone();
-        let channels = arrange(cfg, locals, lineup, &mut places, Utc::now().date_naive());
+        let channels = arrange_by(cfg, locals, lineup, sizes, &mut places, Utc::now().date_naive());
         if *places != before {
             let part = self.file.with_extension("part");
             let saved = serde_json::to_vec_pretty(&*places)
@@ -333,9 +339,18 @@ impl Order {
     }
 
     /// The same, without remembering anything.
-    pub fn preview(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row]) -> Vec<Channel> {
-        arrange(cfg, locals, lineup, &mut self.places.lock().unwrap().clone(), Utc::now().date_naive())
+    pub fn preview(&self, cfg: &Config, locals: Option<&Locals>, lineup: &[Row], sizes: &Sizes) -> Vec<Channel> {
+        arrange_by(cfg, locals, lineup, sizes, &mut self.places.lock().unwrap().clone(), Utc::now().date_naive())
     }
+}
+
+/// What the checks have settled about channels: whether they're always 4K, or never.
+pub type Sizes = HashMap<String, bool>;
+
+/// Whether a channel belongs in the 4K section. Its name decides until the checks have settled it.
+/// A city's station stays with the local ones.
+fn goes_in_4k(id: &str, name: &str, sizes: &Sizes) -> bool {
+    !is_empty(name) && !is_station(name) && sizes.get(id).copied().unwrap_or_else(|| named_uhd(name))
 }
 
 /// Every channel as Dispatcharr has it.
@@ -352,10 +367,11 @@ pub fn unchanged(lineup: &[Row]) -> Vec<Channel> {
     lineup.iter().map(same).collect()
 }
 
-fn arrange(
+fn arrange_by(
     cfg: &Config,
     locals: Option<&Locals>,
     lineup: &[Row],
+    sizes: &Sizes,
     places: &mut Places,
     today: NaiveDate,
 ) -> Vec<Channel> {
@@ -363,7 +379,7 @@ fn arrange(
         lineup.iter().map(|(_, _, name)| cfg.hide_empty && (is_empty(name) || is_over(name, today))).collect();
     let empty = hidden.clone();
     if cfg.channel_order {
-        number_channels(cfg, locals, lineup, &mut hidden, places, today);
+        number_channels(cfg, locals, lineup, sizes, &mut hidden, places, today);
     }
     lineup
         .iter()
@@ -379,6 +395,8 @@ fn arrange(
                 away: hidden && !empty,
                 section: place.map(|p| {
                     let own = SECTIONS.iter().position(|s| (s.first..=s.last).contains(&p.number));
+                    // Before there was a 4K section, its numbers were for channels that weren't sorted.
+                    let own = own.map(|s| if s == UHD && !p.uhd { NOT_SORTED } else { s });
                     own.unwrap_or(if p.number < KEPT_FROM { LOCALS } else { NOT_SORTED })
                 }),
             }
@@ -390,6 +408,7 @@ fn number_channels(
     cfg: &Config,
     locals: Option<&Locals>,
     lineup: &[Row],
+    sizes: &Sizes,
     hidden: &mut [bool],
     places: &mut Places,
     today: NaiveDate,
@@ -402,7 +421,10 @@ fn number_channels(
         let found = lineup.iter().find(|(_, id, name)| norm(name) == *wanted && !pinned.contains(id.as_str()));
         if let Some((_, id, name)) = found {
             places.retain(|other, p| p.number != *number || other == id);
-            places.insert(id.clone(), Place { number: *number, name: name.clone(), pinned: true, seen: today });
+            places.insert(
+                id.clone(),
+                Place { number: *number, name: name.clone(), pinned: true, seen: today, uhd: false },
+            );
             pinned.insert(id);
         } else if let Some((_, id, _)) =
             lineup.iter().find(|(_, id, _)| places.get(id).is_some_and(|p| p.pinned && p.number == *number))
@@ -436,7 +458,10 @@ fn number_channels(
             .min_by_key(|(i, (_, id, name))| (!own(name), mismatch(zone, name), !holds(id), *i));
         if let Some((_, (_, id, name))) = best {
             places.retain(|other, p| p.number != station.number || other == id);
-            places.insert(id.clone(), Place { number: station.number, name: name.clone(), pinned: true, seen: today });
+            places.insert(
+                id.clone(),
+                Place { number: station.number, name: name.clone(), pinned: true, seen: today, uhd: false },
+            );
             pinned.insert(id);
         }
     }
@@ -452,7 +477,11 @@ fn number_channels(
     let high = |old: &str| old.parse::<f64>().is_ok_and(|n| n >= f64::from(KEPT_FROM));
     // Asked again each time, because these channels often change from one game to another.
     let keeps = |old: &str, id: &str, name: &str| {
-        high(old) && !pinned.contains(id) && !is_network(name) && !(is_station(name) && ours(name))
+        high(old)
+            && !pinned.contains(id)
+            && !is_network(name)
+            && !(is_station(name) && ours(name))
+            && !goes_in_4k(id, name, sizes)
     };
     let kept: HashSet<u32> =
         lineup.iter().filter_map(|(old, ..)| old.parse().ok()).filter(|n| *n >= KEPT_FROM).collect();
@@ -464,12 +493,30 @@ fn number_channels(
         .map(|(id, p)| (norm(&p.name), id.clone()))
         .collect();
 
+    // The 4K version of a channel isn't another copy of the ordinary one.
+    let one_of = |id: &str, name: &str| (goes_in_4k(id, name, sizes), copy_of(name));
+
+    // Channels that belong in the 4K section, or don't any more, get a new number.
+    let s = &SECTIONS[UHD];
+    let used = places.values().filter(|p| (s.first..=s.last).contains(&p.number)).count();
+    let mut room = ((s.last - s.first + 1) as usize).saturating_sub(used);
+    for (_, id, name) in lineup.iter().filter(|(_, id, name)| !pinned.contains(id.as_str()) && !is_empty(name)) {
+        let Some(p) = places.get(id) else { continue };
+        let wants = goes_in_4k(id, name, sizes);
+        if p.uhd && !wants {
+            places.remove(id);
+        } else if wants && !p.uhd && room > 0 {
+            room -= 1;
+            places.remove(id);
+        }
+    }
+
     // Which copy of a channel got sorted, so another one doesn't take its place.
-    let mut names: HashSet<String> = lineup
+    let mut names: HashSet<(bool, String)> = lineup
         .iter()
         .zip(&*hidden)
         .filter(|((old, id, name), hidden)| !**hidden && places.contains_key(id) && !keeps(old, id, name))
-        .map(|((.., name), _)| copy_of(name))
+        .map(|((_, id, name), _)| one_of(id, name))
         .collect();
     let mut new = vec![];
     for (i, (old, id, name)) in lineup.iter().enumerate() {
@@ -491,20 +538,24 @@ fn number_channels(
             }
             None if hidden[i] => {}
             None => {
-                let again = !names.insert(copy_of(name));
-                if again && high(old) {
+                let again = !names.insert(one_of(id, name));
+                if again && high(old) && !goes_in_4k(id, name, sizes) {
                     continue;
                 }
-                let (section, place) = section_of(name);
+                let (section, place) = if goes_in_4k(id, name, sizes) { (UHD, LAST) } else { section_of(name) };
                 new.push(((section, is_backup(name) || again, place, i), old, id, name));
             }
         }
     }
     new.sort();
 
-    let events: HashSet<u32> = (0..cfg.event_channels).filter_map(|s| cfg.event_number(s).parse().ok()).collect();
+    let events: HashSet<u32> = cfg.event_slots().filter_map(|s| cfg.event_number(s).parse().ok()).collect();
     for ((section, ..), old, id, name) in new {
-        let own = open_number(section, places, &events, &here);
+        let mut own = open_number(section, places, &events, &here);
+        let uhd = section == UHD && own.is_some();
+        if section == UHD && own.is_none() && !high(old) {
+            own = open_number(section_of(name).0, places, &events, &here);
+        }
         if own.is_none() && high(old) {
             // It already has a number, so it doesn't need a spare one.
             continue;
@@ -517,7 +568,7 @@ fn number_channels(
             log::warn!("{name} keeps its own number, because there are none left to give");
             continue;
         };
-        places.insert(id.clone(), Place { number, name: name.clone(), pinned: false, seen: today });
+        places.insert(id.clone(), Place { number, name: name.clone(), pinned: false, seen: today, uhd });
     }
 }
 
@@ -578,6 +629,16 @@ impl Renumber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arrange(
+        cfg: &Config,
+        locals: Option<&Locals>,
+        lineup: &[Row],
+        places: &mut Places,
+        today: NaiveDate,
+    ) -> Vec<Channel> {
+        arrange_by(cfg, locals, lineup, &Sizes::new(), places, today)
+    }
 
     fn cfg(vars: &[(&str, &str)]) -> Config {
         Config::from_lookup(|n| {
@@ -796,8 +857,8 @@ mod tests {
         lineup.push(("9000".into(), "kept".into(), "MLB 01: Boston Red Sox".into()));
         let mut places = Places::new();
         let got = arrange(&cfg(&[]), None, &lineup, &mut places, day(0));
-        assert_eq!((got[49].number.as_str(), got[50].number.as_str()), ("999", "9001"));
-        assert_eq!(got[50].section, Some(NOT_SORTED));
+        assert_eq!((got[19].number.as_str(), got[20].number.as_str()), ("969", "9001"));
+        assert_eq!(got[20].section, Some(NOT_SORTED));
         assert_eq!(got.iter().map(|c| &c.number).collect::<HashSet<_>>().len(), 201);
         // New channels every day, each gone the next. The file still can't outgrow the numbers.
         for n in 1..=30 {
@@ -878,5 +939,63 @@ mod tests {
         let got = arrange(&c, None, &rows(&["### A ###", "TNT"]), &mut places, day(0));
         assert_eq!(numbers(&got), [("### A ###", "1"), ("TNT", "2")]);
         assert!(places.is_empty());
+    }
+
+    #[test]
+    fn channels_in_4k_have_their_own_section() {
+        let (c, mut places) = (cfg(&[]), Places::new());
+        let mut lineup = rows(&[
+            "Harbor Sports",
+            "Harbor Sports \u{1d41}\u{1d34}\u{1d30}",
+            "Lake Movies 4K",
+            "NBC (Springfield) 4K",
+            "##### PPV HD/4K #####",
+            "Plain Sports",
+        ]);
+        lineup.push(("2078".into(), "game".into(), "[4K] Hawks @ Bears".into()));
+        lineup.push(("2079".into(), "other".into(), "Hawks @ Lions".into()));
+        let number = |got: &[Channel], id: &str| got.iter().find(|c| c.id == id).unwrap().number.clone();
+        let uhd = "Harbor Sports \u{1d41}\u{1d34}\u{1d30}";
+        let got = arrange(&c, None, &lineup, &mut places, day(0));
+        assert_eq!(
+            [uhd, "Lake Movies 4K", "game", "other", "NBC (Springfield) 4K"].map(|n| number(&got, n)),
+            ["970", "971", "972", "2079", "60"]
+        );
+        assert_eq!(got[1].section, Some(UHD));
+        let plain = number(&got, "Plain Sports");
+
+        // The checks settle that one never is, and that another always is.
+        let sizes = Sizes::from([("Lake Movies 4K".into(), false), ("Plain Sports".into(), true)]);
+        let got = arrange_by(&c, None, &lineup, &sizes, &mut places, day(15));
+        assert_eq!(["Lake Movies 4K", "Plain Sports", uhd].map(|n| number(&got, n)), ["600", "973", "970"]);
+        assert_ne!(plain, "973");
+        // Nothing moves again after that, and the game's number is its own again with another name.
+        lineup[6].2 = "Hawks @ Bears".into();
+        let got = arrange_by(&c, None, &lineup, &sizes, &mut places, day(16));
+        assert_eq!(
+            ["Lake Movies 4K", "Plain Sports", uhd, "game"].map(|n| number(&got, n)),
+            ["600", "973", "970", "2078"]
+        );
+        // A number someone chose stays.
+        let own = cfg(&[("CHANNEL_NUMBERS", "5=Plain Sports")]);
+        assert_eq!(number(&arrange_by(&own, None, &lineup, &sizes, &mut places, day(16)), "Plain Sports"), "5");
+    }
+
+    #[test]
+    fn a_full_4k_section_leaves_the_rest_where_they_are() {
+        let (c, mut places) = (cfg(&[]), Places::new());
+        // From before there was a 4K section.
+        places.insert(
+            "old".into(),
+            Place { number: 985, name: "Odd One".into(), pinned: false, seen: day(0), uhd: false },
+        );
+        let mut names: Vec<String> = (0..40).map(|i| format!("Lake Sports {i} 4K")).collect();
+        names.push("old|Odd One".into());
+        let lineup = rows(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let got = arrange(&c, None, &lineup, &mut places, day(0));
+        assert_eq!(got.iter().filter(|c| c.section == Some(UHD)).count(), 29);
+        assert_eq!(got.iter().filter(|c| c.section == Some(SPORTS)).count(), 11);
+        assert_eq!((got[40].number.as_str(), got[40].section), ("985", Some(NOT_SORTED)));
+        assert_eq!(arrange(&c, None, &lineup, &mut places, day(1)), got);
     }
 }
